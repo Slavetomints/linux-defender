@@ -95,7 +95,8 @@ pub fn scan_units() -> Vec<SuspiciousService> {
                 continue;
             }
 
-            let Ok(content) = std::fs::read_to_string(path) else {
+            let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path))
+            else {
                 continue;
             };
 

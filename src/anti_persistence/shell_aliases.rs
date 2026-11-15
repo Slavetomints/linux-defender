@@ -136,7 +136,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
 /// Scan a single shell dotfile for suspicious alias definitions.
 fn scan_file_for_aliases(ctx: &DefenderContext, path: &Path) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -145,24 +145,34 @@ fn scan_file_for_aliases(ctx: &DefenderContext, path: &Path) {
             continue;
         };
 
-        // Only process alias definitions.
-        if !line.starts_with("alias ") {
+        if let Some(name) = function_override_name(line) {
+            report_function_override(ctx, path, line, &name);
             continue;
         }
 
-        let alias_name = match parse_alias_name(line) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
+        // `alias a=b c='d'` defines several aliases, and `x && alias sudo=..`
+        // defines one mid-line; every definition is judged.
+        for (alias_name, command_part) in parse_alias_defs(line) {
+            handle_alias(ctx, path, line, &alias_name, &command_part);
+        }
+    }
+}
 
-        // The command value is everything after the first '='.
-        let command_part = line.find('=').map(|p| &line[p + 1..]).unwrap_or("");
-
+/// Judge one alias definition found on `line` and act on it.
+fn handle_alias(
+    ctx: &DefenderContext,
+    path: &Path,
+    line: &str,
+    alias_name: &str,
+    command_part: &str,
+) {
+    let alias_name = alias_name.to_string();
+    {
         let (severity, reason) = classify_alias(&alias_name, line, command_part);
 
         let severity = match severity {
             Some(s) => s,
-            None => continue, // benign alias
+            None => return, // benign alias
         };
 
         ctx.log_msg(&format!(
@@ -224,6 +234,139 @@ fn scan_file_for_aliases(ctx: &DefenderContext, path: &Path) {
             ),
         );
     }
+}
+
+/// Every `name=value` an `alias` command on `line` defines, with quotes kept
+/// on the value (classification expects them).
+pub fn parse_alias_defs(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // Split into words honouring quotes.
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            (Some(q), _) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            (None, c) if c.is_whitespace() || c == ';' || c == '&' || c == '|' => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                if !c.is_whitespace() {
+                    words.push(c.to_string());
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut in_alias = false;
+    for w in words {
+        if w == "alias" {
+            in_alias = true;
+            continue;
+        }
+        if matches!(w.as_str(), ";" | "&" | "|") {
+            in_alias = false;
+            continue;
+        }
+        if in_alias
+            && let Some((name, value)) = w.split_once('=')
+            && !name.is_empty()
+            && !name.starts_with('-')
+        {
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    out
+}
+
+/// Name of a shell function `line` defines over a security-critical or
+/// commonly used command (`sudo() {`, `function passwd {`), if any.
+fn function_override_name(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    let (name, rest) = if let Some(after) = t.strip_prefix("function ") {
+        let after = after.trim_start();
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '(' || c == '{')
+            .unwrap_or(after.len());
+        (&after[..end], &after[end..])
+    } else {
+        let end = t.find(|c: char| c.is_whitespace() || c == '(')?;
+        let rest = t[end..].trim_start();
+        if !rest.starts_with('(') {
+            return None;
+        }
+        (&t[..end], rest)
+    };
+    let rest = rest.trim_start();
+    let defines = rest.starts_with('{')
+        || rest.starts_with("()")
+        || rest.starts_with("( )")
+        || (t.starts_with("function ") && rest.is_empty());
+    (defines
+        && (is_security_command(name) || is_common_command(name) || OVERRIDE_EXTRA.contains(&name)))
+    .then(|| name.to_string())
+}
+
+/// Commands besides [`SECURITY_COMMANDS`] / [`COMMON_COMMANDS`] whose
+/// shadowing by a function blocks incident response.
+const OVERRIDE_EXTRA: &[&str] = &[
+    "chpasswd", "chattr", "userdel", "usermod", "kill", "pkill", "adduser", "useradd", "crontab",
+    "lsattr", "last", "who", "w", "top", "find", "cat", "grep",
+];
+
+/// Report a function that shadows a command; remove it when it shadows an
+/// authentication command.
+fn report_function_override(ctx: &DefenderContext, path: &Path, line: &str, name: &str) {
+    let critical = is_security_command(name)
+        || matches!(
+            name,
+            "chpasswd" | "chattr" | "userdel" | "usermod" | "crontab"
+        );
+    ctx.log_evidence_line(&path.display().to_string(), line);
+    let removed = critical && ctx.remove_line_from_file_logged(path, line);
+    ctx.emit(
+        Finding::new(
+            if critical {
+                Severity::Critical
+            } else {
+                Severity::Medium
+            },
+            "shell_aliases",
+            format!(
+                "Shell function overrides `{name}` in {} (removed: {removed})",
+                path.display()
+            ),
+            format!(
+                "file: {}\nline: {}\nremoved: {removed}",
+                path.display(),
+                line
+            ),
+        )
+        .with_path(path.to_path_buf())
+        .with_context("function", name.to_string())
+        .with_verdict(
+            if removed {
+                Verdict::Remove
+            } else {
+                Verdict::Investigate
+            },
+            format!(
+                "A function named `{name}` runs instead of the real command in every shell \
+                 that sources this file. Run `type {name}` in a login shell to confirm, \
+                 and use `command {name}` until it is gone."
+            ),
+        ),
+    );
 }
 
 // ── Classification helpers ────────────────────────────────────────────────────
@@ -512,5 +655,29 @@ mod tests {
             "'echo cGF5bG9hZA== | base64 -d | sh'",
         );
         assert_eq!(sev, Some(Severity::High));
+    }
+
+    #[test]
+    fn multiple_and_mid_line_aliases_are_all_seen() {
+        let defs = parse_alias_defs("alias ll='ls -l' sudo='sudo -E /tmp/.x'");
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[1].0, "sudo");
+        let defs = parse_alias_defs("[ -x /bin/z ] && alias passwd=/tmp/p");
+        assert_eq!(defs, vec![("passwd".to_string(), "/tmp/p".to_string())]);
+    }
+
+    #[test]
+    fn function_overrides_without_parens_are_seen() {
+        assert_eq!(
+            function_override_name("function sudo {"),
+            Some("sudo".into())
+        );
+        assert_eq!(function_override_name("passwd () {"), Some("passwd".into()));
+        assert_eq!(
+            function_override_name("ls() { command ls --color; }"),
+            Some("ls".into())
+        );
+        assert_eq!(function_override_name("greet() {"), None);
+        assert_eq!(function_override_name("echo sudo (x)"), None);
     }
 }

@@ -586,6 +586,44 @@ pub fn report_variable(
     count
 }
 
+/// Read up to [`MAX_SCAN_READ`] bytes of `path` as text, replacing invalid
+/// UTF-8 instead of giving up.
+///
+/// Use this for anything an attacker can write. One latin-1 byte in a
+/// webshell banner or an authorized_keys comment must not make the scanner
+/// skip the file while PHP or sshd happily read it.
+pub fn read_text_lossy(path: &Path) -> Option<String> {
+    read_regular_file(path, MAX_SCAN_READ)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Read the last `max` bytes of a log file as lossy text, starting at a line
+/// boundary. Logs grow without limit and attackers can inject any byte into
+/// them (user names, URLs), so a full strict-UTF-8 read is both slow and
+/// easy to blind.
+pub fn read_log_tail(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, meta) = open_nonblocking(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let start = meta.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0
+        && let Some(nl) = text.find('\n')
+    {
+        text.drain(..=nl);
+    }
+    Ok(text)
+}
+
 /// Read a single file as text, treating "missing" and "unreadable" alike.
 pub fn read_text_file(path: &Path) -> Option<String> {
     String::from_utf8(read_regular_file(path, MAX_SCAN_READ).ok()?).ok()
@@ -683,6 +721,25 @@ mod tests {
         assert!(read_regular_file(&fifo, 1024).is_err());
         assert!(read_text_file(&fifo).is_none());
         assert!(read_regular_file(dir.path(), 1024).is_err());
+    }
+
+    #[test]
+    fn lossy_reads_keep_files_with_bad_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = dir.path().join("shell.php");
+        fs::write(&f, b"<?php /* c99shell \xe9 */ system($_GET['c']); ?>").unwrap();
+        assert!(read_text_file(&f).is_none());
+        assert!(read_text_lossy(&f).unwrap().contains("system($_GET"));
+    }
+
+    #[test]
+    fn log_tail_starts_on_a_line_boundary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = dir.path().join("auth.log");
+        fs::write(&f, b"first line\nsecond \xff line\nthird line\n").unwrap();
+        let t = read_log_tail(&f, 20).unwrap();
+        assert!(t.starts_with("third") || t.starts_with("second"), "{t:?}");
+        assert!(read_log_tail(&f, 1_000).unwrap().contains("first line"));
     }
 
     #[test]

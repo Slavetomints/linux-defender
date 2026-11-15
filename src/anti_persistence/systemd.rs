@@ -191,11 +191,50 @@ fn get_fragment_path(name: &str) -> Option<String> {
     }
 }
 
-/// Return the first `ExecStart=` value found in a unit file's text.
-fn extract_exec_start(unit_content: &str) -> Option<String> {
+/// Every command a unit runs: `ExecStart`, `ExecStartPre`, `ExecStartPost`,
+/// `ExecReload`, `ExecStop`, `ExecStopPost` and `ExecCondition`. An implant
+/// in `ExecStartPre=` of an otherwise normal unit runs on every start.
+fn extract_exec_lines(unit_content: &str) -> Vec<String> {
+    const KEYS: &[&str] = &[
+        "ExecStart=",
+        "ExecStartPre=",
+        "ExecStartPost=",
+        "ExecReload=",
+        "ExecStop=",
+        "ExecStopPost=",
+        "ExecCondition=",
+    ];
     unit_content
         .lines()
-        .find_map(|l| l.trim().strip_prefix("ExecStart=").map(str::to_string))
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+        .filter_map(|l| {
+            KEYS.iter()
+                .find_map(|k| l.strip_prefix(k))
+                .map(|v| v.trim().to_string())
+        })
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The unit file plus every drop-in (`*.service.d/*.conf`), as systemd
+/// reports them, concatenated. A drop-in can replace ExecStart of a clean
+/// vendor unit without touching the unit file.
+fn unit_text_with_dropins(name: &str, fragment: &str) -> Option<String> {
+    let mut text = crate::core::scan::read_text_lossy(Path::new(fragment))?;
+    let out = Command::new("systemctl")
+        .args(["show", "--property=DropInPaths", "--value", name])
+        .output()
+        .ok();
+    if let Some(o) = out {
+        for p in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+            if let Some(extra) = crate::core::scan::read_text_lossy(Path::new(p)) {
+                text.push('\n');
+                text.push_str(&extra);
+            }
+        }
+    }
+    Some(text)
 }
 
 /// True when the program an `ExecStart=` runs lives in a temp/volatile or
@@ -246,10 +285,16 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
             continue;
         };
         let unit_path = Path::new(&unit_path_str);
-        let Ok(content) = std::fs::read_to_string(unit_path) else {
+        let Some(content) = unit_text_with_dropins(&service.name, &unit_path_str) else {
             continue;
         };
-        let Some(exec_start) = extract_exec_start(&content) else {
+        let execs = extract_exec_lines(&content);
+        let Some(exec_start) = execs
+            .iter()
+            .find(|e| is_suspicious_exec(e))
+            .or_else(|| execs.first())
+            .cloned()
+        else {
             continue;
         };
         if !is_suspicious_exec(&exec_start) {
@@ -413,12 +458,17 @@ fn check_unit_content_patterns(ctx: &DefenderContext, services: &[Service]) -> R
             continue;
         };
         let unit_path = Path::new(&unit_path_str);
-        let Ok(content) = std::fs::read_to_string(unit_path) else {
+        let Some(content) = unit_text_with_dropins(&service.name, &unit_path_str) else {
             continue;
         };
 
+        // Only directives count: a Description or a comment mentioning curl
+        // is not a behaviour.
         let hits: Vec<&'static str> = content
             .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+            .filter(|l| !l.starts_with("Description=") && !l.starts_with("Documentation="))
             .flat_map(|line| suspicious_matches(line).into_iter())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -430,9 +480,10 @@ fn check_unit_content_patterns(ctx: &DefenderContext, services: &[Service]) -> R
             continue;
         }
 
-        // Skip units already handled by check_suspicious_units (ExecStart path check).
-        if let Some(exec_start) = extract_exec_start(&content)
-            && is_suspicious_exec(&exec_start)
+        // Skip units already handled by check_suspicious_units (Exec path check).
+        if extract_exec_lines(&content)
+            .iter()
+            .any(|e| is_suspicious_exec(e))
         {
             continue;
         }
@@ -512,6 +563,14 @@ mod tests {
             "/usr/bin/foo -c /etc/foo.conf --tmp /var/tmp/foo/"
         ));
         assert!(is_suspicious_exec("/bin/bash -c '/tmp/.x/beacon'"));
+    }
+
+    #[test]
+    fn exec_start_pre_and_post_are_read() {
+        let unit = "[Service]\nExecStartPre=-/tmp/.x/hook\nExecStart=/usr/sbin/sshd -D\n# ExecStop=/tmp/no\n";
+        let execs = extract_exec_lines(unit);
+        assert_eq!(execs.len(), 2);
+        assert!(execs.iter().any(|e| is_suspicious_exec(e)));
     }
 
     #[test]

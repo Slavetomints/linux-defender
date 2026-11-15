@@ -12,7 +12,6 @@
 //! Detection is behavioral: we do not match on specific file names. Any hidden
 //! script in `/usr/local/lib/` wired into Postfix is suspicious.
 
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -63,7 +62,7 @@ fn check_postfix_content_filter(ctx: &DefenderContext) {
 
     let value = if value.is_empty() {
         // Fallback: grep main.cf
-        fs::read_to_string(POSTFIX_MAIN)
+        crate::core::scan::read_text_lossy(Path::new(POSTFIX_MAIN))
             .unwrap_or_default()
             .lines()
             .find(|l| l.trim_start().starts_with("content_filter"))
@@ -119,7 +118,7 @@ const SUSPICIOUS_PIPE_PREFIXES: &[&str] = &[
 /// Flag suspicious pipe transports in master.cf.
 fn check_postfix_master(ctx: &DefenderContext) {
     let path = Path::new(POSTFIX_MASTER);
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 

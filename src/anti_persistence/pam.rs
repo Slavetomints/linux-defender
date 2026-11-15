@@ -114,16 +114,19 @@ fn inspect(contents: &str) -> Vec<(String, &'static str)> {
 
     for line in contents.lines().filter_map(effective_line) {
         let lowered = line.to_lowercase();
+        // A leading `-` only means "don't log if the module is missing".
+        let typ = lowered.trim_start_matches('-');
 
         // pam_permit.so always succeeds. That only bypasses authentication
         // when the control flag lets it short-circuit the stack: `sufficient`
-        // ends the stack successfully, whereas `optional` has its result
-        // discarded and `required` still runs everything after it. Stock
-        // stacks on several distributions carry `optional pam_permit.so`, so
-        // flagging on the module name alone is pure noise.
+        // or a bracketed `success=done` ends the stack successfully, whereas
+        // `optional` has its result discarded and `required` still runs
+        // everything after it. Stock stacks on several distributions carry
+        // `optional pam_permit.so`, so flagging on the name alone is noise.
         if lowered.contains("pam_permit.so")
-            && lowered.starts_with("auth")
-            && control_flag(line).is_some_and(|c| c == "sufficient")
+            && typ.starts_with("auth")
+            && (control_flag(line).is_some_and(|c| c == "sufficient")
+                || bracket_ends_stack_on_success(line))
         {
             findings.push((
                 line.to_string(),
@@ -140,8 +143,12 @@ fn inspect(contents: &str) -> Vec<(String, &'static str)> {
         }
 
         // A module loaded from outside the system library directories.
+        // `..` components are resolved first so `/lib/../tmp/x.so` does not
+        // pass as a /lib module.
         if let Some(module) = module_path(line)
-            && !TRUSTED_MODULE_DIRS.iter().any(|d| module.starts_with(d))
+            && !TRUSTED_MODULE_DIRS
+                .iter()
+                .any(|d| normalize_path(module).starts_with(d))
         {
             findings.push((
                 line.to_string(),
@@ -175,6 +182,35 @@ fn sweep_hidden_pam_binaries(ctx: &DefenderContext) {
 fn module_path(line: &str) -> Option<&str> {
     line.split_whitespace()
         .find(|token| token.starts_with('/') && token.contains(".so"))
+}
+
+/// Resolve `.` and `..` in an absolute path without touching the disk.
+fn normalize_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// True for a bracketed control (`[success=done default=ignore]`) whose
+/// success action ends the stack (`done`), the bracket form of `sufficient`.
+fn bracket_ends_stack_on_success(line: &str) -> bool {
+    let Some(start) = line.find('[') else {
+        return false;
+    };
+    let Some(end) = line[start..].find(']') else {
+        return false;
+    };
+    line[start + 1..start + end]
+        .split_whitespace()
+        .any(|kv| kv.eq_ignore_ascii_case("success=done"))
 }
 
 /// The control flag of a PAM directive: the second field, lowercased.
@@ -281,5 +317,13 @@ auth       required                    pam_env.so
     #[test]
     fn comments_are_ignored() {
         assert!(inspect("# auth required /tmp/evil.so\n").is_empty());
+    }
+
+    #[test]
+    fn dash_prefix_bracket_done_and_dotdot_paths_do_not_evade() {
+        assert!(!inspect("-auth sufficient pam_permit.so\n").is_empty());
+        assert!(!inspect("auth [success=done default=ignore] pam_permit.so\n").is_empty());
+        assert!(!inspect("auth required /lib/../tmp/.x/pam_evil.so\n").is_empty());
+        assert_eq!(normalize_path("/lib/../tmp/x.so"), "/tmp/x.so");
     }
 }

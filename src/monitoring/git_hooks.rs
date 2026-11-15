@@ -16,17 +16,30 @@ use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 
 /// Well-known hook names defined by git.
 const HOOK_NAMES: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
     "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
     "post-commit",
-    "pre-push",
-    "post-receive",
-    "post-merge",
     "pre-rebase",
     "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
     "update",
+    "proc-receive",
+    "post-receive",
     "post-update",
-    "pre-applypatch",
-    "applypatch-msg",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "post-index-change",
 ];
 
 /// Top-level directories to search for git repositories.
@@ -110,6 +123,59 @@ fn find_repos(root: &Path, max_depth: u32) -> Vec<(PathBuf, PathBuf)> {
         }
     }
     found
+}
+
+/// Every hook git may run for a repo: any non-`.sample` file in the hooks
+/// directory (git runs about twenty names, not just the common ones) plus
+/// the directory named by `core.hooksPath` in the repo config, which moves
+/// hooks somewhere nobody looks.
+fn hook_files(repo: &Path, hooks_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![hooks_dir.to_path_buf()];
+    let config = if repo.join(".git").is_dir() {
+        repo.join(".git").join("config")
+    } else {
+        repo.join("config")
+    };
+    if let Some(text) = crate::core::scan::read_text_lossy(&config) {
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some((k, v)) = t.split_once('=')
+                && k.trim().eq_ignore_ascii_case("hookspath")
+            {
+                let v = v.trim().trim_matches('"');
+                let p = if Path::new(v).is_absolute() {
+                    PathBuf::from(v)
+                } else {
+                    repo.join(v)
+                };
+                dirs.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sample") || !e.path().is_file() {
+                continue;
+            }
+            // Known names or anything executable (git ignores the rest).
+            if HOOK_NAMES.contains(&name.as_str()) || is_executable(&e.path()) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// True when any execute bit is set.
+fn is_executable(p: &Path) -> bool {
+    p.metadata()
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 // ── Hook analysis ─────────────────────────────────────────────────────────────
@@ -206,16 +272,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     for root in &search_roots {
         for (_repo, hooks_dir) in find_repos(root, 4) {
-            if !hooks_dir.is_dir() {
-                continue;
-            }
-
-            for hook_name in HOOK_NAMES {
-                let hook_path = hooks_dir.join(hook_name);
-                if !hook_path.exists() {
-                    continue;
-                }
-
+            for hook_path in hook_files(&_repo, &hooks_dir) {
                 // Only flag executable hooks (sample files shipped by git are
                 // non-executable on purpose).
                 let Ok(meta) = hook_path.metadata() else {

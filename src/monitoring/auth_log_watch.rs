@@ -12,6 +12,9 @@ use std::path::Path;
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 
+/// Most recent part of the log read per run.
+const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+
 use crate::core::{DefenderContext, Finding, Result, Severity};
 
 /// Candidate auth log paths, tried in order.
@@ -172,7 +175,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.log_msg(&format!("[+] Scanning last hour of {}...", path));
 
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match crate::core::scan::read_log_tail(Path::new(path), LOG_TAIL_BYTES) {
         Ok(c) => c,
         Err(e) => {
             ctx.log_msg(&format!("[!] Cannot read {}: {} — skipping", path, e));

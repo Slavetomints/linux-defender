@@ -227,7 +227,7 @@ fn check_php_ini(ctx: &DefenderContext) {
     }
 
     for path in &ini_paths {
-        let Ok(contents) = std::fs::read_to_string(path) else {
+        let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
             continue;
         };
         let path_str = path.display().to_string();
@@ -579,7 +579,7 @@ fn scan_php_dir(dir: &Path, ctx: &DefenderContext, count: &mut usize, scanned: &
             continue;
         }
 
-        let Ok(contents) = std::fs::read_to_string(&p) else {
+        let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(&p)) else {
             continue;
         };
         *scanned += 1;

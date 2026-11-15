@@ -57,7 +57,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.log_msg("[+] Checking crontabs...");
 
-    for user in collect_users()? {
+    for user in crontab_users()? {
         ctx.debug(&format!("Checking crontab for {}", user));
 
         let lines = get_crontab_lines(&user)?;
@@ -209,6 +209,27 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.log_msg("[✓] Crontab check complete");
     Ok(())
+}
+
+/// Every account with a crontab: everyone in /etc/passwd plus every file in
+/// the cron spool. AD/LDAP users on a domain-joined box are not in
+/// /etc/passwd but their crontabs run all the same.
+fn crontab_users() -> Result<Vec<String>> {
+    let mut users = collect_users()?;
+    for dir in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.path().is_file() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') && !users.contains(&name) {
+                    users.push(name);
+                }
+            }
+        }
+    }
+    Ok(users)
 }
 
 /// Return the names of all suspicious patterns that match `job`.

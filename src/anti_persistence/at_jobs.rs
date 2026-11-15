@@ -108,6 +108,20 @@ pub fn run(ctx: &DefenderContext) -> Result {
         };
 
         ctx.log_evidence_line("atq", job);
+        // The job body is the evidence; atrm destroys it. Record the commands
+        // (the environment preamble `at -c` prints is skipped).
+        let body_start = content
+            .lines()
+            .position(|l| l.starts_with("cd ") || l.contains("|| {"))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        for line in content
+            .lines()
+            .skip(body_start)
+            .filter(|l| !l.trim().is_empty())
+        {
+            ctx.log_evidence_line(&format!("at -c {job_id}"), line);
+        }
 
         // Run atrm with stderr captured so it never bleeds into the TUI.
         let atrm_out = Command::new("atrm")

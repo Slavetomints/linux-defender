@@ -1835,14 +1835,24 @@ fn run_scan_module(id: &'static str, is_anti_persistence: bool, ctx: &DefenderCo
             crate::monitoring::run_module(id, ctx)
         }
     }));
-    if outcome.is_err() {
-        ctx.emit(Finding::new(
+    match outcome {
+        Err(_) => ctx.emit(Finding::new(
             Severity::Medium,
             "scan",
             format!("Module {} crashed while scanning and was skipped", id),
             "The module panicked on its input. Its results for this run are incomplete; \
              treat that as suspicious and inspect the data it reads by hand.",
-        ));
+        )),
+        // A module that could not run (not root, a tool missing) produced no
+        // findings. Silence would read as "clean".
+        Ok(Err(e)) => ctx.emit(Finding::new(
+            Severity::Medium,
+            "scan",
+            format!("Module {} did not run: {}", id, e),
+            "No results from this module this run. Fix the cause (run as root, install \
+             the missing tool) and rescan; until then treat this area as unchecked.",
+        )),
+        Ok(Ok(())) => {}
     }
 }
 

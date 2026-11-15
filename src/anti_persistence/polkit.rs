@@ -84,7 +84,7 @@ fn scan_rules_directory(ctx: &DefenderContext, dir: &Path) {
 fn scan_rules_file(ctx: &DefenderContext, path: &Path) {
     ctx.debug(&format!("Scanning polkit rules file: {}", path.display()));
 
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -153,7 +153,7 @@ fn scan_pkla_tree(ctx: &DefenderContext, root: &Path) {
 fn scan_pkla_file(ctx: &DefenderContext, path: &Path) {
     ctx.debug(&format!("Scanning polkit .pkla file: {}", path.display()));
 
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -277,15 +277,17 @@ pub(crate) fn pkla_file_issues(content: &str) -> Vec<PolkitIssue> {
             continue;
         }
 
-        let lower = trimmed.to_lowercase();
+        // `Key = value` with spaces is valid INI and must not evade.
+        let lower: String = trimmed.to_lowercase().split_whitespace().collect();
 
-        if lower == "resultany=yes" {
+        if lower == "resultany=yes" || lower == "resultinactive=yes" {
             result_any_yes = true;
         } else if lower == "resultactive=yes" {
             result_active_yes = true;
-        } else if lower.starts_with("identity=unix-user:*")
-            || lower.starts_with("identity=unix-group:*")
-            || trimmed.eq_ignore_ascii_case("Identity=unix-user:*")
+        } else if let Some(ids) = lower.strip_prefix("identity=")
+            && ids
+                .split(';')
+                .any(|i| i == "unix-user:*" || i == "unix-group:*")
         {
             identity_wildcard = true;
         }
@@ -467,5 +469,11 @@ polkit.addRule(function(action, subject) {
         let content = "resultany=yes\n";
         let issues = pkla_file_issues(content);
         assert!(issues.iter().any(|i| i.severity == Severity::High));
+    }
+
+    #[test]
+    fn spaced_pkla_keys_do_not_evade() {
+        let issues = pkla_file_issues("[x]\nIdentity = unix-user:*\nAction=*\nResultAny = yes\n");
+        assert_eq!(issues.len(), 2);
     }
 }

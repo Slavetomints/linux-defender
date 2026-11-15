@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use crate::core::scan::{effective_line, read_text_file};
+use crate::core::scan::effective_line;
 use crate::core::{
     DefenderContext, Finding, Result, Severity, prompt_yes, require_root, try_clear_immutable,
 };
@@ -26,8 +26,22 @@ pub fn run(ctx: &DefenderContext) -> Result {
 fn check_preload_file(ctx: &DefenderContext) -> Result {
     let path = Path::new(PRELOAD_FILE);
 
-    let Some(contents) = read_text_file(path) else {
+    if std::fs::symlink_metadata(path).is_err() {
         ctx.log_msg(&format!("[✓] {} is absent", PRELOAD_FILE));
+        return Ok(());
+    }
+    // Present but unreadable (FIFO, bad permissions) is not "absent": the
+    // loader may still read it.
+    let Some(contents) = crate::core::scan::read_text_lossy(path) else {
+        ctx.emit(
+            Finding::new(
+                Severity::Critical,
+                "ld_preload",
+                format!("{} exists but could not be read", PRELOAD_FILE),
+                "The file does not exist on a stock system; inspect it with `ls -la` and `stat`.",
+            )
+            .with_path(path.to_path_buf()),
+        );
         return Ok(());
     };
 

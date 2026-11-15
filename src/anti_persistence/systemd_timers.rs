@@ -26,8 +26,12 @@ use crate::core::{
 /// System-level directories that may contain `.timer` units.
 const SYSTEM_TIMER_DIRS: &[&str] = &[
     "/etc/systemd/system",
-    "/usr/lib/systemd/system",
     "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/etc/systemd/user",
+    "/usr/lib/systemd/user",
     "/root/.config/systemd/user",
 ];
 
@@ -54,8 +58,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
+    // /lib is a symlink to /usr/lib on merged-/usr systems; scan each real
+    // directory once.
+    let mut seen = std::collections::HashSet::new();
     for dir in &dirs {
-        if dir.is_dir() {
+        if dir.is_dir() && seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
             scan_timer_dir(ctx, dir);
         }
     }
@@ -83,7 +90,9 @@ fn scan_timer_dir(ctx: &DefenderContext, dir: &Path) {
             continue;
         }
 
-        let Ok(timer_content) = std::fs::read_to_string(&timer_path) else {
+        let Some(timer_content) =
+            crate::core::scan::read_text_lossy(std::path::Path::new(&timer_path))
+        else {
             continue;
         };
 
@@ -92,16 +101,44 @@ fn scan_timer_dir(ctx: &DefenderContext, dir: &Path) {
         // Check timer file for short intervals
         check_timer_interval(ctx, &timer_path, &timer_content, &unit_name);
 
-        // Find and check the paired service file
+        // The paired unit is `Unit=` when set, else `<stem>.service`, and it
+        // may live in any unit directory, not only next to the timer.
         let service_stem = &name_str[..name_str.len() - ".timer".len()];
-        let service_path = dir.join(format!("{}.service", service_stem));
+        let service_name =
+            timer_target(&timer_content).unwrap_or_else(|| format!("{}.service", service_stem));
+        let service_path = find_unit_file(dir, &service_name);
 
         if service_path.is_file()
-            && let Ok(svc_content) = std::fs::read_to_string(&service_path)
+            && let Some(svc_content) =
+                crate::core::scan::read_text_lossy(std::path::Path::new(&service_path))
         {
             check_service_exec(ctx, &service_path, &svc_content, &timer_path, &unit_name);
         }
     }
+}
+
+/// The unit a timer activates, from its `Unit=` directive.
+fn timer_target(content: &str) -> Option<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix("Unit="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Locate unit file `name`, preferring the timer's own directory.
+fn find_unit_file(timer_dir: &Path, name: &str) -> PathBuf {
+    let local = timer_dir.join(name);
+    if local.is_file() {
+        return local;
+    }
+    SYSTEM_TIMER_DIRS
+        .iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .unwrap_or(local)
 }
 
 // ── Timer interval checks ─────────────────────────────────────────────────────
@@ -121,7 +158,9 @@ fn check_timer_interval(ctx: &DefenderContext, timer_path: &Path, content: &str,
         let val = trimmed[eq_pos + 1..].trim();
 
         match key {
-            "OnUnitActiveSec" | "OnBootSec" | "OnStartupSec" => {
+            // Only these repeat. OnBootSec/OnStartupSec/OnActiveSec fire once
+            // after an event, so a short value there is not "every N seconds".
+            "OnUnitActiveSec" | "OnUnitInactiveSec" => {
                 if let Some(secs) = parse_duration_secs(val)
                     && secs < 60
                 {
@@ -285,6 +324,7 @@ fn check_service_exec(
             ctx.remove_path_logged(service_path)
         };
         let tmr_removed = ctx.remove_path_logged(timer_path);
+        ctx.run_remediation(&["systemctl", "daemon-reload"]);
 
         let flag_summary = if reasons.is_empty() {
             format!(
@@ -393,39 +433,49 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
         if let Some(secs) = parse_duration_part(part) {
             total = total.saturating_add(secs);
             found_any = true;
-        } else if part.chars().all(|c| c.is_ascii_digit()) {
-            // A bare number without a unit is treated as seconds.
-            if let Ok(n) = part.parse::<u64>() {
-                total = total.saturating_add(n);
-                found_any = true;
-            }
         }
     }
 
     if found_any { Some(total) } else { None }
 }
 
-/// Seconds for a single component like `10s`, `5min`, `2h`.
-///
-/// The `min` suffix must be checked before `m` to avoid misparse.
-/// The `ms`/`us` suffixes map to 0 — sub-second timers are certainly < 60s.
+/// Seconds for a single component like `10s`, `5min`, `2h`, `1.5s`,
+/// `10sec`, or a glued compound like `1h30m`. Sub-second units count as 0.
 fn parse_duration_part(s: &str) -> Option<u64> {
-    if let Some(n) = s.strip_suffix("min") {
-        n.parse::<u64>().ok().map(|n| n * 60)
-    } else if let Some(n) = s.strip_suffix("ms").or_else(|| s.strip_suffix("us")) {
-        // Sub-second precision — 0 seconds, definitely triggers the < 60 check
-        n.parse::<u64>().ok().map(|_| 0)
-    } else if let Some(n) = s.strip_suffix('s') {
-        n.parse().ok()
-    } else if let Some(n) = s.strip_suffix('m') {
-        n.parse::<u64>().ok().map(|n| n * 60)
-    } else if let Some(n) = s.strip_suffix('h') {
-        n.parse::<u64>().ok().map(|n| n * 3600)
-    } else if let Some(n) = s.strip_suffix('d') {
-        n.parse::<u64>().ok().map(|n| n * 86400)
-    } else {
-        None
+    // Glued compound: split at every digit run.
+    let mut total = 0f64;
+    let mut found = false;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let n: f64 = rest[..num_end].parse().ok()?;
+        let after = &rest[num_end..];
+        let unit_end = after
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(after.len());
+        let unit = &after[..unit_end];
+        let mult = match unit {
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "ms" | "msec" | "us" | "usec" | "ns" | "nsec" => 0.0,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            "w" | "week" | "weeks" => 604800.0,
+            _ => return None,
+        };
+        if unit.is_empty() && !after.is_empty() {
+            return None;
+        }
+        total += n * mult;
+        found = true;
+        rest = &after[unit_end..];
     }
+    found.then_some(total as u64)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -641,5 +691,23 @@ mod tests {
     #[test]
     fn oncalendar_step_1_is_frequent() {
         assert!(oncalendar_is_frequent("*:*:00/1"));
+    }
+
+    #[test]
+    fn more_duration_spellings_parse() {
+        assert_eq!(parse_duration_secs("10sec"), Some(10));
+        assert_eq!(parse_duration_secs("1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs("1.5min"), Some(90));
+        assert_eq!(parse_duration_secs("250msec"), Some(0));
+        assert!(parse_duration_secs("soon").is_none());
+    }
+
+    #[test]
+    fn unit_directive_names_the_paired_service() {
+        assert_eq!(
+            timer_target("[Timer]\nOnCalendar=*:*:*\nUnit=innocent.service\n"),
+            Some("innocent.service".into())
+        );
+        assert_eq!(timer_target("[Timer]\nOnBootSec=5\n"), None);
     }
 }

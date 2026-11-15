@@ -8,21 +8,9 @@
 //! historical brute-force and credential-stuffing analysis.  This module is
 //! optimised for the "what happened in the last 60 minutes?" question.
 
-use std::path::Path;
-
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 
-/// Most recent part of the log read per run.
-const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
-
 use crate::core::{DefenderContext, Finding, Result, Severity};
-
-/// Candidate auth log paths, tried in order.
-const AUTH_LOG_CANDIDATES: &[&str] = &[
-    "/var/log/auth.log",
-    "/var/log/secure",
-    "/var/log/auth.log.1",
-];
 
 /// How far back to look, in seconds.
 const WINDOW_SECS: i64 = 3600;
@@ -163,25 +151,11 @@ pub fn analyse(contents: &str, now: DateTime<FixedOffset>, window_secs: i64) -> 
 
 /// Run recent auth log analysis and emit findings via `ctx`.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let log_path = AUTH_LOG_CANDIDATES
-        .iter()
-        .find(|p| Path::new(p).exists())
-        .copied();
-
-    let Some(path) = log_path else {
-        ctx.log_msg("[!] No auth log found — skipping auth_log_watch");
+    let Some((path, contents)) = super::auth_log::auth_source("-2h") else {
+        ctx.log_msg("[!] No auth log found (auth.log, secure, journal) — skipping auth_log_watch");
         return Ok(());
     };
-
     ctx.log_msg(&format!("[+] Scanning last hour of {}...", path));
-
-    let contents = match crate::core::scan::read_log_tail(Path::new(path), LOG_TAIL_BYTES) {
-        Ok(c) => c,
-        Err(e) => {
-            ctx.log_msg(&format!("[!] Cannot read {}: {} — skipping", path, e));
-            return Ok(());
-        }
-    };
 
     // Classic syslog timestamps are local time, so "now" must carry the local
     // UTC offset.

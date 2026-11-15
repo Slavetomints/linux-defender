@@ -1,17 +1,19 @@
-//! PHP module and webshell detection.
+//! PHP extension (module) auditing.
 //!
-//! Three detection areas:
+//! A malicious PHP extension runs inside every PHP request and survives a
+//! web-root cleanup. Two checks:
 //!
-//! 1. **PHP ini auditing** — scans all `php.ini` / `conf.d/*.ini` files for
-//!    dangerous settings: remote includes, auto-prepend/append persistence,
-//!    non-standard extension paths, and missing security constraints.
-//! 2. **Extension binary auditing** — walks PHP extension directories for
-//!    unknown `.so` files or recently modified ones.
-//! 3. **Webshell pattern scan** — walks web roots for `.php` files containing
-//!    known malicious patterns (eval+base64, `$_GET['cmd']`, etc.).
+//! 1. **Extension loading** — `extension=` / `zend_extension=` lines in any
+//!    PHP ini that load a module by absolute path from outside the standard
+//!    extension directories.
+//! 2. **Extension binaries** — every `.so` in the extension directories that
+//!    no package owns, or whose package checksum no longer matches.
+//!
+//! Other ini settings (allow_url_include, auto_prepend_file, ...) are judged
+//! by `webserver_config`, and webshells by `anti_persistence::webshells`;
+//! this module used to repeat both with different severities.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use crate::core::{DefenderContext, Finding, Result, Severity};
 
@@ -40,15 +42,6 @@ const PHP_INI_DIRECT: &[&str] = &["/etc/php.ini", "/usr/local/etc/php.ini"];
 
 /// Directories where PHP extension `.so` files are expected.
 const PHP_EXT_DIRS: &[&str] = &["/usr/lib/php", "/usr/lib64/php", "/usr/local/lib/php"];
-
-/// Web root directories to scan for webshells.
-const WEB_ROOTS: &[&str] = &["/var/www", "/srv/www", "/usr/share/nginx/html"];
-
-/// Maximum `.php` files to inspect in the webshell scan before bailing out.
-const MAX_PHP_FILES: usize = 10_000;
-
-/// Files larger than this are skipped in the webshell scan.
-const MAX_WEBSHELL_FILE_BYTES: u64 = 500 * 1024;
 
 /// Extensions considered to ship with standard PHP packages.
 const KNOWN_SAFE_EXTENSIONS: &[&str] = &[
@@ -119,72 +112,40 @@ const KNOWN_SAFE_EXTENSIONS: &[&str] = &[
     "zlib",
 ];
 
-/// Seconds in 30 days — extensions modified more recently are suspicious.
-const THIRTY_DAYS_SECS: u64 = 30 * 24 * 60 * 60;
-
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Run all three PHP detection passes and emit findings.
 pub fn run(ctx: &DefenderContext) -> Result {
-    ctx.log_msg("[+] Scanning PHP configuration and webshell indicators...");
+    ctx.log_msg("[+] Auditing PHP extensions...");
     check_php_ini(ctx);
     check_extension_dirs(ctx);
-    check_webroot_php(ctx);
     ctx.log_msg("[✓] PHP module scan complete");
     Ok(())
 }
 
 // ── 1. PHP ini auditing ───────────────────────────────────────────────────────
 
-/// Collect all candidate PHP ini file paths from well-known directories.
+/// Every PHP ini file: the flat ones plus every `*.ini` anywhere under the
+/// `/etc/php*` trees (Debian keeps them at `/etc/php/<ver>/<sapi>/`, one
+/// level deeper than the old lookup searched).
 fn collect_ini_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-
-    // Direct flat files
-    for p in PHP_INI_DIRECT {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            paths.push(pb);
-        }
+    let mut paths: Vec<PathBuf> = PHP_INI_DIRECT
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    for base in PHP_ETC_DIRS
+        .iter()
+        .chain(["/etc/php.d", "/etc/opt/remi"].iter())
+    {
+        paths.extend(
+            walkdir(Path::new(base))
+                .into_iter()
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ini")),
+        );
     }
-
-    // Versioned /etc/phpX.Y directories
-    for base in PHP_ETC_DIRS {
-        let base_path = Path::new(base);
-        if !base_path.is_dir() {
-            continue;
-        }
-        // /etc/phpX.Y/php.ini
-        let top_ini = base_path.join("php.ini");
-        if top_ini.is_file() {
-            paths.push(top_ini);
-        }
-        // /etc/phpX.Y/<sapi>/php.ini  (cli, apache2, fpm, …)
-        if let Ok(entries) = std::fs::read_dir(base_path) {
-            for entry in entries.flatten() {
-                let ep = entry.path();
-                if ep.is_dir() {
-                    let sapi_ini = ep.join("php.ini");
-                    if sapi_ini.is_file() {
-                        paths.push(sapi_ini);
-                    }
-                    // /etc/phpX.Y/<sapi>/conf.d/*.ini
-                    let conf_d = ep.join("conf.d");
-                    if conf_d.is_dir()
-                        && let Ok(confs) = std::fs::read_dir(&conf_d)
-                    {
-                        for cf in confs.flatten() {
-                            let cp = cf.path();
-                            if cp.extension().and_then(|e| e.to_str()) == Some("ini") {
-                                paths.push(cp);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    paths.sort();
+    paths.dedup();
     paths
 }
 
@@ -218,107 +179,31 @@ fn is_standard_ext_path(path: &str) -> bool {
         || path.starts_with("/usr/lib/aarch64-linux-gnu/php")
 }
 
-/// Scan all discovered PHP ini files for dangerous settings.
+/// Report `extension=` lines that load a module from outside the standard
+/// extension directories.
 fn check_php_ini(ctx: &DefenderContext) {
-    let ini_paths = collect_ini_paths();
-    if ini_paths.is_empty() {
-        ctx.log_msg("  [~] No PHP ini files found");
-        return;
-    }
-
-    for path in &ini_paths {
-        let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
+    for path in collect_ini_paths() {
+        let Some(contents) = crate::core::scan::read_text_lossy(&path) else {
             continue;
         };
-        let path_str = path.display().to_string();
-
-        let mut saw_disable_functions = false;
-        let mut saw_open_basedir = false;
-
         for line in contents.lines() {
             let Some((key, val)) = parse_ini_setting(line) else {
                 continue;
             };
-
-            match key.as_str() {
-                "extension" | "zend_extension" => {
-                    // Absolute paths outside standard dirs are suspicious
-                    if val.starts_with('/') && !is_standard_ext_path(&val) {
-                        ctx.emit(Finding::new(
-                            Severity::High,
-                            "php_modules",
-                            format!("Non-standard PHP extension loaded from {val}"),
-                            format!("file: {path_str}\nline: {line}"),
-                        ));
-                    }
-                }
-                "auto_prepend_file" | "auto_append_file" => {
-                    if !val.is_empty() && val != "none" {
-                        ctx.emit(Finding::new(
-                            Severity::Critical,
-                            "php_modules",
-                            format!("PHP {key} set: {val}"),
-                            format!("file: {path_str}\nline: {line}\nClassic persistence: code runs on every PHP request."),
-                        ));
-                    }
-                }
-                "disable_functions" => {
-                    saw_disable_functions = true;
-                    if val.is_empty() {
-                        ctx.emit(Finding::new(
-                            Severity::Medium,
-                            "php_modules",
-                            "PHP disable_functions is empty — dangerous built-ins callable",
-                            format!("file: {path_str}"),
-                        ));
-                    }
-                }
-                "open_basedir" => {
-                    saw_open_basedir = true;
-                    if val.is_empty() {
-                        ctx.emit(Finding::new(
-                            Severity::Info,
-                            "php_modules",
-                            "PHP open_basedir not set — filesystem not restricted",
-                            format!("file: {path_str}"),
-                        ));
-                    }
-                }
-                "allow_url_fopen" if val == "1" || val.eq_ignore_ascii_case("on") => {
-                    ctx.emit(Finding::new(
-                        Severity::Info,
-                        "php_modules",
-                        "PHP allow_url_fopen is enabled",
-                        format!("file: {path_str}\nline: {line}"),
-                    ));
-                }
-                "allow_url_include" if val == "1" || val.eq_ignore_ascii_case("on") => {
-                    ctx.emit(Finding::new(
+            if (key == "extension" || key == "zend_extension")
+                && val.starts_with('/')
+                && !is_standard_ext_path(&val)
+            {
+                ctx.emit(
+                    Finding::new(
                         Severity::High,
                         "php_modules",
-                        "PHP allow_url_include is enabled — remote code include possible",
-                        format!("file: {path_str}\nline: {line}"),
-                    ));
-                }
-                _ => {}
+                        format!("PHP loads an extension from {val}"),
+                        format!("file: {}\nline: {line}", path.display()),
+                    )
+                    .with_path(path.clone()),
+                );
             }
-        }
-
-        if !saw_disable_functions {
-            ctx.emit(Finding::new(
-                Severity::Medium,
-                "php_modules",
-                "PHP disable_functions not set in this ini",
-                format!("file: {path_str}"),
-            ));
-        }
-        if !saw_open_basedir {
-            ctx.emit(Finding::new(
-                Severity::Info,
-                "php_modules",
-                "PHP open_basedir not configured in this ini",
-                format!("file: {path_str}"),
-            ));
         }
     }
 }
@@ -347,49 +232,50 @@ pub fn is_known_extension(filename: &str) -> bool {
     KNOWN_SAFE_EXTENSIONS.contains(&base.as_str())
 }
 
-/// Recursively walk PHP extension directories and flag unknown or recently
-/// modified `.so` files.
+/// Flag extension `.so` files no package owns, or that changed since
+/// install. A name allow-list cannot tell a trojaned `mysqli.so` from the
+/// real one; the package database can.
 fn check_extension_dirs(ctx: &DefenderContext) {
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(THIRTY_DAYS_SECS))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-
+    use crate::core::pkg::{PkgManager, PkgVerifier, detect_package_manager, owning_package};
+    let pm = detect_package_manager();
+    let verifier = PkgVerifier::with_manager(pm);
     for dir in PHP_EXT_DIRS {
-        let dir_path = Path::new(dir);
-        if !dir_path.is_dir() {
-            continue;
-        }
-        for entry in walkdir(dir_path) {
-            let name = match entry.file_name().and_then(|n| n.to_str()) {
-                Some(n) if n.ends_with(".so") => n.to_owned(),
-                _ => continue,
+        for entry in walkdir(Path::new(dir)) {
+            let Some(name) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.ends_with(".so"))
+            else {
+                continue;
             };
             let path_str = entry.display().to_string();
-
-            if !is_known_extension(&name) {
-                ctx.emit(Finding::new(
+            let (severity, why) = if pm == PkgManager::Unknown {
+                if is_known_extension(name) {
+                    continue;
+                }
+                (
                     Severity::Medium,
+                    "not a standard extension name (no package manager to check)",
+                )
+            } else if owning_package(&path_str, pm).is_none() {
+                (Severity::High, "no package owns this extension")
+            } else if !verifier.is_pristine(&entry) {
+                (
+                    Severity::Critical,
+                    "package-owned but modified since install",
+                )
+            } else {
+                continue;
+            };
+            ctx.emit(
+                Finding::new(
+                    severity,
                     "php_modules",
-                    format!("Unknown PHP extension binary: {path_str}"),
-                    format!("file: {path_str}\nNot in the known-safe extension list."),
-                ));
-            }
-
-            if let Ok(meta) = std::fs::metadata(&entry)
-                && let Ok(mtime) = meta.modified()
-                && mtime > cutoff
-            {
-                let age = mtime
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                ctx.emit(Finding::new(
-                    Severity::High,
-                    "php_modules",
-                    format!("Recently modified PHP extension: {name}"),
-                    format!("file: {path_str}\nmtime epoch: {age}"),
-                ));
-            }
+                    format!("PHP extension {name}: {why}"),
+                    format!("file: {path_str}"),
+                )
+                .with_path(entry.clone()),
+            );
         }
     }
 }
@@ -518,81 +404,6 @@ pub fn contains_webshell_pattern(contents: &str) -> Option<(Severity, &'static s
         }
     }
     None
-}
-
-/// Walk all web roots and emit a finding for each PHP file that matches a
-/// known webshell pattern.
-fn check_webroot_php(ctx: &DefenderContext) {
-    let mut count = 0usize;
-    let mut scanned = 0usize;
-
-    for root in WEB_ROOTS {
-        let root_path = Path::new(root);
-        if !root_path.is_dir() {
-            continue;
-        }
-        scan_php_dir(root_path, ctx, &mut count, &mut scanned);
-        if count >= MAX_PHP_FILES {
-            ctx.log_msg(&format!(
-                "  [!] Webshell scan stopped at {MAX_PHP_FILES} PHP files limit"
-            ));
-            break;
-        }
-    }
-
-    ctx.log_msg(&format!(
-        "  [+] Webshell scan: {scanned} PHP files inspected"
-    ));
-}
-
-/// Recursively scan a directory for PHP webshells, updating counters in place.
-fn scan_php_dir(dir: &Path, ctx: &DefenderContext, count: &mut usize, scanned: &mut usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        if *count >= MAX_PHP_FILES {
-            return;
-        }
-        let p = entry.path();
-        if p.is_symlink() {
-            continue;
-        }
-        if p.is_dir() {
-            scan_php_dir(&p, ctx, count, scanned);
-            continue;
-        }
-        if p.extension().and_then(|e| e.to_str()) != Some("php") {
-            continue;
-        }
-        *count += 1;
-        if (*count).is_multiple_of(1000) {
-            ctx.log_msg(&format!(
-                "  [+] Webshell scan: {count} PHP files checked..."
-            ));
-        }
-
-        // Skip oversized files
-        if let Ok(meta) = std::fs::metadata(&p)
-            && meta.len() > MAX_WEBSHELL_FILE_BYTES
-        {
-            continue;
-        }
-
-        let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(&p)) else {
-            continue;
-        };
-        *scanned += 1;
-
-        if let Some((severity, label)) = contains_webshell_pattern(&contents) {
-            ctx.emit(Finding::new(
-                severity,
-                "php_modules",
-                format!("Possible webshell: {label}"),
-                format!("file: {}", p.display()),
-            ));
-        }
-    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

@@ -22,6 +22,7 @@ pub use context::{DefenderContext, LOG_DIR, log_path, open_private_append, redac
 pub use error::{DefenderError, Result};
 pub use finding::{Action, Finding, Severity, Verdict};
 pub use utils::{
-    UserAccount, collect_accounts, collect_users, prompt_string, prompt_string_default, prompt_yes,
-    require_root, strip_ansi, truncate_chars, try_clear_immutable,
+    UserAccount, collect_accounts, collect_users, program_name_matches, prompt_string,
+    prompt_string_default, prompt_yes, require_root, strip_ansi, truncate_chars,
+    try_clear_immutable,
 };

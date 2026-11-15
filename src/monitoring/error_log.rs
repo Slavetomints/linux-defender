@@ -18,6 +18,8 @@ const ERROR_LOG_CANDIDATES: &[&str] = &[
     "/var/log/nginx/error.log",
     "/var/log/apache2/error.log",
     "/var/log/httpd/error_log",
+    "/var/log/httpd/ssl_error_log",
+    "/var/log/php-fpm/www-error.log",
 ];
 
 /// Number of recent lines to analyse.
@@ -26,8 +28,31 @@ const MAX_LINES: usize = 5000;
 /// Number of error lines from one IP that triggers a repeat-offender finding.
 const REPEAT_OFFENDER_THRESHOLD: usize = 50;
 
-/// Patterns that indicate code execution through a CGI or PHP interpreter.
-const CODE_EXEC_PATTERNS: &[&str] = &["FastCGI", "PHP", "eval("];
+/// Error-log text that points at exploitation through PHP or CGI: command
+/// execution functions failing or being called, remote/stream includes, and
+/// eval'd code. Plain "PHP" or "FastCGI" matched every notice and upstream
+/// timeout, which drowned the real hits.
+const CODE_EXEC_PATTERNS: &[&str] = &[
+    "eval()'d code",
+    "assert(): ",
+    "system(): ",
+    "exec(): ",
+    "shell_exec(): ",
+    "passthru(): ",
+    "proc_open(): ",
+    "popen(): ",
+    "Unable to fork",
+    "include(http",
+    "include_once(http",
+    "require(http",
+    "require_once(http",
+    "php://input",
+    "php://filter",
+    "data://text",
+    "expect://",
+    "allow_url_include",
+    "has been disabled for security reasons",
+];
 
 /// Substrings indicating a sensitive path was probed via an error.
 const SENSITIVE_PATH_PREFIXES: &[&str] = &["/etc/", "/root/"];
@@ -162,23 +187,31 @@ pub fn analyse(contents: &str) -> Vec<(Severity, String, String)> {
 
 /// Run error log analysis and emit findings via `ctx`.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let log_path = ERROR_LOG_CANDIDATES
+    let present: Vec<&str> = ERROR_LOG_CANDIDATES
         .iter()
-        .find(|p| Path::new(p).exists())
-        .copied();
-
-    let Some(path) = log_path else {
+        .copied()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    if present.is_empty() {
         ctx.log_msg("[!] No web error log found — skipping");
         return Ok(());
-    };
+    }
+    // Every log that exists: HTTPS errors go to a separate file on RHEL.
+    for path in present {
+        run_one(ctx, path);
+    }
+    Ok(())
+}
 
+/// Analyse one error log.
+fn run_one(ctx: &DefenderContext, path: &str) {
     ctx.log_msg(&format!("[+] Analysing {}...", path));
 
     let contents = match crate::core::scan::read_log_tail(Path::new(path), LOG_TAIL_BYTES) {
         Ok(c) => c,
         Err(e) => {
             ctx.log_msg(&format!("[!] Cannot read {}: {} — skipping", path, e));
-            return Ok(());
+            return;
         }
     };
 
@@ -189,10 +222,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     ctx.log_msg(&format!(
-        "[✓] Error log analysis complete — {} finding(s)",
-        count
+        "[✓] Error log analysis of {} complete — {} finding(s)",
+        path, count
     ));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -200,16 +232,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_code_exec_detects_fastcgi() {
-        assert!(is_code_exec(
+    fn routine_php_and_fastcgi_errors_are_not_code_execution() {
+        assert!(!is_code_exec(
             "2024/01/01 00:00:00 [error] recv() failed: FastCGI timeout"
+        ));
+        assert!(!is_code_exec(
+            "PHP Notice:  Undefined index: page in /var/www/html/index.php on line 4"
         ));
     }
 
     #[test]
-    fn is_code_exec_detects_php() {
+    fn exploitation_indicators_are_code_execution() {
         assert!(is_code_exec(
-            "PHP Fatal error: Uncaught Error: Call to undefined function"
+            "PHP Warning:  system(): Unable to fork [id] in /var/www/html/up/x.php on line 1"
+        ));
+        assert!(is_code_exec(
+            "PHP Warning:  include(http://evil/s.txt): failed to open stream"
+        ));
+        assert!(is_code_exec(
+            "PHP Parse error: syntax error in /x.php(3) : eval()'d code on line 1"
         ));
     }
 
@@ -280,6 +321,7 @@ mod tests {
     fn analyse_flags_high_findings() {
         let log = concat!(
             "2024/01/01 [error] FastCGI upstream timed out\n",
+            "2024/01/01 [error] PHP Warning: system(): Unable to fork [id]\n",
             "[Mon Jan 01] [error] [client 1.2.3.4] Permission denied: /etc/shadow\n",
             "2024/01/01 [error] invalid URI: /../../etc/passwd is invalid\n",
         );

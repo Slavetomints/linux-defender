@@ -133,20 +133,77 @@ pub struct Dependency {
     pub port: u16,
 }
 
-/// Remote endpoints of the established outbound TCP connections right now.
+/// Ports a scored service may legitimately depend on: databases, the AD
+/// server (Kerberos, LDAP, global catalog), DNS and NTP. Only connections to
+/// these ports are carried over automatically.
+pub const DEPENDENCY_PORTS: &[u16] = &[53, 88, 123, 389, 464, 636, 1433, 3268, 3269, 3306, 5432];
+
+/// Processes whose connections are never carried over, whatever the port:
+/// shells, interpreters and network tools are what a reverse shell runs as.
+const NEVER_ALLOW_PROCS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "busybox", "python", "python3", "perl", "ruby", "php",
+    "nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "openssl", "ssh",
+];
+
+/// Operator-maintained list of peers the box needs (`ip:port` per line,
+/// `#` comments). Covers idle connections that happen to be closed when the
+/// firewall is applied (a DB pool that has not reconnected yet).
+pub const DEPENDENCIES_FILE: &str = "/etc/linux-defender/dependencies.conf";
+
+/// Parse [`DEPENDENCIES_FILE`] content.
+pub fn parse_dependencies_file(text: &str) -> Vec<Dependency> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| {
+            let (ip, port) = l.rsplit_once(':')?;
+            Some(Dependency {
+                addr: ip.trim_matches(|c| c == '[' || c == ']').parse().ok()?,
+                port: port.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Whether a live outbound connection may be carried over: dependency port,
+/// and owned by a known process that is not a shell or network tool.
+fn may_carry_over(port: u16, proc_name: Option<&str>) -> bool {
+    DEPENDENCY_PORTS.contains(&port)
+        && proc_name.is_some_and(|n| !crate::core::program_name_matches(n, NEVER_ALLOW_PROCS))
+}
+
+/// Peers to keep reachable after nftbuild applies its output-drop policy.
 ///
-/// On the Nov 14 Ecom box this was the MSSQL server on :1433 and the AD
-/// server on :88/:389; nftbuild's output policy drop cut all of them and
-/// took the storefront down.
+/// On the Nov 14 Ecom box nftbuild cut the MSSQL server (:1433) and the AD
+/// server (:88/:389) and took the storefront down. But keeping *every*
+/// connection that happens to be open would also keep a red team reverse
+/// shell open, permanently, in /etc/nftables.conf. So only live connections
+/// to [`DEPENDENCY_PORTS`] from non-shell processes are carried over, plus
+/// whatever the operator lists in [`DEPENDENCIES_FILE`].
 pub fn live_dependencies() -> Vec<Dependency> {
+    use std::collections::HashSet;
     let sockets = crate::core::procnet::all_sockets();
-    let mut deps: Vec<Dependency> = crate::core::procnet::outbound(&sockets)
+    let out = crate::core::procnet::outbound(&sockets);
+    let inodes: HashSet<u64> = out.iter().map(|s| s.inode).collect();
+    let owners = crate::core::procnet::inode_owners(&inodes);
+    let mut deps: Vec<Dependency> = out
         .into_iter()
+        .filter(|s| {
+            let name = owners.get(&s.inode).and_then(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|c| c.trim().to_string())
+            });
+            may_carry_over(s.remote_port, name.as_deref())
+        })
         .map(|s| Dependency {
             addr: s.remote,
             port: s.remote_port,
         })
         .collect();
+    if let Ok(text) = std::fs::read_to_string(DEPENDENCIES_FILE) {
+        deps.extend(parse_dependencies_file(&text));
+    }
     deps.sort();
     deps.dedup();
     deps
@@ -292,6 +349,33 @@ mod tests {
         ];
         let rules = dependency_rules(&deps);
         assert!(rules.contains("ip daddr 172.20.240.120 tcp dport 1433"));
+        assert!(
+            !may_carry_over(4444, Some("dotnet")),
+            "not a dependency port"
+        );
+        assert!(
+            !may_carry_over(443, Some("bash")),
+            "443 is not carried over at all"
+        );
+        assert!(
+            !may_carry_over(53, Some("bash")),
+            "a shell on 53 is a tunnel, not a resolver"
+        );
+        assert!(!may_carry_over(1433, None), "unknown owner");
+        assert!(may_carry_over(1433, Some("dotnet")));
+        assert_eq!(
+            parse_dependencies_file("# db\n172.20.240.120:1433\n[fd00::1]:88 # ad\n\nbad\n"),
+            vec![
+                Dependency {
+                    addr: "172.20.240.120".parse().unwrap(),
+                    port: 1433
+                },
+                Dependency {
+                    addr: "fd00::1".parse().unwrap(),
+                    port: 88
+                },
+            ]
+        );
         assert!(rules.contains("ip daddr 172.20.240.100 tcp dport 88"));
         assert!(rules.contains("ip saddr 172.20.240.100 udp dport { 137, 138 } drop"));
         let cfg = format!("flush ruleset\n{rules}");

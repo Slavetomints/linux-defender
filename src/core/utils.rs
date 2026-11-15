@@ -169,6 +169,38 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+/// True when the program name `name` is one of `patterns`, allowing only a
+/// version suffix (`python3.11`, `php8.2`, `php-fpm8.2`, `php8.1-fpm`).
+///
+/// A bare prefix test let `sh` match `sha256sum`, `shuf` and `shutdown`, and
+/// `go` match anything starting with "go".
+///
+/// # Examples
+///
+/// ```
+/// use linux_defender::core::program_name_matches;
+///
+/// assert!(program_name_matches("python3.11", &["python3"]));
+/// assert!(program_name_matches("php8.2-fpm", &["php"]));
+/// assert!(!program_name_matches("sha256sum", &["sh"]));
+/// assert!(!program_name_matches("gocryptfs", &["go"]));
+/// ```
+pub fn program_name_matches(name: &str, patterns: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = base.trim_end_matches(" (deleted)");
+    patterns.iter().any(|p| {
+        let Some(rest) = base.strip_prefix(&p.to_ascii_lowercase()) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let rest = rest.strip_prefix(['-', '.', '_']).unwrap_or(rest);
+        rest.starts_with(|c: char| c.is_ascii_digit()) || rest == "fpm" || rest.starts_with("fpm")
+    })
+}
+
 /// Strip ANSI/VT100 escape sequences so raw output renders cleanly in ratatui.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

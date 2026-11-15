@@ -51,6 +51,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub port_map: bool,
 
+    /// Audit PHP extensions for unpackaged or modified .so files
+    #[arg(long)]
+    pub php_modules: bool,
+
     /// Scan for hidden ELF binaries in web roots and temp directories
     #[arg(long)]
     pub hidden_elf: bool,
@@ -165,7 +169,10 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     let wanted: &[(&str, bool)] = &[
         ("auth_log", args.all || args.auth_log_analysis),
         ("port_map", args.all || args.port_map),
-        ("hidden_elf", args.all || args.hidden_elf),
+        ("php_modules", args.all || args.php_modules),
+        // Covered by elf_disguise (hidden ELF, wrong extension, web roots)
+        // and attacker_tools (temp dirs); kept for an explicit request.
+        ("hidden_elf", args.hidden_elf),
         ("deleted_binaries", args.all || args.deleted_binaries),
         ("process_tree", args.all || args.process_tree),
         ("recently_modified", args.all || args.recently_modified),
@@ -223,6 +230,7 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "auth_log" => auth_log::run(ctx),
         "port_map" => port_map::run(ctx),
         "hidden_elf" => hidden_elf::run(ctx),
+        "php_modules" => php_modules::run(ctx),
         "deleted_binaries" => deleted_binaries::run(ctx),
         "process_tree" => process_tree::run(ctx),
         "recently_modified" => recently_modified::run(ctx),

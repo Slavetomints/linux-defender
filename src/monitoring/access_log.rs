@@ -15,8 +15,12 @@ use crate::core::{DefenderContext, Finding, Result, Severity};
 /// Candidate access log paths, tried in order.
 const ACCESS_LOG_CANDIDATES: &[&str] = &[
     "/var/log/nginx/access.log",
+    "/var/log/nginx/ssl_access.log",
     "/var/log/apache2/access.log",
+    "/var/log/apache2/other_vhosts_access.log",
     "/var/log/httpd/access_log",
+    // RHEL/Rocky httpd logs HTTPS separately; the scored HTTPS site lives here.
+    "/var/log/httpd/ssl_access_log",
 ];
 
 /// Number of recent lines to analyse.
@@ -103,7 +107,21 @@ pub fn parse_line(line: &str) -> Option<AccessEntry> {
 
 /// Return `true` if the path/URI suggests a directory traversal attempt.
 pub fn is_traversal(uri: &str) -> bool {
-    uri.contains("..")
+    // A path segment of `..`, raw or URL-encoded (single or double). A bare
+    // `..` inside a name (`/files/report..old`) is not traversal.
+    let lower = uri.to_ascii_lowercase();
+    [
+        "../",
+        "..\\",
+        "/..",
+        "%2e%2e",
+        "..%2f",
+        "..%5c",
+        "%252e%252e",
+        "%c0%ae%c0%ae",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 /// Return `true` if the request looks like a webshell parameter probe.
@@ -130,74 +148,74 @@ pub fn is_script_download(entry: &AccessEntry) -> bool {
 }
 
 /// Analyse access log contents and return structured findings.
+///
+/// Findings are aggregated per source IP and category: a nikto run used to
+/// produce one High finding per request (thousands), burying everything
+/// else. Requests from loopback (our own service checks) are ignored.
 pub fn analyse(contents: &str) -> Vec<(Severity, String, String)> {
+    use std::collections::BTreeMap;
     let lines: Vec<&str> = contents.lines().collect();
     let start = lines.len().saturating_sub(MAX_LINES);
     let recent = &lines[start..];
 
-    let mut findings: Vec<(Severity, String, String)> = Vec::new();
+    // (category, ip) -> (severity, count, example lines)
+    let mut groups: BTreeMap<(&'static str, String), (Severity, usize, Vec<String>)> =
+        BTreeMap::new();
     let mut not_found_by_ip: HashMap<String, usize> = HashMap::new();
 
     for line in recent {
         let Some(entry) = parse_line(line) else {
             continue;
         };
+        if entry.ip == "127.0.0.1" || entry.ip == "::1" {
+            continue;
+        }
 
-        if is_traversal(&entry.uri) {
-            findings.push((
-                Severity::High,
-                format!(
-                    "Directory traversal: {} {} ({})",
-                    entry.method, entry.uri, entry.ip
-                ),
-                format!(
-                    "ip: {}\nmethod: {}\nuri: {}\nstatus: {}",
-                    entry.ip, entry.method, entry.uri, entry.status
-                ),
-            ));
+        let hit = if is_traversal(&entry.uri) {
+            Some(("Directory traversal", Severity::High))
         } else if is_webshell_probe(&entry) {
-            findings.push((
-                Severity::High,
-                format!(
-                    "Webshell probe: {} {} ({})",
-                    entry.method, entry.uri, entry.ip
-                ),
-                format!(
-                    "ip: {}\nmethod: {}\nuri: {}\nstatus: {}",
-                    entry.ip, entry.method, entry.uri, entry.status
-                ),
-            ));
+            Some(("Webshell probe", Severity::High))
         } else if is_scanner_ua(&entry.ua) {
-            findings.push((
-                Severity::High,
-                format!(
-                    "Scanner UA from {}: {}",
-                    entry.ip,
-                    crate::core::truncate_chars(&entry.ua, 80)
-                ),
-                format!(
-                    "ip: {}\nua: {}\nuri: {}\nstatus: {}",
-                    entry.ip, entry.ua, entry.uri, entry.status
-                ),
-            ));
+            Some(("Scanner UA", Severity::High))
         } else if is_script_download(&entry) {
-            findings.push((
-                Severity::Medium,
-                format!(
-                    "Script download: {} {} ({})",
-                    entry.method, entry.path, entry.ip
-                ),
-                format!(
-                    "ip: {}\npath: {}\nstatus: {}\nmethod: {}",
-                    entry.ip, entry.path, entry.status, entry.method
-                ),
-            ));
+            Some(("Script download", Severity::Medium))
+        } else {
+            None
+        };
+        if let Some((category, severity)) = hit {
+            let g = groups
+                .entry((category, entry.ip.clone()))
+                .or_insert((severity, 0, Vec::new()));
+            g.1 += 1;
+            if g.2.len() < 10 {
+                g.2.push(format!(
+                    "{} {} -> {} ua={}",
+                    entry.method,
+                    entry.uri,
+                    entry.status,
+                    crate::core::truncate_chars(&entry.ua, 60)
+                ));
+            }
         }
 
         if entry.status == 404 {
             *not_found_by_ip.entry(entry.ip.clone()).or_insert(0) += 1;
         }
     }
+
+    let mut findings: Vec<(Severity, String, String)> = groups
+        .into_iter()
+        .map(|((category, ip), (severity, count, examples))| {
+            (
+                severity,
+                format!("{category} from {ip}: {count} request(s)"),
+                format!(
+                    "ip: {ip}\nrequests: {count}\nexamples:\n  {}",
+                    examples.join("\n  ")
+                ),
+            )
+        })
+        .collect();
 
     // 404-storm scanners
     let mut scanner_ips: Vec<(&String, usize)> = not_found_by_ip
@@ -223,37 +241,48 @@ pub fn analyse(contents: &str) -> Vec<(Severity, String, String)> {
 
 /// Run access log analysis and emit findings via `ctx`.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let log_path = ACCESS_LOG_CANDIDATES
+    let present: Vec<&str> = ACCESS_LOG_CANDIDATES
         .iter()
-        .find(|p| Path::new(p).exists())
-        .copied();
-
-    let Some(path) = log_path else {
+        .copied()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    if present.is_empty() {
         ctx.log_msg("[!] No web access log found — skipping");
         return Ok(());
-    };
+    }
+    for path in present {
+        run_one(ctx, path);
+    }
+    Ok(())
+}
 
+/// Analyse one access log.
+fn run_one(ctx: &DefenderContext, path: &str) {
     ctx.log_msg(&format!("[+] Analysing {}...", path));
 
     let contents = match crate::core::scan::read_log_tail(Path::new(path), LOG_TAIL_BYTES) {
         Ok(c) => c,
         Err(e) => {
             ctx.log_msg(&format!("[!] Cannot read {}: {} — skipping", path, e));
-            return Ok(());
+            return;
         }
     };
 
     let results = analyse(&contents);
     let count = results.len();
     for (severity, summary, detail) in results {
-        ctx.emit(Finding::new(severity, "access_log", summary, detail));
+        ctx.emit(Finding::new(
+            severity,
+            "access_log",
+            format!("{summary} ({path})"),
+            detail,
+        ));
     }
 
     ctx.log_msg(&format!(
-        "[✓] Access log analysis complete — {} finding(s)",
-        count
+        "[✓] Access log analysis of {} complete — {} finding(s)",
+        path, count
     ));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -417,5 +446,29 @@ mod tests {
         {
             assert!(SCANNER_404_THRESHOLD >= 10);
         }
+    }
+
+    #[test]
+    fn floods_are_aggregated_and_encoded_traversal_is_caught() {
+        let lines: String = (0..500)
+            .map(|i| format!(
+                r#"6.6.6.6 - - [01/Jan/2024:00:00:00 +0000] "GET /x{i}/..%2f..%2fetc/passwd HTTP/1.1" 400 0 "-" "curl"{}"#,
+                "\n"
+            ))
+            .collect();
+        let results = analyse(&lines);
+        let trav: Vec<_> = results
+            .iter()
+            .filter(|(_, s, _)| s.contains("traversal"))
+            .collect();
+        assert_eq!(trav.len(), 1);
+        assert!(trav[0].1.contains("500 request"));
+        assert!(!is_traversal("/files/report..old"));
+    }
+
+    #[test]
+    fn loopback_requests_are_ignored() {
+        let line = r#"127.0.0.1 - - [01/Jan/2024:00:00:00 +0000] "GET /../../etc/passwd HTTP/1.0" 404 0 "-" "curl""#;
+        assert!(analyse(line).is_empty());
     }
 }

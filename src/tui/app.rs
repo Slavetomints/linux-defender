@@ -56,7 +56,6 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("pspy", "Process spy"),
     ("network_watch", "Network snapshot"),
     ("auth_log", "Auth log brute-force analysis"),
-    ("hidden_elf", "Hidden ELF binaries"),
     ("deleted_binaries", "Deleted running binaries"),
     ("process_tree", "Process tree anomalies"),
     ("recently_modified", "Recently-modified binaries"),
@@ -74,6 +73,7 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("binary_integrity", "Binary integrity baseline"),
     ("git_hooks", "Malicious git hooks"),
     ("webserver_config", "Webserver config audit"),
+    ("php_modules", "PHP extension audit"),
     ("apt_sources", "APT source integrity"),
     ("bind_mounts", "Bind/overlay mount detection"),
 ];
@@ -219,12 +219,6 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     ),
     // ── Monitoring ─────────────────────────────────────────────────────────
     (
-        "hidden_elf",
-        "Hidden ELF binaries",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
         "deleted_binaries",
         "Deleted running binaries",
         false,
@@ -342,6 +336,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     (
         "malicious_binaries",
         "Malicious/modified binaries",
+        false,
+        ScanInterval::OnDemand,
+    ),
+    (
+        "php_modules",
+        "PHP extension audit",
         false,
         ScanInterval::OnDemand,
     ),
@@ -2625,9 +2625,15 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                                 o.regressions.join(", ")
                                             )
                                         } else {
+                                            let kept: Vec<String> = o
+                                                .dependencies
+                                                .iter()
+                                                .map(|d| format!("{}:{}", d.addr, d.port))
+                                                .collect();
                                             format!(
-                                                "nftbuild applied; {} dependency peer(s) kept open, all scored checks still up",
-                                                o.dependencies.len()
+                                                "nftbuild applied; kept open: {}; all scored checks still up (list idle peers in {})",
+                                                if kept.is_empty() { "none".to_string() } else { kept.join(", ") },
+                                                crate::tools::nftbuild::DEPENDENCIES_FILE
                                             )
                                         };
                                         (o.config, summary)

@@ -14,15 +14,15 @@ use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 /// Process families whose children are suspicious when they spawn shells or
 /// network tools.
 const WEB_SERVER_NAMES: &[&str] = &[
-    "apache2", "httpd", "nginx", "lighttpd", "php-fpm", "php", "php8.2", "php8.1", "php8.0",
-    "php7.4", "uwsgi", "gunicorn", "unicorn", "tomcat", "catalina",
-    "java", // java covers Tomcat/Spring
+    "apache2", "httpd", "nginx", "lighttpd", "php-fpm", "php", "uwsgi", "gunicorn", "unicorn",
+    "tomcat", "catalina", "java",   // java covers Tomcat/Spring
+    "dotnet", // ASP.NET Core / Kestrel (nopCommerce on the Ecom box)
 ];
 
 /// Mail server process name patterns for parent-process classification.
 const MAIL_SERVER_NAMES: &[&str] = &[
     "postfix",
-    "master",
+    "master", // postfix's master daemon
     "smtpd",
     "qmgr",
     "pickup",
@@ -176,11 +176,8 @@ fn base_name(exe_or_name: &str) -> &str {
 
 /// Return true if `name` case-insensitively equals or starts with any pattern in `patterns`.
 fn matches_any(name: &str, patterns: &[&str]) -> bool {
-    let lower = name.to_lowercase();
-    // Strip version suffixes: php8.2 → matches "php"
-    patterns
-        .iter()
-        .any(|p| lower == *p || lower.starts_with(&format!("{}-", p)) || lower.starts_with(p))
+    // Version suffixes only (php8.2 → "php"); `sh` must not match sha256sum.
+    crate::core::program_name_matches(name, patterns)
 }
 
 /// Classify what kind of process this is for anomaly detection.
@@ -434,5 +431,27 @@ mod tests {
     #[test]
     fn snapshot_runs_without_panic() {
         let _ = snapshot_processes();
+    }
+
+    #[test]
+    fn prefix_lookalikes_are_not_shells_or_tools() {
+        for n in [
+            "sha256sum",
+            "shuf",
+            "shutdown",
+            "ncdu",
+            "gocryptfs",
+            "ccache",
+            "make-dummy",
+        ] {
+            assert!(
+                !matches_any(n, SHELL_NAMES)
+                    && !matches_any(n, NETWORK_TOOL_NAMES)
+                    && !matches_any(n, COMPILER_NAMES),
+                "{n}"
+            );
+        }
+        assert!(matches_any("python3.11", INTERPRETER_NAMES));
+        assert!(matches_any("dotnet", WEB_SERVER_NAMES));
     }
 }

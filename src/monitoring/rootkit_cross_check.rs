@@ -287,6 +287,21 @@ fn read_dmesg_tail(n: usize) -> Option<Vec<String>> {
     Some(lines[start..].to_vec())
 }
 
+/// True when every LD_PRELOAD entry is a bare library name that exists in
+/// the directory of the process's own executable, i.e. the application
+/// shipping and preloading its own helper.
+fn preload_is_app_local(value: &str, exe: &str) -> bool {
+    let exe = exe.trim_end_matches(" (deleted)");
+    let Some(dir) = std::path::Path::new(exe).parent() else {
+        return false;
+    };
+    let entries: Vec<&str> = value.split([':', ' ']).filter(|e| !e.is_empty()).collect();
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|e| !e.contains('/') && dir.join(e).is_file())
+}
+
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 /// Run rootkit cross-check: hidden processes and hidden listening ports.
@@ -569,6 +584,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 || val.contains("libtsan.so")
                 || val.contains("libubsan.so")
             {
+                continue;
+            }
+            // Applications preload their own helper from their install dir
+            // (Firefox sets LD_PRELOAD=libmozsandbox.so for its children).
+            if preload_is_app_local(val, &read_exe(pid)) {
                 continue;
             }
             let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
@@ -1096,5 +1116,16 @@ UNCONN 0      0               [::]:123           [::]:*\n";
     fn parse_hex_port_max() {
         // 0xFFFF = 65535
         assert_eq!(parse_hex_port("00000000:FFFF"), Some(65535));
+    }
+
+    #[test]
+    fn app_local_preload_requires_bare_names_next_to_the_exe() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("libsandbox.so"), "").unwrap();
+        let exe = dir.path().join("app");
+        let exe = exe.to_str().unwrap();
+        assert!(preload_is_app_local("libsandbox.so", exe));
+        assert!(!preload_is_app_local("/tmp/libsandbox.so", exe));
+        assert!(!preload_is_app_local("libevil.so", exe));
     }
 }

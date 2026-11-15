@@ -17,13 +17,70 @@ const EPOCH_2000: i64 = 946_684_800; // 2000-01-01 00:00:00 UTC
 
 /// Path prefixes where SUID/SGID binaries are considered legitimate.
 const SUID_ALLOWED_PREFIXES: &[&str] = &[
-    "/bin",
-    "/sbin",
-    "/usr/bin",
-    "/usr/sbin",
-    "/usr/lib",
-    "/usr/local/bin",
-    "/usr/local/sbin",
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    // Rocky/RHEL helpers (sssd, cockpit, dbus-daemon-launch-helper)
+    "/usr/libexec/",
+    // Ubuntu core snaps ship their own su/mount/ping
+    "/snap/",
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+];
+
+/// Directories under /etc that hold executable hooks and init scripts by
+/// design. "Config files are never executable" is false for these.
+const ETC_EXEC_DIRS: &[&str] = &[
+    "/etc/init.d/",
+    "/etc/rc.d/",
+    "/etc/rc0.d/",
+    "/etc/rc1.d/",
+    "/etc/rc2.d/",
+    "/etc/rc3.d/",
+    "/etc/rc4.d/",
+    "/etc/rc5.d/",
+    "/etc/rc6.d/",
+    "/etc/rcS.d/",
+    "/etc/cron.hourly/",
+    "/etc/cron.daily/",
+    "/etc/cron.weekly/",
+    "/etc/cron.monthly/",
+    "/etc/grub.d/",
+    "/etc/update-motd.d/",
+    "/etc/NetworkManager/dispatcher.d/",
+    "/etc/network/",
+    "/etc/ppp/",
+    "/etc/X11/",
+    "/etc/kernel/",
+    "/etc/dhcp/",
+    "/etc/acpi/",
+    "/etc/pm/",
+    "/etc/sysconfig/network-scripts/",
+    "/etc/ssl/misc/",
+    "/etc/profile.d/",
+    "/etc/libvirt/hooks/",
+    "/etc/apt/apt.conf.d/",
+    "/etc/console-setup/",
+    "/etc/systemd/system-generators/",
+    "/etc/gdm3/",
+    "/etc/lightdm/",
+    "/etc/xdg/",
+];
+
+/// Trees full of archive-extracted files with fixed old mtimes (npm uses
+/// 1985-10-26, zip/jar entries 1980): not evidence of timestomping.
+const EPOCH_NOISE_DIRS: &[&str] = &[
+    "node_modules",
+    "site-packages",
+    "dist-packages",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".m2",
+    "vendor",
 ];
 
 /// Path prefixes skipped during filesystem walks (virtual/kernel filesystems).
@@ -32,6 +89,11 @@ const SKIP_PREFIXES: &[&str] = &["/proc", "/sys", "/dev"];
 /// Return true if `path` is under a virtual filesystem that should not be walked.
 fn should_skip(path: &Path) -> bool {
     SKIP_PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+/// True when the package database owns `path` and it is unmodified.
+fn vendor_pristine(verifier: &crate::core::pkg::PkgVerifier, path: &Path) -> bool {
+    verifier.is_pristine(path)
 }
 
 /// Parse a colon-delimited system file (passwd/group) and collect numeric IDs at `field_idx`.
@@ -71,75 +133,96 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
 /// Flag files and directories owned by UIDs/GIDs not present in `/etc/passwd` or `/etc/group`.
 fn check_orphaned_files(ctx: &DefenderContext) {
+    use std::collections::BTreeMap;
     let known_uids = load_known_ids("/etc/passwd", 2);
     let known_gids = load_known_ids("/etc/group", 2);
+    // UIDs/GIDs from AD/LDAP resolve through NSS even though they are not in
+    // the local files; cache lookups.
+    let mut nss_cache: std::collections::HashMap<(bool, u32), bool> = Default::default();
+    let mut nss_known = |is_group: bool, id: u32| -> bool {
+        *nss_cache.entry((is_group, id)).or_insert_with(|| {
+            std::process::Command::new("getent")
+                .args([if is_group { "group" } else { "passwd" }, &id.to_string()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+    };
 
     let scan_roots = &[
         "/tmp", "/dev/shm", "/var/tmp", "/run/shm", "/home", "/var/www", "/opt", "/srv",
     ];
 
+    // One finding per (uid, gid, directory), not per file: an extracted
+    // tarball owned by uid 1001 is hundreds of files.
+    let mut groups: BTreeMap<(u32, u32, std::path::PathBuf), Vec<std::path::PathBuf>> =
+        BTreeMap::new();
     for root in scan_roots {
         for entry in WalkDir::new(root)
             .follow_links(false)
             .into_iter()
+            .filter_entry(|e| !should_skip(e.path()))
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if should_skip(path) {
-                continue;
-            }
-
             let Ok(meta) = path.symlink_metadata() else {
                 continue;
             };
             let uid = meta.uid();
             let gid = meta.gid();
-
-            let orphan_uid = !known_uids.is_empty() && !known_uids.contains(&uid);
-            let orphan_gid = !known_gids.is_empty() && !known_gids.contains(&gid);
-
+            let orphan_uid =
+                !known_uids.is_empty() && !known_uids.contains(&uid) && !nss_known(false, uid);
+            let orphan_gid =
+                !known_gids.is_empty() && !known_gids.contains(&gid) && !nss_known(true, gid);
             if orphan_uid || orphan_gid {
-                let mode = meta.mode() & 0o7777;
-                let reason = match (orphan_uid, orphan_gid) {
-                    (true, true) => format!(
-                        "uid {} and gid {} have no /etc/passwd or /etc/group entry",
-                        uid, gid
-                    ),
-                    (true, false) => format!("uid {} has no /etc/passwd entry", uid),
-                    (false, true) => format!("gid {} has no /etc/group entry", gid),
-                    _ => unreachable!(),
-                };
-
-                ctx.emit(
-                    Finding::new(
-                        Severity::High,
-                        "perm_anomalies",
-                        format!("Orphaned file ownership: {}", path.display()),
-                        format!("path: {}\n{}", path.display(), reason),
-                    )
-                    .with_path(path.to_path_buf())
-                    .with_context("uid", uid.to_string())
-                    .with_context("gid", gid.to_string())
-                    .with_context("mode", format!("{:04o}", mode))
-                    .with_context("reason", reason.clone())
-                    .with_verdict(
-                        Verdict::Investigate,
-                        format!(
-                            "File at {} is owned by {} — common when an attacker drops files \
-                             under a deleted or non-existent account. Verify the file's purpose \
-                             and remove if unknown.",
-                            path.display(),
-                            reason,
-                        ),
-                    ),
-                );
+                let dir: std::path::PathBuf = path.components().take(4).collect();
+                groups
+                    .entry((uid, gid, dir))
+                    .or_default()
+                    .push(path.to_path_buf());
             }
         }
+    }
+
+    for ((uid, gid, dir), paths) in groups {
+        let sample: Vec<String> = paths
+            .iter()
+            .take(10)
+            .map(|p| p.display().to_string())
+            .collect();
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "perm_anomalies",
+                format!(
+                    "{} file(s) under {} owned by unknown uid {} / gid {}",
+                    paths.len(),
+                    dir.display(),
+                    uid,
+                    gid
+                ),
+                format!(
+                    "{}{}",
+                    sample.join("\n"),
+                    if paths.len() > 10 { "\n..." } else { "" }
+                ),
+            )
+            .with_path(dir.clone())
+            .with_context("uid", uid.to_string())
+            .with_context("gid", gid.to_string())
+            .with_verdict(
+                Verdict::Investigate,
+                "No local or directory account owns these. Common after extracting a \
+                 tarball (harmless) or when an attacker's account was deleted. Look at \
+                 what the files are.",
+            ),
+        );
     }
 }
 
 /// Flag executable files found directly inside `/etc`.
 fn check_etc_executables(ctx: &DefenderContext) {
+    let verifier = crate::core::pkg::PkgVerifier::new();
     for entry in WalkDir::new("/etc")
         .follow_links(false)
         .into_iter()
@@ -153,14 +236,17 @@ fn check_etc_executables(ctx: &DefenderContext) {
         let Ok(meta) = path.metadata() else { continue };
         let mode = meta.mode() & 0o7777;
 
-        if mode & 0o111 != 0 {
+        let in_hook_dir = ETC_EXEC_DIRS
+            .iter()
+            .any(|d| path.to_string_lossy().starts_with(d));
+        if mode & 0o111 != 0 && !in_hook_dir && !vendor_pristine(&verifier, path) {
             ctx.emit(
                 Finding::new(
-                    Severity::High,
+                    Severity::Medium,
                     "perm_anomalies",
                     format!("Executable file in /etc: {}", path.display()),
                     format!(
-                        "path: {}\nmode: {:04o}\nLegitimate config files are never executable.",
+                        "path: {}\nmode: {:04o}\nExecutable outside the usual hook directories.",
                         path.display(),
                         mode
                     ),
@@ -170,9 +256,9 @@ fn check_etc_executables(ctx: &DefenderContext) {
                 .with_verdict(
                     Verdict::Investigate,
                     format!(
-                        "{} has executable bits set inside /etc. Config files are never \
-                         executable — this is either a dropped backdoor script or a misplaced \
-                         binary. Review the file and remove it if not a legitimate system file.",
+                        "{} is executable, not in a hook/init directory, and not an \
+                         unmodified package file. Review it and remove it if it is not a \
+                         legitimate local script.",
                         path.display(),
                     ),
                 ),
@@ -183,15 +269,15 @@ fn check_etc_executables(ctx: &DefenderContext) {
 
 /// Flag SUID/SGID files that are outside the expected system binary directories.
 fn check_suid_outside_expected(ctx: &DefenderContext) {
+    let verifier = crate::core::pkg::PkgVerifier::new();
     for entry in WalkDir::new("/")
         .follow_links(false)
         .into_iter()
+        // Prune, not skip: /proc and /sys are huge and endless to walk.
+        .filter_entry(|e| !should_skip(e.path()))
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if should_skip(path) {
-            continue;
-        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -207,7 +293,7 @@ fn check_suid_outside_expected(ctx: &DefenderContext) {
         let in_allowed = SUID_ALLOWED_PREFIXES
             .iter()
             .any(|p| path_str.starts_with(p));
-        if in_allowed {
+        if in_allowed || vendor_pristine(&verifier, path) {
             continue;
         }
 
@@ -264,8 +350,9 @@ fn check_reversed_permissions(ctx: &DefenderContext) {
             let Ok(meta) = path.metadata() else { continue };
             let mode = meta.mode() & 0o7777;
 
-            // Executable but not readable by anyone
-            if (mode & 0o444 == 0) && (mode & 0o111 != 0) {
+            // Executable but not readable by anyone. Set-id binaries are
+            // commonly shipped that way on purpose (Rocky's sudo is 4111).
+            if (mode & 0o444 == 0) && (mode & 0o111 != 0) && mode & 0o6000 == 0 {
                 ctx.emit(
                     Finding::new(
                         Severity::High,
@@ -323,7 +410,9 @@ fn check_future_timestamps(ctx: &DefenderContext) {
             let Ok(meta) = path.metadata() else { continue };
             let mtime = meta.mtime();
 
-            if mtime > now_secs {
+            // Files written while the walk runs (browser caches, logs) are a
+            // few seconds "ahead" of the time taken at the start.
+            if mtime > now_secs + 3600 {
                 let delta_secs = mtime - now_secs;
                 ctx.emit(
                     Finding::new(
@@ -354,55 +443,87 @@ fn check_future_timestamps(ctx: &DefenderContext) {
     }
 }
 
-/// Flag files with an mtime before year 2000, suggesting the timestamp was zeroed or spoofed.
+/// Flag files with an mtime before year 2000, suggesting the timestamp was
+/// zeroed or spoofed. One finding per directory: an extracted archive is
+/// dozens of files with the same fixed date.
 fn check_near_epoch_timestamps(ctx: &DefenderContext) {
+    use std::collections::BTreeMap;
     let scan_roots = &[
         "/etc", "/usr", "/bin", "/sbin", "/home", "/opt", "/var/www", "/tmp",
     ];
+    let mut groups: BTreeMap<std::path::PathBuf, Vec<(std::path::PathBuf, i64)>> = BTreeMap::new();
 
     for root in scan_roots {
         for entry in WalkDir::new(root)
             .follow_links(false)
             .into_iter()
+            .filter_entry(|e| {
+                !should_skip(e.path())
+                    && !EPOCH_NOISE_DIRS.contains(&e.file_name().to_string_lossy().as_ref())
+            })
             .filter_map(|e| e.ok())
         {
-            let path = entry.path();
-            if should_skip(path) {
-                continue;
-            }
             if !entry.file_type().is_file() {
                 continue;
             }
-
+            let path = entry.path();
             let Ok(meta) = path.metadata() else { continue };
             let mtime = meta.mtime();
-
             if mtime < EPOCH_2000 {
-                ctx.emit(
-                    Finding::new(
-                        Severity::Medium,
-                        "perm_anomalies",
-                        format!("Near-epoch timestamp on {}: mtime={}", path.display(), mtime),
-                        format!(
-                            "path: {}\nmtime: {} (before 2000-01-01)\nAttackers reset mtime to 0 or \
-                             epoch-adjacent to hide modifications from recency-based detection.",
-                            path.display(), mtime,
-                        ),
-                    )
-                    .with_path(path.to_path_buf())
-                    .with_context("mtime_unix", mtime.to_string())
-                    .with_verdict(
-                        Verdict::Investigate,
-                        format!(
-                            "{} has a modification time of {} (before year 2000). This is a \
-                             strong indicator of `touch -t 197001010000 <file>` anti-forensics. \
-                             Inspect the file content immediately.",
-                            path.display(), mtime,
-                        ),
-                    ),
-                );
+                // System dirs per directory (precise); elsewhere grouped at
+                // four levels so a game or SDK install is one finding.
+                let system = ["/etc", "/usr", "/bin", "/sbin"]
+                    .iter()
+                    .any(|r| path.starts_with(r));
+                let dir = if system {
+                    path.parent().unwrap_or(path).to_path_buf()
+                } else {
+                    path.components().take(5).collect()
+                };
+                groups
+                    .entry(dir)
+                    .or_default()
+                    .push((path.to_path_buf(), mtime));
             }
         }
+    }
+
+    for (dir, files) in groups {
+        let sample: Vec<String> = files
+            .iter()
+            .take(10)
+            .map(|(p, t)| format!("{} (mtime {})", p.display(), t))
+            .collect();
+        let system = ["/etc", "/usr", "/bin", "/sbin"]
+            .iter()
+            .any(|r| dir.starts_with(r));
+        ctx.emit(
+            Finding::new(
+                if system {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                "perm_anomalies",
+                format!(
+                    "{} file(s) in {} have a pre-2000 timestamp",
+                    files.len(),
+                    dir.display()
+                ),
+                format!(
+                    "{}{}",
+                    sample.join("\n"),
+                    if files.len() > 10 { "\n..." } else { "" }
+                ),
+            )
+            .with_path(dir.clone())
+            .with_verdict(
+                Verdict::Investigate,
+                "Archives and packages often carry fixed old dates; a single file with \
+                 mtime 0 among normal ones (especially in /etc or /usr) is `touch -t` \
+                 anti-forensics. Check ctime (`stat`), which userspace cannot set.",
+            ),
+        );
     }
 }
 
@@ -463,6 +584,20 @@ mod tests {
         assert!(
             1_700_000_000_i64 >= EPOCH_2000,
             "modern timestamp should not be flagged"
+        );
+    }
+
+    #[test]
+    fn etc_hook_dirs_cover_init_and_cron() {
+        let hook = |p: &str| ETC_EXEC_DIRS.iter().any(|d| p.starts_with(d));
+        assert!(hook("/etc/init.d/nginx"));
+        assert!(hook("/etc/cron.daily/logrotate"));
+        assert!(hook("/etc/grub.d/10_linux"));
+        assert!(!hook("/etc/.hidden_backdoor"));
+        assert!(
+            SUID_ALLOWED_PREFIXES
+                .iter()
+                .any(|d| "/usr/libexec/sssd/krb5_child".starts_with(d))
         );
     }
 

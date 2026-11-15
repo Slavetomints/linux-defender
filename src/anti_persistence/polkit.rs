@@ -92,6 +92,13 @@ fn scan_rules_file(ctx: &DefenderContext, path: &Path) {
     if issues.is_empty() {
         return;
     }
+    // Stock package rules (gnome-control-center, systemd, NetworkManager)
+    // routinely `return polkit.Result.YES` for a narrow action and group.
+    // An unmodified package file is not a backdoor; report the rest.
+    if crate::core::pkg::PkgVerifier::new().is_pristine(path) {
+        ctx.debug(&format!("{}: package-owned and unmodified", path.display()));
+        return;
+    }
 
     ctx.log_msg(&format!(
         "[!] Suspicious polkit rules file: {} [{} issue(s)]",

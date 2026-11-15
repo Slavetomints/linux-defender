@@ -75,9 +75,17 @@ const COMMON_COMMANDS: &[&str] = &[
     "whoami",
 ];
 
-/// Extra patterns relevant in alias command bodies but not caught by the shared
-/// scanner (which focuses on shell-expansion and exec patterns).
-const ALIAS_EXTRA: &[&str] = &["/tmp/", "/dev/shm/", "nc ", "mkfifo", "exec "];
+/// Alias-specific markers the shared scanner does not cover: running
+/// something from a volatile directory (outside a redirection), invoking
+/// netcat as a command (not the letters "nc " inside `rsync`), or a named
+/// pipe. Matched on tokens, so `docker exec` or `sync -f` do not count.
+fn alias_extra_hit(command_part: &str) -> bool {
+    let lower = command_part.to_lowercase();
+    let body = lower.trim().trim_matches(|c| c == '\'' || c == '"');
+    crate::core::scan::executes_from_volatile_dir(body, &|_| false)
+        || crate::core::scan::invokes_netcat(body)
+        || crate::core::scan::contains_token(body, "mkfifo")
+}
 
 /// Scan system-wide and per-user shell config files for malicious aliases.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -226,10 +234,7 @@ fn scan_file_for_aliases(ctx: &DefenderContext, path: &Path) {
 fn alias_auto_removable(severity: Severity, command_part: &str) -> bool {
     match severity {
         Severity::High => {
-            has_strong_reason(&suspicious_matches(command_part))
-                || ALIAS_EXTRA
-                    .iter()
-                    .any(|pat| command_part.to_lowercase().contains(pat))
+            has_strong_reason(&suspicious_matches(command_part)) || alias_extra_hit(command_part)
         }
         // A common command aliased to something with no suspicious content
         // is worth a look, not an edit to someone's dotfiles.
@@ -268,9 +273,8 @@ fn classify_alias(name: &str, line: &str, command_part: &str) -> (Option<Severit
 
     // High: alias body contains suspicious patterns.
     let suspicious = suspicious_matches(command_part);
-    let has_extra = ALIAS_EXTRA
-        .iter()
-        .any(|pat| command_part.to_lowercase().contains(pat));
+    let has_extra =
+        alias_extra_hit(command_part) || crate::core::scan::mentions_volatile_dir(command_part);
 
     if !suspicious.is_empty() || has_extra {
         let all_reasons = if suspicious.is_empty() {
@@ -475,6 +479,19 @@ mod tests {
     fn benign_shortcut_alias_is_none() {
         let (sev, _) = classify_alias("ll", "alias ll='ls -la'", "'ls -la'");
         assert_eq!(sev, None);
+    }
+
+    #[test]
+    fn docker_exec_and_rsync_aliases_are_not_auto_removed() {
+        assert!(!alias_auto_removable(
+            Severity::High,
+            "'docker exec -it web bash'"
+        ));
+        assert!(!alias_auto_removable(
+            Severity::High,
+            "'rsync -avz --progress'"
+        ));
+        assert!(alias_auto_removable(Severity::High, "'nc -l 4444'"));
     }
 
     #[test]

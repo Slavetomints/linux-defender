@@ -177,8 +177,11 @@ fn report_flags(ctx: &DefenderContext, path: &Path, flags: libc::c_long) {
         _ => unreachable!(),
     };
 
+    // Both flags have to go: clearing only +i leaves +a, and every later
+    // repair that rewrites the file still fails.
     let chattr_flag: &'static str = match (immutable, append_only) {
-        (true, _) => "i",
+        (true, true) => "ia",
+        (true, false) => "i",
         (false, true) => "a",
         _ => unreachable!(),
     };

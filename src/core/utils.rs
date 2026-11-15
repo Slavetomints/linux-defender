@@ -55,11 +55,14 @@ impl UserAccount {
     /// assert!(alice.can_log_in());
     /// assert!(!daemon.can_log_in());
     /// ```
+    ///
+    /// An empty shell field means `/bin/sh` to login(1) and sshd, so such an
+    /// account *can* log in and its dotfiles are checked.
     pub fn can_log_in(&self) -> bool {
-        !self.shell.is_empty()
-            && !self.shell.ends_with("/nologin")
-            && !self.shell.ends_with("/false")
-            && !self.shell.ends_with("/sync")
+        self.shell != "/dev/null"
+            && !["/nologin", "/false", "/sync", "/halt", "/shutdown"]
+                .iter()
+                .any(|s| self.shell.ends_with(s))
     }
 }
 
@@ -155,7 +158,7 @@ pub fn prompt_string_default(question: &str, default: &str) -> Result<String> {
 /// ```
 /// use linux_defender::core::truncate_chars;
 ///
-/// assert_eq!(truncate_chars("hello", 3), "hel");
+/// assert_eq!(truncate_chars("hello", 4), "hell");
 /// assert_eq!(truncate_chars("héllo", 2), "hé");
 /// assert_eq!(truncate_chars("short", 80), "short");
 /// ```

@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod cron;
 pub mod cron_system;
 pub mod grub;
+pub mod hidden_sweep;
 pub mod immutable;
 pub mod initramfs;
 pub mod kernel_modules;

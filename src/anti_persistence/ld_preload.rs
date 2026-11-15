@@ -5,7 +5,6 @@
 //! rootkit footholds available. The file is absent on a stock install, so any
 //! content at all is worth an operator's attention.
 
-use std::fs;
 use std::path::Path;
 
 use crate::core::scan::{effective_line, read_text_file};
@@ -63,22 +62,29 @@ fn check_preload_file(ctx: &DefenderContext) -> Result {
         ctx.log_evidence_file(path);
 
         let mut removed = false;
+        let mut kept: Vec<String> = Vec::new();
         if is_root {
+            // The preload file goes first: while it exists, every new process
+            // loads the listed libraries, and pulling a library out from under
+            // it makes every dynamically linked program print loader errors.
             try_clear_immutable(path);
-            let mut all_ok = true;
+            let mut all_ok = ctx.remove_path_logged(path);
+            let verifier = crate::core::pkg::PkgVerifier::new();
             for entry in &entries {
                 let lib_path = Path::new(entry.as_str());
-                if lib_path.exists() {
-                    try_clear_immutable(lib_path);
-                    if !ctx.remove_path_logged(lib_path) {
-                        all_ok = false;
-                    }
+                if !lib_path.exists() {
+                    continue;
                 }
-            }
-            // Every line of ld.so.preload is a preload and the file does not
-            // exist on a stock system, so quarantine the whole file.
-            if !ctx.remove_path_logged(path) {
-                all_ok = false;
+                // A real system library (libc, libjemalloc) listed here is
+                // the abuse, not the artifact; never quarantine it.
+                if verifier.is_pristine(lib_path) {
+                    kept.push(entry.clone());
+                    continue;
+                }
+                try_clear_immutable(lib_path);
+                if !ctx.remove_path_logged(lib_path) {
+                    all_ok = false;
+                }
             }
             removed = all_ok;
         }
@@ -95,7 +101,17 @@ fn check_preload_file(ctx: &DefenderContext) -> Result {
                 detail,
             )
             .with_path(path.to_path_buf())
-            .with_context("removed", removed.to_string()),
+            .with_context("removed", removed.to_string())
+            .with_context("package-owned libraries kept", kept.join(", "))
+            .with_verdict(
+                if removed {
+                    crate::core::Verdict::Remove
+                } else {
+                    crate::core::Verdict::Investigate
+                },
+                "ld.so.preload does not exist on a stock system. The file and any unpackaged \
+                 libraries it listed were moved to quarantine.",
+            ),
         );
     } else {
         println!(
@@ -118,10 +134,11 @@ fn check_preload_file(ctx: &DefenderContext) -> Result {
             return Ok(());
         }
 
-        if prompt_yes(&format!("[?] Remove {}? (y/N)", PRELOAD_FILE))? {
+        if prompt_yes(&format!("[?] Move {} to quarantine? (y/N)", PRELOAD_FILE))? {
             try_clear_immutable(path);
-            fs::remove_file(path)?;
-            println!("[+] Removed {}", PRELOAD_FILE);
+            if ctx.remove_path_logged(path) {
+                println!("[+] Moved {} to quarantine", PRELOAD_FILE);
+            }
         }
     }
 

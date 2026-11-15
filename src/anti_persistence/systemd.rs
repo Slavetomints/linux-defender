@@ -113,7 +113,12 @@ fn parse_services(output: &str) -> Vec<Service> {
     let mut services = Vec::new();
 
     for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().skip_while(|p| *p == "●").collect();
+        // The first column may be a status glyph: ● × ○ in UTF-8 locales, `*`
+        // in the C locale. A unit name always contains a '.'.
+        let parts: Vec<&str> = line
+            .split_whitespace()
+            .skip_while(|p| !p.contains('.'))
+            .collect();
 
         if parts.len() < 4 {
             continue;
@@ -193,9 +198,26 @@ fn extract_exec_start(unit_content: &str) -> Option<String> {
         .find_map(|l| l.trim().strip_prefix("ExecStart=").map(str::to_string))
 }
 
-/// True when the ExecStart path points into a temp/volatile directory.
+/// True when the program an `ExecStart=` runs lives in a temp/volatile or
+/// hidden library directory. Arguments are not judged (a unit that writes
+/// `--pidfile /tmp/x.pid` is not running anything from /tmp), except the
+/// payload of a `sh -c '...'` wrapper, which is itself a command line.
 fn is_suspicious_exec(exec_start: &str) -> bool {
-    SUSPICIOUS_EXEC_PATHS.iter().any(|p| exec_start.contains(p))
+    let bad = |w: &str| SUSPICIOUS_EXEC_PATHS.iter().any(|p| w.starts_with(p));
+    let binary = exec_binary(exec_start);
+    if bad(binary) {
+        return true;
+    }
+    let base = binary.rsplit('/').next().unwrap_or(binary);
+    if matches!(base, "sh" | "bash" | "dash" | "zsh" | "ksh")
+        && let Some((_, payload)) = exec_start.split_once(" -c ")
+    {
+        let payload = payload.trim().trim_matches(|c| c == '\'' || c == '"');
+        return crate::core::scan::command_words(payload, &|_| false)
+            .iter()
+            .any(|w| bad(w));
+    }
+    false
 }
 
 /// The executable an `ExecStart=` value runs, without systemd's special
@@ -311,10 +333,39 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
             continue;
         }
 
+        // A unit file shipped by a package and unchanged since install is not
+        // something an attacker planted; report it instead of deleting it.
+        if crate::core::pkg::PkgVerifier::new().is_pristine(unit_path) {
+            ctx.emit(
+                Finding::new(
+                    Severity::High,
+                    "systemd",
+                    format!(
+                        "Package-owned unit {} runs from a volatile path (left in place)",
+                        service.name
+                    ),
+                    format!(
+                        "unit: {}\nexec_start: {}\nunit_path: {}\nremoved: false (package-owned, unmodified)",
+                        service.name, exec_start, unit_path_str
+                    ),
+                )
+                .with_path(unit_path.to_path_buf())
+                .with_verdict(
+                    Verdict::Investigate,
+                    "The unit file is owned by a package and matches the package database, \
+                     so it was not removed. Check whether a drop-in or the binary it runs was \
+                     tampered with.",
+                ),
+            );
+            continue;
+        }
+
         // Stop and disable before removing the file.
         ctx.run_remediation(&["systemctl", "stop", &service.name]);
         ctx.run_remediation(&["systemctl", "disable", &service.name]);
         let removed = ctx.remove_path_logged(unit_path);
+        // systemd keeps the old definition loaded until told to re-read.
+        ctx.run_remediation(&["systemctl", "daemon-reload"]);
 
         ctx.emit(
             Finding::new(
@@ -329,9 +380,22 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
                     service.name, exec_start, unit_path_str
                 ),
             )
+            .with_path(unit_path.to_path_buf())
             .with_context("removed", removed.to_string())
             .with_context("unit_path", unit_path_str)
-            .with_context("exec_start", exec_start),
+            .with_context("exec_start", exec_start)
+            .with_verdict(
+                if removed {
+                    Verdict::Remove
+                } else {
+                    Verdict::Investigate
+                },
+                if removed {
+                    "Unit stopped, disabled and moved to quarantine; systemd reloaded."
+                } else {
+                    "Unit stopped and disabled but the file could not be quarantined — remove it by hand."
+                },
+            ),
         );
     }
     Ok(())
@@ -437,6 +501,25 @@ mod tests {
         assert!(is_suspicious_exec("/tmp/.x/implant --daemon"));
         assert!(is_suspicious_exec("/bin/sh -c /dev/shm/run.sh"));
         assert!(is_suspicious_exec("/usr/lib/.cache/svc"));
+    }
+
+    #[test]
+    fn arguments_in_tmp_do_not_make_a_unit_removable() {
+        assert!(!is_suspicious_exec(
+            "/usr/sbin/daemon --pidfile /tmp/daemon.pid"
+        ));
+        assert!(!is_suspicious_exec(
+            "/usr/bin/foo -c /etc/foo.conf --tmp /var/tmp/foo/"
+        ));
+        assert!(is_suspicious_exec("/bin/bash -c '/tmp/.x/beacon'"));
+    }
+
+    #[test]
+    fn c_locale_bullet_is_not_taken_as_the_unit_name() {
+        let s = parse_services("* broken.service loaded failed failed Broken");
+        assert_eq!(s[0].name, "broken.service");
+        let s = parse_services("× dead.service loaded failed failed Dead");
+        assert_eq!(s[0].name, "dead.service");
     }
 
     #[test]

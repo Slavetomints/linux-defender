@@ -11,6 +11,8 @@ pub mod error;
 pub mod finding;
 /// Package-manager ownership and checksum helpers.
 pub mod pkg;
+/// Shared `/proc/net` socket table parser with connection direction.
+pub mod procnet;
 pub mod scan;
 pub mod utils;
 

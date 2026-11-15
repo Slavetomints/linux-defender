@@ -839,6 +839,10 @@ pub struct App {
     pub action_feedback: Option<String>,
     /// Generated nftables config from nftbuild (not yet applied).
     pub nft_config: Option<String>,
+    /// When `x` was first pressed on a finding whose action changes the
+    /// system, and which finding; a second press within
+    /// [`NFTBUILD_CONFIRM_WINDOW`] runs it.
+    action_confirm: Option<(usize, Instant)>,
     /// When `r` was first pressed on nftbuild; a second press within
     /// [`NFTBUILD_CONFIRM_WINDOW`] applies the rules.
     nftbuild_confirm_at: Option<Instant>,
@@ -846,8 +850,9 @@ pub struct App {
     pub download_status: Option<String>,
     /// Receives the result string from a background download thread.
     download_result_rx: Receiver<String>,
-    /// Receives the result from a background nftbuild thread (Ok=config, Err=message).
-    nftbuild_result_rx: Receiver<Result<String, String>>,
+    /// Receives the result from a background nftbuild thread
+    /// (Ok=(config, summary), Err=message).
+    nftbuild_result_rx: Receiver<Result<(String, String), String>>,
     /// Flat cursor in the Tools tab (binaries first, then wizards).
     pub tools_cursor: usize,
     /// Currently open TUI wizard overlay, if any.
@@ -991,8 +996,10 @@ impl App {
         let (router_progress_tx, router_progress_rx) = mpsc::channel::<String>();
         let (_download_result_tx_placeholder, download_result_rx) = mpsc::channel::<String>();
         let (_nftbuild_result_tx_placeholder, nftbuild_result_rx) =
-            mpsc::channel::<Result<String, String>>();
-        let scan_selected = vec![true; SCAN_MODULES.len()];
+            mpsc::channel::<Result<(String, String), String>>();
+        // Modules that change the system start unticked: one `s` must never
+        // wipe every authorized_keys file or crontab. Tick them on purpose.
+        let scan_selected = default_scan_selection();
         let authorized_users = vec!["root".to_string()];
         let sessions = poll_sessions(&authorized_users);
         Self {
@@ -1017,6 +1024,7 @@ impl App {
             action_feedback: None,
             nft_config,
             nftbuild_confirm_at: None,
+            action_confirm: None,
             download_status: None,
             download_result_rx,
             nftbuild_result_rx,
@@ -1147,6 +1155,11 @@ impl App {
                 f.module,
                 f.summary
             )));
+            // Findings the operator can act on (a service offered for
+            // disabling) also go to the Scan findings list, where `x` works.
+            if f.actions.iter().any(|a| a.changes_system()) {
+                self.findings.push(f);
+            }
         }
         // Drain hardening progress: empty string = done, non-empty = step label.
         while let Ok(p) = self.hardening_progress_rx.try_recv() {
@@ -1218,9 +1231,9 @@ impl App {
         // Pick up nftbuild result when the background thread finishes.
         if let Ok(result) = self.nftbuild_result_rx.try_recv() {
             match result {
-                Ok(config) => {
+                Ok((config, summary)) => {
                     self.nft_config = Some(config);
-                    self.action_feedback = Some("nftbuild applied — ruleset is now active".into());
+                    self.action_feedback = Some(summary);
                 }
                 Err(e) => {
                     self.action_feedback = Some(format!("nftbuild failed: {}", e));
@@ -1778,6 +1791,14 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
+/// Initial Scan tab selection: every read-only module, no remediating ones.
+fn default_scan_selection() -> Vec<bool> {
+    SCAN_MODULES
+        .iter()
+        .map(|(id, ..)| !REMEDIATING_MODULES.contains(id))
+        .collect()
+}
+
 /// Scan modules that modify the system when they find something. They must
 /// never be scheduled by the background auto-scan.
 const REMEDIATING_MODULES: &[&str] = &[
@@ -2227,27 +2248,46 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     if app.tab == Tab::Scan && app.show_finding_detail {
                         let cursor = app.findings_cursor;
                         // Resolve cursor against display_findings (log findings excluded)
-                        if let Some(action) = app
+                        let action = app
                             .display_findings()
                             .get(cursor)
                             .and_then(|f| f.actions.first())
-                            .cloned()
-                        {
-                            match execute_action(&action) {
-                                Ok(msg) => {
-                                    app.action_feedback = Some(format!("Done: {}", msg));
-                                    // Find and mark the same finding resolved in the full list
-                                    if let Some(f) = app
-                                        .findings
-                                        .iter_mut()
-                                        .filter(|f| f.module != "log")
-                                        .nth(cursor)
-                                    {
-                                        f.resolved = true;
-                                    }
+                            .cloned();
+                        match action {
+                            None => {}
+                            // Nothing to run: show what to do, never mark it resolved.
+                            Some(crate::core::Action::Manual(desc)) => {
+                                app.action_feedback = Some(format!("Do by hand: {}", desc));
+                            }
+                            Some(action) => {
+                                let confirmed = app.action_confirm.is_some_and(|(i, t)| {
+                                    i == cursor && t.elapsed() <= NFTBUILD_CONFIRM_WINDOW
+                                });
+                                if !confirmed {
+                                    app.action_confirm = Some((cursor, Instant::now()));
+                                    app.action_feedback = Some(format!(
+                                        "{} — press x again within {}s to confirm",
+                                        action.description(),
+                                        NFTBUILD_CONFIRM_WINDOW.as_secs()
+                                    ));
+                                    continue;
                                 }
-                                Err(e) => {
-                                    app.action_feedback = Some(format!("Failed: {}", e));
+                                app.action_confirm = None;
+                                match execute_action(&action) {
+                                    Ok(msg) => {
+                                        app.action_feedback = Some(format!("Done: {}", msg));
+                                        if let Some(f) = app
+                                            .findings
+                                            .iter_mut()
+                                            .filter(|f| f.module != "log")
+                                            .nth(cursor)
+                                        {
+                                            f.resolved = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        app.action_feedback = Some(format!("Failed: {}", e));
+                                    }
                                 }
                             }
                         }
@@ -2374,15 +2414,39 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 // Run nftbuild in background — avoids blocking the TUI event loop
                                 let box_type = app.box_type;
                                 let opts = crate::tools::nftbuild::RunOptions::default();
-                                let (nft_tx, nft_rx) = mpsc::channel::<Result<String, String>>();
+                                let checks: Vec<crate::score_check::ServiceCheck> =
+                                    app.services.iter().map(|h| h.check.clone()).collect();
+                                let (nft_tx, nft_rx) =
+                                    mpsc::channel::<Result<(String, String), String>>();
                                 app.nftbuild_result_rx = nft_rx;
-                                app.action_feedback = Some("nftbuild: running…".into());
+                                app.action_feedback = Some(
+                                    "nftbuild: applying, then re-checking scored services (~15s)…"
+                                        .into(),
+                                );
                                 std::thread::spawn(move || {
-                                    let result = match crate::tools::nftbuild::run(box_type, &opts)
-                                    {
-                                        Ok(r) => Ok(r.config),
-                                        Err(e) => Err(e.to_string()),
-                                    };
+                                    let result = crate::tools::nftbuild::apply_with_rollback(
+                                        box_type, &opts, &checks,
+                                    )
+                                    .map(|o| {
+                                        let summary = if o.rolled_back {
+                                            format!(
+                                                "nftbuild ROLLED BACK: {} went down after apply; previous ruleset restored",
+                                                o.regressions.join(", ")
+                                            )
+                                        } else if !o.regressions.is_empty() {
+                                            format!(
+                                                "nftbuild applied but {} went down and rollback FAILED — check nft by hand",
+                                                o.regressions.join(", ")
+                                            )
+                                        } else {
+                                            format!(
+                                                "nftbuild applied; {} dependency peer(s) kept open, all scored checks still up",
+                                                o.dependencies.len()
+                                            )
+                                        };
+                                        (o.config, summary)
+                                    })
+                                    .map_err(|e| e.to_string());
                                     let _ = nft_tx.send(result);
                                 });
                             }
@@ -2914,8 +2978,17 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::DarkGray)
             };
+            // `!` marks modules that quarantine, rewrite or stop things.
+            let remediates = if REMEDIATING_MODULES.contains(id) {
+                "! "
+            } else {
+                "  "
+            };
             ListItem::new(Line::from(Span::styled(
-                format!("{} {}{}{}", checkbox, label, interval_tag, running_tag),
+                format!(
+                    "{} {}{}{}{}",
+                    checkbox, remediates, label, interval_tag, running_tag
+                ),
                 line_style,
             )))
         })
@@ -4369,6 +4442,14 @@ mod tests {
 #[cfg(test)]
 mod auto_scan_tests {
     use super::*;
+
+    #[test]
+    fn remediating_modules_start_unticked() {
+        let sel = default_scan_selection();
+        for (i, (id, ..)) in SCAN_MODULES.iter().enumerate() {
+            assert_eq!(sel[i], !REMEDIATING_MODULES.contains(id), "{id}");
+        }
+    }
 
     #[test]
     fn remediating_modules_are_never_auto_scanned() {

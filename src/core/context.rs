@@ -239,10 +239,63 @@ pub fn remove_matching_lines(
     Ok((out, removed))
 }
 
-/// Opening minus closing braces on a line, ignoring anything after a `#`.
+/// Opening minus closing braces on a shell line.
+///
+/// Braces inside single or double quotes do not count, and a `#` only starts
+/// a comment at the beginning of a word, so `${#arr[@]}`, `$#` and
+/// `echo "}"` leave the count alone.
 fn brace_delta(line: &str) -> i64 {
-    let code = line.split('#').next().unwrap_or("");
-    code.matches('{').count() as i64 - code.matches('}').count() as i64
+    let mut delta = 0i64;
+    let mut prev: Option<char> = None;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        if escaped {
+            escaped = false;
+            prev = Some(c);
+            continue;
+        }
+        match c {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double && prev.is_none_or(char::is_whitespace) => break,
+            '{' if !in_single && !in_double => delta += 1,
+            '}' if !in_single && !in_double => delta -= 1,
+            _ => {}
+        }
+        prev = Some(c);
+    }
+    delta
+}
+
+/// Replace `path` with `contents` atomically (temp file in the same directory,
+/// then rename), keeping the original mode and owner. A crash mid-write never
+/// leaves a truncated `.bashrc` or crontab behind.
+fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{file_name}.linux-defender.tmp"));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(meta.mode() & 0o7777)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// `Some(true)` if `bash -n` accepts `text`, `Some(false)` if it rejects it,
@@ -534,7 +587,9 @@ impl DefenderContext {
         }
 
         // Proof: stat the path to confirm absence.
-        let gone = !path.exists();
+        // symlink_metadata: `exists()` follows links, so a dangling symlink
+        // that failed to move would read as gone.
+        let gone = std::fs::symlink_metadata(path).is_err();
         let proof_banner = "══ PROOF ══";
         self.log_msg(proof_banner);
         let _ = self.log(proof_banner);
@@ -656,7 +711,7 @@ impl DefenderContext {
             return false;
         }
 
-        match std::fs::write(path, new_content) {
+        match write_replacing(path, &new_content) {
             Ok(()) => {
                 let msg = format!("  removed {} line(s)", removed_count);
                 self.log_msg(&msg);
@@ -921,6 +976,19 @@ mod tests {
             let ctx = DefenderContext::new(PathBuf::from("/dev/null"), false).with_box_type(*bt);
             assert_eq!(ctx.box_type(), *bt);
         }
+    }
+
+    #[test]
+    fn brace_counting_ignores_parameter_length_and_quotes() {
+        assert_eq!(brace_delta("n=${#arr[@]}"), 0);
+        assert_eq!(brace_delta("echo $# args"), 0);
+        assert_eq!(brace_delta("echo \"}\""), 0);
+        assert_eq!(brace_delta("f() { # opens"), 1);
+        assert_eq!(brace_delta("# } just a comment"), 0);
+        let rc = "f() {\n  n=${#a[@]}\n}\nalias ll='ls -l'\n";
+        let (out, n) = remove_matching_lines(rc, "f() {").unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out, "alias ll='ls -l'\n");
     }
 
     #[test]

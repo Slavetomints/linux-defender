@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::core::scan::{
-    has_strong_reason, invokes_netcat, references_untrusted_dir, references_volatile_dir,
-    suspicious_matches,
+    executes_from_volatile_dir, executes_hidden_path, has_strong_reason, invokes_netcat,
+    mentions_volatile_dir, references_untrusted_dir, suspicious_matches,
 };
 use crate::core::{
     DefenderContext, DefenderError, Finding, Result, Severity, Verdict, collect_users,
@@ -219,11 +219,17 @@ fn matched_patterns(job: &str) -> Vec<String> {
         .into_iter()
         .map(|s| s.to_string())
         .collect();
-    // Also flag execution from untrusted directories
-    if references_volatile_dir(job) {
+    // User crontabs carry no user field, so no token is an account name.
+    let no_user = |_: &str| false;
+    if executes_from_volatile_dir(job, &no_user) {
         reasons.insert("execution from untrusted directory".to_string());
+    } else if mentions_volatile_dir(job) {
+        reasons.insert("references untrusted directory (argument)".to_string());
     } else if references_untrusted_dir(job) {
         reasons.insert("execution from a home directory".to_string());
+    }
+    if executes_hidden_path(job, &no_user) {
+        reasons.insert("execution from hidden path (dot-file component in command)".to_string());
     }
     if invokes_netcat(job) {
         reasons.insert("netcat invocation".to_string());
@@ -369,6 +375,22 @@ mod tests {
             assert!(
                 has_strong_reason(&matched_patterns(job)),
                 "{job} should be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn log_redirect_into_tmp_is_not_a_removal_candidate() {
+        for job in [
+            "0 2 * * * /usr/local/bin/backup.sh > /tmp/backup.log 2>&1",
+            "0 3 * * * rsync -e ssh -a /srv backup:/srv",
+            "0 4 * * * ssh -i /root/.ssh/backup_key backup@nas true",
+            "0 5 * * * sha256sum /etc/passwd | sha256sum -c /root/sums",
+        ] {
+            assert!(
+                !has_strong_reason(&matched_patterns(job)),
+                "{job} must not be auto-removed: {:?}",
+                matched_patterns(job)
             );
         }
     }

@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::scan::{
-    has_strong_reason, references_untrusted_dir, references_volatile_dir, suspicious_matches,
+    executes_from_volatile_dir, has_strong_reason, references_untrusted_dir, suspicious_matches,
 };
 use crate::core::{
     DefenderContext, DefenderError, Finding, Result, Severity, Verdict, collect_accounts,
@@ -343,7 +343,8 @@ fn check_service_exec(
 /// Whether a suspicious ExecStart is strong enough to stop the timer and
 /// quarantine its files: a strong pattern or a volatile-directory binary.
 fn exec_is_removable(val: &str) -> bool {
-    has_strong_reason(&suspicious_matches(val)) || references_volatile_dir(val)
+    let cmd = val.trim_start_matches(['-', '@', ':', '+', '!']);
+    has_strong_reason(&suspicious_matches(val)) || executes_from_volatile_dir(cmd, &|_| false)
 }
 
 /// Return true if the `ExecStart` value looks suspicious (untrusted paths or bad patterns).

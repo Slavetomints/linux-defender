@@ -24,7 +24,8 @@ const POSTFIX_MAIN: &str = "/etc/postfix/main.cf";
 const POSTFIX_MASTER: &str = "/etc/postfix/master.cf";
 
 /// Directories where attackers drop filter scripts and mail archive stores.
-const INTERCEPT_SCAN_DIRS: &[&str] = &["/usr/local/lib", "/usr/lib", "/var/lib", "/opt"];
+/// `/usr/lib` and `/usr/lib64` are swept by the PAM check already.
+const INTERCEPT_SCAN_DIRS: &[&str] = &["/usr/local/lib", "/var/lib", "/opt"];
 
 /// Detect and remediate the postfix mail intercept attack.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -39,66 +40,15 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// Scan for hidden files and directories that could be filter scripts or mail archives.
-///
-/// Any dot-file or dot-directory in a system lib directory has no legitimate
-/// purpose. We remove them and flag them regardless of their name.
+/// Scan for hidden files and directories that could be filter scripts or mail
+/// archives. Package-owned entries are skipped; see [`super::hidden_sweep`].
 fn check_hidden_intercept_files(ctx: &DefenderContext) {
-    for dir in INTERCEPT_SCAN_DIRS {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !name.starts_with('.') {
-                continue;
-            }
-
-            ctx.log_evidence_file(&path);
-            try_clear_immutable(&path);
-
-            let msg_count = if path.is_dir() {
-                fs::read_dir(&path)
-                    .map(|d| d.filter_map(|e| e.ok()).count())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let removed = ctx.remove_path_logged(&path);
-
-            let detail = if path.is_dir() || msg_count > 0 {
-                format!(
-                    "path: {}\nitems: {}\nremoved: {}",
-                    path.display(),
-                    msg_count,
-                    removed
-                )
-            } else {
-                format!("path: {}\nremoved: {}", path.display(), removed)
-            };
-
-            ctx.emit(
-                Finding::new(
-                    Severity::Critical,
-                    "mail_intercept",
-                    format!(
-                        "Hidden {} in {} {} — suspected mail intercept artifact",
-                        if path.is_dir() { "directory" } else { "file" },
-                        dir,
-                        if removed { "REMOVED" } else { "FOUND" },
-                    ),
-                    detail,
-                )
-                .with_path(path.clone())
-                .with_context("removed", removed.to_string())
-                .with_action(Action::Manual(format!("rm -rf {}", path.display()))),
-            );
-        }
-    }
+    super::hidden_sweep::sweep(
+        ctx,
+        "mail_intercept",
+        INTERCEPT_SCAN_DIRS,
+        "suspected mail intercept artifact",
+    );
 }
 
 /// Flag any non-empty `content_filter` wired into main.cf.

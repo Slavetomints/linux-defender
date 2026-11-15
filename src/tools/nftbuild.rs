@@ -120,9 +120,183 @@ pub fn run(box_type: BoxType, opts: &RunOptions) -> Result<NftbuildResult> {
     })
 }
 
+/// Marker that opens the block of dependency rules appended to the config.
+const DEPS_MARKER: &str = "# --- linux-defender: dependency allow-list ---";
+
+/// A peer the box itself depends on (database, AD, DNS), learnt from the
+/// connections it had open before the firewall changed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Dependency {
+    /// Remote address.
+    pub addr: std::net::IpAddr,
+    /// Remote TCP port.
+    pub port: u16,
+}
+
+/// Remote endpoints of the established outbound TCP connections right now.
+///
+/// On the Nov 14 Ecom box this was the MSSQL server on :1433 and the AD
+/// server on :88/:389; nftbuild's output policy drop cut all of them and
+/// took the storefront down.
+pub fn live_dependencies() -> Vec<Dependency> {
+    let sockets = crate::core::procnet::all_sockets();
+    let mut deps: Vec<Dependency> = crate::core::procnet::outbound(&sockets)
+        .into_iter()
+        .map(|s| Dependency {
+            addr: s.remote,
+            port: s.remote_port,
+        })
+        .collect();
+    deps.sort();
+    deps.dedup();
+    deps
+}
+
+/// nft statements that keep `deps` reachable and stop their traffic from
+/// landing the peer in nftbuild's dynamic blacklist. They are `insert`ed, so
+/// they sit ahead of the catch-all drops.
+pub fn dependency_rules(deps: &[Dependency]) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(DEPS_MARKER);
+    out.push('\n');
+    let mut peers: Vec<String> = Vec::new();
+    for d in deps {
+        let family = if d.addr.is_ipv4() { "ip" } else { "ip6" };
+        out.push_str(&format!(
+            "insert rule inet filter output {family} daddr {} tcp dport {} ct state new accept comment \"linux-defender dependency\"\n",
+            d.addr, d.port
+        ));
+        let p = format!("{family} saddr {}", d.addr);
+        if !peers.contains(&p) {
+            peers.push(p);
+        }
+    }
+    // Peers we depend on must never be blacklisted (their NetBIOS/LDAP chatter
+    // trips the UDP scan rule): drop that chatter quietly instead.
+    for p in &peers {
+        out.push_str(&format!(
+            "insert rule inet filter input {p} udp dport {{ 137, 138 }} drop comment \"linux-defender: no blacklist for dependency\"\n"
+        ));
+        out.push_str(&format!(
+            "insert rule inet filter input {p} ct state established,related accept comment \"linux-defender dependency\"\n"
+        ));
+    }
+    out
+}
+
+/// Remove a previously appended dependency block from `config`.
+fn strip_dependency_block(config: &str) -> String {
+    match config.find(DEPS_MARKER) {
+        Some(i) => config[..i].trim_end().to_string() + "\n",
+        None => config.to_string(),
+    }
+}
+
+/// What [`apply_with_rollback`] did.
+pub struct ApplyOutcome {
+    /// The config that is active afterwards.
+    pub config: String,
+    /// Dependencies kept open.
+    pub dependencies: Vec<Dependency>,
+    /// Service checks that went down after the apply, if any (and so were
+    /// rolled back).
+    pub regressions: Vec<&'static str>,
+    /// Whether the previous ruleset was restored.
+    pub rolled_back: bool,
+}
+
+/// Run nftbuild, keep the box's own dependencies open, then verify the
+/// scored services. If a check that was up before is down afterwards, the
+/// previous ruleset is restored.
+pub fn apply_with_rollback(
+    box_type: BoxType,
+    opts: &RunOptions,
+    checks: &[crate::score_check::ServiceCheck],
+) -> Result<ApplyOutcome> {
+    use crate::score_check::{build_histories, poll_all};
+
+    let snapshot = Command::new("nft")
+        .args(["list", "ruleset"])
+        .output()
+        .map_err(|e| DefenderError::Command(format!("nft list ruleset: {e}")))?;
+    let snapshot_text = String::from_utf8_lossy(&snapshot.stdout).into_owned();
+    let snap_path = crate::core::log_path(&format!(
+        "nft-rollback-{}.nft",
+        chrono::Local::now().format("%Y%m%dT%H%M%S")
+    ));
+    std::fs::write(&snap_path, format!("flush ruleset\n{snapshot_text}"))?;
+
+    let mut before = build_histories(checks);
+    poll_all(&mut before);
+    let deps = live_dependencies();
+
+    let result = run(box_type, opts)?;
+    let mut config = strip_dependency_block(&result.config);
+    if !deps.is_empty() {
+        config.push_str(&dependency_rules(&deps));
+        std::fs::write(NFT_CONFIG_PATH, &config)?;
+        let load = Command::new("nft").args(["-f", NFT_CONFIG_PATH]).output()?;
+        if !load.status.success() {
+            return Err(DefenderError::Command(format!(
+                "dependency rules did not load ({}); previous ruleset saved at {}",
+                String::from_utf8_lossy(&load.stderr).trim(),
+                snap_path.display()
+            )));
+        }
+    }
+
+    // Give services a moment to notice (DB pools reconnect, nginx retries).
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    let mut after = build_histories(checks);
+    poll_all(&mut after);
+    let regressions: Vec<&'static str> = before
+        .iter()
+        .zip(&after)
+        .filter(|(b, a)| b.is_up() && !a.is_up())
+        .map(|(b, _)| b.check.name)
+        .collect();
+
+    let rolled_back = if regressions.is_empty() {
+        false
+    } else {
+        let restore = Command::new("nft")
+            .args(["-f", &snap_path.to_string_lossy()])
+            .output()?;
+        restore.status.success()
+    };
+
+    Ok(ApplyOutcome {
+        config,
+        dependencies: deps,
+        regressions,
+        rolled_back,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_rules_keep_db_and_ad_open_and_off_the_blacklist() {
+        let deps = vec![
+            Dependency {
+                addr: "172.20.240.120".parse().unwrap(),
+                port: 1433,
+            },
+            Dependency {
+                addr: "172.20.240.100".parse().unwrap(),
+                port: 88,
+            },
+        ];
+        let rules = dependency_rules(&deps);
+        assert!(rules.contains("ip daddr 172.20.240.120 tcp dport 1433"));
+        assert!(rules.contains("ip daddr 172.20.240.100 tcp dport 88"));
+        assert!(rules.contains("ip saddr 172.20.240.100 udp dport { 137, 138 } drop"));
+        let cfg = format!("flush ruleset\n{rules}");
+        assert_eq!(strip_dependency_block(&cfg), "flush ruleset\n");
+    }
 
     #[test]
     fn stale_or_missing_config_is_not_success() {

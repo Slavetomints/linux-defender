@@ -113,6 +113,9 @@ pub struct Finding {
     pub timestamp: DateTime<Local>,
     /// Whether the operator has already acted on this finding.
     pub resolved: bool,
+    /// How many times this finding has been reported (re-scans bump it
+    /// instead of adding a copy).
+    pub seen: u32,
 }
 
 impl Finding {
@@ -134,7 +137,13 @@ impl Finding {
             actions: Vec::new(),
             timestamp: Local::now(),
             resolved: false,
+            seen: 1,
         }
+    }
+
+    /// What makes two reports the same finding: module, summary and path.
+    pub fn identity(&self) -> (&'static str, String, Option<PathBuf>) {
+        (self.module, self.summary.clone(), self.path.clone())
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {

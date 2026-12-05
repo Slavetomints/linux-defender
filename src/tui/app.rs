@@ -959,8 +959,8 @@ impl App {
             router_pending_confirm: None,
             router_active_step: None,
             router_active_args: None,
-            palo_config_path: if std::path::Path::new("/etc/defender/palo-alto/running-config.xml").exists() {
-                "/etc/defender/palo-alto/running-config.xml".to_string()
+            palo_config_path: if std::path::Path::new("/home/sysadmin/Downloads/running-config.xml").exists() {
+                "/home/sysadmin/Downloads/running-config.xml".to_string()
             } else {
                 String::new()
             },
@@ -1281,13 +1281,32 @@ impl App {
     pub fn run_palo_scan(&mut self) {
         let path = self.palo_config_path.trim();
         if path.is_empty() {
-            self.palo_status_msg = Some(("Config XML path is required".to_string(), true));
+            self.palo_status_msg = Some((
+                "Config XML path is required. Press [w] for the Guided Wizard to generate the default PAN-OS config script.".to_string(),
+                true,
+            ));
             return;
         }
         let config_str = match std::fs::read_to_string(path) {
             Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.palo_status_msg = Some((
+                    format!(
+                        "Config XML not found at '{}'. Press [w] for the Guided Wizard to generate the default PAN-OS config script.",
+                        path
+                    ),
+                    true,
+                ));
+                return;
+            }
             Err(e) => {
-                self.palo_status_msg = Some((format!("Failed to read config XML: {}", e), true));
+                self.palo_status_msg = Some((
+                    format!(
+                        "Failed to read config XML '{}': {}. Press [w] for the Guided Wizard if needed.",
+                        path, e
+                    ),
+                    true,
+                ));
                 return;
             }
         };
@@ -1335,10 +1354,24 @@ impl App {
 
         let crit = self.palo_findings.iter().filter(|f| f.severity == Severity::Critical).count();
         let high = self.palo_findings.iter().filter(|f| f.severity == Severity::High).count();
-        self.palo_status_msg = Some((
-            format!("Audit complete: {} findings ({} critical, {} high)", self.palo_findings.len(), crit, high),
-            false,
-        ));
+        let has_remediation = self.palo_findings_raw.iter().any(|f| !f.remediation.is_empty());
+        let status = if has_remediation {
+            format!(
+                "Audit complete: {} findings ({} critical, {} high) — press [e] to export remediation script to {}/",
+                self.palo_findings.len(),
+                crit,
+                high,
+                crate::tools::palo_alto::PA_OUTPUT_DIR
+            )
+        } else {
+            format!(
+                "Audit complete: {} findings ({} critical, {} high) — no automated remediation commands needed",
+                self.palo_findings.len(),
+                crit,
+                high
+            )
+        };
+        self.palo_status_msg = Some((status, false));
         self.palo_focus = PaloFocus::Findings;
     }
 
@@ -1361,32 +1394,45 @@ impl App {
             return;
         }
 
-        let out_dir = std::path::Path::new("/etc/defender/palo-alto");
-        if let Err(_) = std::fs::create_dir_all(out_dir) {
-            let fallback_dir = std::path::Path::new("tmp/palo-alto");
-            let _ = std::fs::create_dir_all(fallback_dir);
+        let out_dir = std::path::Path::new(crate::tools::palo_alto::PA_OUTPUT_DIR);
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            self.palo_status_msg = Some((format!("Failed to create {}: {}", out_dir.display(), e), true));
+            return;
         }
 
         let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-        let primary_path = format!("/etc/defender/palo-alto/remediation_{}.set", timestamp);
+        let primary_path = format!("{}/remediation_{}.set", crate::tools::palo_alto::PA_OUTPUT_DIR, timestamp);
         let rendered = script.render();
 
-        let final_path = match std::fs::write(&primary_path, &rendered) {
-            Ok(_) => primary_path,
-            Err(_) => {
-                let fallback_path = format!("tmp/palo-alto/remediation_{}.set", timestamp);
-                match std::fs::write(&fallback_path, &rendered) {
-                    Ok(_) => fallback_path,
-                    Err(e) => {
-                        self.palo_status_msg = Some((format!("Failed to write remediation script: {}", e), true));
-                        return;
-                    }
-                }
-            }
-        };
+        if let Err(e) = std::fs::write(&primary_path, &rendered) {
+            self.palo_status_msg = Some((format!("Failed to write {}: {}", primary_path, e), true));
+            return;
+        }
 
-        self.palo_last_export = Some(final_path.clone());
-        self.palo_status_msg = Some((format!("Remediation script exported ({})", final_path), false));
+        self.palo_last_export = Some(primary_path.clone());
+        self.palo_status_msg = Some((format!("Remediation script exported ({})", primary_path), false));
+    }
+
+    /// Open the Palo Alto Default Config Wizard modal, pre-filling team if entered.
+    fn open_palo_wizard(&mut self) {
+        let team_num: Option<u8> = self.palo_team.trim().parse().ok().or(self.team);
+        self.active_wizard = Some(crate::wizards::ActiveWizard::PaloAlto(
+            crate::wizards::palo_alto::PaloAltoWizard::with_team(team_num),
+        ));
+    }
+
+    /// Close the active wizard and sync any Palo Alto default script export to Tab 8.
+    fn close_active_wizard(&mut self) {
+        if let Some(crate::wizards::ActiveWizard::PaloAlto(ref w)) = self.active_wizard {
+            if let Some(path) = w.export_path() {
+                self.palo_last_export = Some(path.to_string());
+                self.palo_status_msg = Some((
+                    format!("Default PAN-OS config script exported ({})", path),
+                    false,
+                ));
+            }
+        }
+        self.active_wizard = None;
     }
 
     /// Spawn a background thread to run the selected hardening step.
@@ -2000,16 +2046,16 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
             }
 
             // When a wizard is open, route all keys to it; Esc always closes.
-            if let Some(ref mut wizard) = app.active_wizard {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.active_wizard = None;
-                    }
-                    _ => {
-                        if let crate::wizards::WizardAction::Close = wizard.handle_key(key.code) {
-                            app.active_wizard = None;
-                        }
-                    }
+            if app.active_wizard.is_some() {
+                let should_close = match key.code {
+                    KeyCode::Esc => true,
+                    _ => matches!(
+                        app.active_wizard.as_mut().map(|w| w.handle_key(key.code)),
+                        Some(crate::wizards::WizardAction::Close)
+                    ),
+                };
+                if should_close {
+                    app.close_active_wizard();
                 }
                 continue;
             }
@@ -2549,11 +2595,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                             app.export_palo_remediation();
                                         }
                                         5 => {
-                                            app.active_wizard = Some(
-                                                crate::wizards::ActiveWizard::PaloAlto(
-                                                    crate::wizards::palo_alto::PaloAltoWizard::new(),
-                                                ),
-                                            );
+                                            app.open_palo_wizard();
                                         }
                                         _ => {}
                                     }
@@ -2640,11 +2682,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             app.watchdog_restart_count.clear();
                         }
                     } else if app.tab == Tab::PaloAlto {
-                        app.active_wizard = Some(
-                            crate::wizards::ActiveWizard::PaloAlto(
-                                crate::wizards::palo_alto::PaloAltoWizard::new(),
-                            ),
-                        );
+                        app.open_palo_wizard();
                     }
                 }
                 KeyCode::Char('u') => {
@@ -3266,6 +3304,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 right.extend(kb("Enter", "action/next", key_color));
                 right.extend(kb("s", "scan", key_color));
                 right.extend(kb("e", "export", key_color));
+                right.extend(kb("w", "wizard", key_color));
             }
         },
     }
@@ -4975,6 +5014,37 @@ mod tests {
         assert!(pa_idx.is_some(), "Palo Alto wizard should exist for General");
         let idx = pa_idx.unwrap();
         assert_eq!(wizards[idx].name, "palo_alto_audit");
+    }
+
+    #[test]
+    fn palo_scan_empty_or_missing_xml_directs_to_wizard() {
+        let mut app = App::new(BoxType::General, Vec::new(), Some(2));
+        app.palo_config_path.clear();
+        app.run_palo_scan();
+        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        assert!(*is_err);
+        assert!(msg.contains("Press [w]"));
+
+        app.palo_config_path = "/nonexistent/palo/running-config.xml".to_string();
+        app.run_palo_scan();
+        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        assert!(*is_err);
+        assert!(msg.contains("not found"));
+        assert!(msg.contains("Press [w]"));
+    }
+
+    #[test]
+    fn palo_scan_prompts_export_after_finding_remediations() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/palo_alto/drift_public_destinations.xml");
+        let mut app = App::new(BoxType::General, Vec::new(), Some(1));
+        app.palo_config_path = fixture.to_string_lossy().into_owned();
+        app.run_palo_scan();
+
+        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        assert!(!*is_err);
+        assert!(msg.contains("press [e] to export remediation script"));
+        assert!(msg.contains(crate::tools::palo_alto::PA_OUTPUT_DIR));
     }
 }
 

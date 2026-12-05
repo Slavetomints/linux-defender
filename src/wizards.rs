@@ -7,7 +7,7 @@ pub mod fail2ban;
 pub mod firewall;
 /// IPv6 static address configuration wizard.
 pub mod ipv6;
-/// Palo Alto PAN-OS XML configuration audit wizard.
+/// Palo Alto PAN-OS default configuration generator wizard.
 pub mod palo_alto;
 /// Splunk Universal Forwarder deployment wizard.
 pub mod splunk_forwarder;
@@ -41,7 +41,7 @@ pub enum ActiveWizard {
     Ipv6(ipv6::Ipv6Wizard),
     /// Splunk Universal Forwarder deployment wizard.
     SplunkForwarder(splunk_forwarder::SplunkForwarderWizard),
-    /// Palo Alto PAN-OS XML audit wizard.
+    /// Palo Alto PAN-OS default config generator wizard.
     PaloAlto(palo_alto::PaloAltoWizard),
 }
 

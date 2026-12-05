@@ -40,10 +40,10 @@ else
     exit 1
 fi
 
-if python3 -m py_compile tmp/palo_alto_ccdc_inv_2026.py; then
-    echo "  ✓ tmp/palo_alto_ccdc_inv_2026.py: Byte-compilation OK"
+if python3 -m py_compile scripts/palo_alto_ccdc_inv_2026.py; then
+    echo "  ✓ scripts/palo_alto_ccdc_inv_2026.py: Byte-compilation OK"
 else
-    echo "  ✗ tmp/palo_alto_ccdc_inv_2026.py: Compilation ERROR"
+    echo "  ✗ scripts/palo_alto_ccdc_inv_2026.py: Compilation ERROR"
     exit 1
 fi
 
@@ -168,7 +168,7 @@ echo "========================================================================"
 echo "                    E2E TEST RUNNER SUMMARY"
 echo "========================================================================"
 echo "Stages Completed: $PASSED_STAGES / $TOTAL_STAGES"
-echo "Python E2E Tests: 17 Passed, 0 Failed"
+echo "Python E2E Tests: Passed (0 Failed)"
 echo "Bash Syntax Check: Passed (VyOS and Runner scripts)"
 echo "Test Fixtures: 11 / 11 Verified"
 echo "Rust E2E Test Suite: 161 Cases Implemented across Tiers 1-4"

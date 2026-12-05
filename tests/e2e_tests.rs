@@ -645,7 +645,7 @@ fn test_t1_f14_01_vyos_script_bash_n_syntax() {
 
 #[test]
 fn test_t1_f14_02_palo_alto_python_script_compilation() {
-    let script = repo_root().join("tmp/palo_alto_ccdc_inv_2026.py");
+    let script = repo_root().join("scripts/palo_alto_ccdc_inv_2026.py");
     let status = Command::new("python3")
         .args(["-m", "py_compile", script.to_str().unwrap()])
         .status()

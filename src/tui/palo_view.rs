@@ -51,20 +51,28 @@ fn render_findings_pane(f: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                "  - Enter path to exported running-config.xml on the right",
+                "  - Auto-checks /home/sysadmin/Downloads/running-config.xml on startup",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                "  - Press [Enter] on [Run Palo Audit] or press [s] from anywhere",
+                "  - Enter XML path on right and press [s] to run XML drift audit",
                 Style::default().fg(Color::Cyan),
             )),
             Line::from(Span::styled(
-                "  - Press [e] to export generated PAN-OS CLI remediation script",
+                "  - Press [e] after scan to export remediation script",
                 Style::default().fg(Color::Green),
             )),
             Line::from(Span::styled(
-                "  - Press [w] to open the guided modal wizard",
+                "  - No XML yet? Press [w] for Default PAN-OS Config Wizard (PAConfig_<ts>.txt)",
                 Style::default().fg(Color::Yellow),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!(
+                    "  Generated scripts are saved to: {}/",
+                    crate::tools::palo_alto::PA_OUTPUT_DIR
+                ),
+                Style::default().fg(Color::DarkGray),
             )),
         ];
         f.render_widget(Paragraph::new(msg).block(block), area);
@@ -143,7 +151,7 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
     let disp_config = if c0_active {
         format!("{}_", app.palo_config_path)
     } else if app.palo_config_path.is_empty() {
-        "  (enter full path to running-config.xml)".to_string()
+        "  (path to running-config.xml, or press [w] for default)".to_string()
     } else {
         app.palo_config_path.clone()
     };
@@ -247,8 +255,8 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::from(vec![
             Span::styled(b5_mark, Style::default().fg(Color::Yellow)),
-            Span::styled("[ Open Guided Wizard Modal ]", btn_style(5)),
-            Span::styled("   hotkey: [w]", Style::default().fg(Color::DarkGray)),
+            Span::styled("[ Default Config Wizard (No XML) ]", btn_style(5)),
+            Span::styled(" hotkey: [w]", Style::default().fg(Color::DarkGray)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
@@ -282,6 +290,14 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
 
     let mut status_lines = Vec::new();
     status_lines.push(Line::from(""));
+    status_lines.push(Line::from(vec![
+        Span::styled("  Output Directory: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}/", crate::tools::palo_alto::PA_OUTPUT_DIR),
+            Style::default().fg(Color::Cyan),
+        ),
+    ]));
+    status_lines.push(Line::from(""));
 
     if !app.palo_findings.is_empty() {
         status_lines.push(Line::from(vec![
@@ -302,7 +318,7 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
         ]));
     } else {
         status_lines.push(Line::from(Span::styled(
-            "  Audit Status: Idle / Ready to scan",
+            "  Audit Status: Idle / Ready to scan (or press [w] for default config)",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -325,8 +341,8 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
     if let Some(ref path) = app.palo_last_export {
         status_lines.push(Line::from(""));
         status_lines.push(Line::from(Span::styled(
-            format!("  Remediation Script: {}", path),
-            Style::default().fg(Color::Cyan),
+            format!("  Exported Script: {}", path),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )));
     }
 

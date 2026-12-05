@@ -14,6 +14,9 @@ use clap::Args;
 use crate::core::finding::{Action, Finding, Severity, Verdict};
 use crate::core::{DefenderContext, DefenderError, Result};
 
+/// Canonical output directory for Palo Alto remediation scripts and generated configs.
+pub const PA_OUTPUT_DIR: &str = "/etc/linux-defender/palo-alto";
+
 /// Scored host definitions mapping hostnames to private IPs, object names, and scored rules.
 #[derive(Debug, Clone)]
 pub struct ScoredHostDef {
@@ -1960,4 +1963,581 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Configuration parameters for generating the full default PAN-OS 11.0.2 firewall configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultConfigOptions {
+    /// CCDC Team number (`0` for practice `172.25.20.0/24`, `1..=20` for `172.25.<20+team>.0/24`).
+    pub team: u8,
+    /// Ubuntu management workstation static IP (default: `172.20.240.50`).
+    pub ubuntu_mgmt_ip: String,
+    /// Windows management workstation static IP (default: `172.20.240.60`).
+    pub windows_mgmt_ip: String,
+    /// Include `172.20.240.0/24` in `permitted-ip` as a safety fallback (default: `true`).
+    pub include_subnet_fallback: bool,
+    /// External (untrust) security zone name (default: `"External"`).
+    pub ext_zone: String,
+    /// Internal (trust/LAN) security zone name (default: `"Internal"`).
+    pub int_zone: String,
+    /// External Layer 3 interface toward VyOS (default: `"ethernet1/2"`).
+    pub ext_interface: String,
+    /// Internal Layer 3 interface toward LAN switch (default: `"ethernet1/3"`).
+    pub int_interface: String,
+    /// Create backup port-only Custom Service rules disabled by default (default: `true`).
+    pub enable_custom_fallback: bool,
+    /// Enable `KillReverseShells` outbound drop rule to `10.0.0.0/8` & `192.168.0.0/16` (default: `true`).
+    pub enable_kill_shells: bool,
+    /// Enable Aggregate DoS Protection profile and rules on scored services (default: `true`).
+    pub enable_dos_rules: bool,
+    /// Attach `CCDC-Threat-Protection` profile group to INBOUND scored server rules (default: `true`).
+    pub enable_threat_inbound: bool,
+    /// Attach `CCDC-Threat-Protection` profile group to OUTBOUND Internet rules (default: `true`).
+    pub enable_threat_outbound: bool,
+    /// Enable `CCDC-AntiSpyware` DNS Sinkhole for C2 detection (default: `true`).
+    pub enable_dns_sinkhole: bool,
+    /// Schedule hourly dynamic updates for threats and antivirus (default: `true`).
+    pub enable_auto_updates: bool,
+}
+
+impl Default for DefaultConfigOptions {
+    fn default() -> Self {
+        Self::with_team(1)
+    }
+}
+
+impl DefaultConfigOptions {
+    /// Construct default PAN-OS configuration options for the given CCDC team (`0..=20`).
+    pub fn with_team(team: u8) -> Self {
+        Self {
+            team,
+            ubuntu_mgmt_ip: "172.20.240.50".to_string(),
+            windows_mgmt_ip: "172.20.240.60".to_string(),
+            include_subnet_fallback: true,
+            ext_zone: "External".to_string(),
+            int_zone: "Internal".to_string(),
+            ext_interface: "ethernet1/2".to_string(),
+            int_interface: "ethernet1/3".to_string(),
+            enable_custom_fallback: true,
+            enable_kill_shells: true,
+            enable_dos_rules: true,
+            enable_threat_inbound: true,
+            enable_threat_outbound: true,
+            enable_dns_sinkhole: true,
+            enable_auto_updates: true,
+        }
+    }
+}
+
+/// Push a trimmed command line into `lines`, omitting empty or `#` comment lines.
+fn push_clean_cmd(lines: &mut Vec<String>, cmd: impl AsRef<str>) {
+    let trimmed = cmd.as_ref().trim();
+    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+        lines.push(trimmed.to_string());
+    }
+}
+
+/// Generate the full comment-free, scripting-mode wrapped PAN-OS base configuration script.
+///
+/// Matches `scripts/palo_alto_ccdc_inv_2026.py` verbatim so operators can copy-paste the output
+/// directly into an operational PAN-OS SSH or console session.
+pub fn generate_default_config(opts: &DefaultConfigOptions) -> Result<String> {
+    if opts.team > 20 {
+        return Err(DefenderError::Command(format!(
+            "Team number must be between 0 and 20, got {}",
+            opts.team
+        )));
+    }
+
+    let ubuntu_ip = opts.ubuntu_mgmt_ip.trim();
+    let windows_ip = opts.windows_mgmt_ip.trim();
+    let ext_zone = opts.ext_zone.trim();
+    let int_zone = opts.int_zone.trim();
+    let ext_iface = opts.ext_interface.trim();
+    let int_iface = opts.int_interface.trim();
+
+    if ubuntu_ip.is_empty()
+        || windows_ip.is_empty()
+        || ext_zone.is_empty()
+        || int_zone.is_empty()
+        || ext_iface.is_empty()
+        || int_iface.is_empty()
+    {
+        return Err(DefenderError::Command(
+            "Workstation IPs, security zones, and interface names must all be non-empty"
+                .to_string(),
+        ));
+    }
+
+    let pub_octet = u16::from(opts.team) + 20;
+    let inbound_threat = if opts.enable_threat_inbound {
+        " profile-setting group CCDC-Threat-Protection"
+    } else {
+        ""
+    };
+    let outbound_threat = if opts.enable_threat_outbound {
+        " profile-setting group CCDC-Threat-Protection"
+    } else {
+        ""
+    };
+    let dns_threat = if opts.enable_dns_sinkhole {
+        " profile-setting group CCDC-Threat-Protection"
+    } else {
+        ""
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(140);
+
+    // Scripting-mode entry & configure mode
+    push_clean_cmd(&mut lines, "set cli scripting-mode on");
+    push_clean_cmd(&mut lines, "configure");
+
+    // System Settings & Management Hardening
+    push_clean_cmd(
+        &mut lines,
+        format!("set deviceconfig system permitted-ip {ubuntu_ip}/32"),
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!("set deviceconfig system permitted-ip {windows_ip}/32"),
+    );
+    if opts.include_subnet_fallback {
+        push_clean_cmd(
+            &mut lines,
+            "set deviceconfig system permitted-ip 172.20.240.0/24",
+        );
+    }
+    for cmd in [
+        "set deviceconfig system dns-setting servers primary 172.20.240.100",
+        "set deviceconfig system dns-setting servers secondary 9.9.9.9",
+        "set deviceconfig system service disable-telnet yes",
+        "set deviceconfig system service disable-http yes",
+        "set deviceconfig system service disable-https no",
+        "set deviceconfig system service disable-ssh no",
+        "set deviceconfig system service disable-snmp yes",
+        "set deviceconfig system login-banner \"UNAUTHORIZED ACCESS TO THIS DEVICE IS PROHIBITED. You must have explicit, authorized permission to access or configure this device. Unauthorized attempts and actions to access or use this system may result in civil and/or criminal penalties. All activities performed on this device are logged and monitored.\"",
+        "set deviceconfig system timezone US/Central",
+        "set network profiles interface-management-profile none",
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+    push_clean_cmd(
+        &mut lines,
+        format!("set network interface ethernet {ext_iface} layer3 interface-management-profile none"),
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!("set network interface ethernet {int_iface} layer3 interface-management-profile none"),
+    );
+
+    // Address Objects: RFC1918, LAN, Workstations, Scored Servers, Gateways, DNS
+    for cmd in [
+        "set address PrivateIP10 ip-netmask 10.0.0.0/8",
+        "set address PrivateIP172 ip-netmask 172.16.0.0/12",
+        "set address PrivateIP192 ip-netmask 192.168.0.0/16",
+        "set address LAN ip-netmask 172.20.240.0/24",
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+    push_clean_cmd(
+        &mut lines,
+        format!("set address UbuntuWkstPrivate ip-netmask {ubuntu_ip}/32"),
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!("set address WindowsWkstPrivate ip-netmask {windows_ip}/32"),
+    );
+    push_clean_cmd(
+        &mut lines,
+        "set address-group MgmtWorkstations static [ UbuntuWkstPrivate WindowsWkstPrivate ]",
+    );
+
+    for (name, priv_ip, pub_host) in [
+        ("Ecomm", "172.20.240.10", 10),
+        ("Email", "172.20.240.15", 15),
+        ("Splunk", "172.20.240.20", 20),
+        ("AD", "172.20.240.100", 100),
+        ("MSSQL", "172.20.240.120", 120),
+    ] {
+        push_clean_cmd(
+            &mut lines,
+            format!("set address {name}Private ip-netmask {priv_ip}/32"),
+        );
+        push_clean_cmd(
+            &mut lines,
+            format!("set address {name}Public ip-netmask 172.25.{pub_octet}.{pub_host}/32"),
+        );
+    }
+
+    for cmd in [
+        "set address PAInside ip-netmask 172.20.240.254/32",
+        "set address PAMgmt ip-netmask 172.20.240.200/32",
+        "set address DNS-Cloudflare-1 ip-netmask 1.1.1.1/32",
+        "set address DNS-Cloudflare-2 ip-netmask 1.0.0.1/32",
+        "set address DNS-Quad9-1 ip-netmask 9.9.9.9/32",
+        "set address DNS-Quad9-2 ip-netmask 149.112.112.112/32",
+        "set address DNS-Google-1 ip-netmask 8.8.8.8/32",
+        "set address DNS-Google-2 ip-netmask 8.8.4.4/32",
+        "set address-group Approved-DNS-Servers static [ ADPrivate ADPublic DNS-Cloudflare-1 DNS-Cloudflare-2 DNS-Quad9-1 DNS-Quad9-2 DNS-Google-1 DNS-Google-2 ]",
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+
+    // Custom Service Objects & AD Service Group
+    for cmd in [
+        "set service svc-http protocol tcp port 80",
+        "set service svc-https protocol tcp port 443",
+        "set service svc-ssh protocol tcp port 22",
+        "set service svc-dns-tcp protocol tcp port 53",
+        "set service svc-dns-udp protocol udp port 53",
+        "set service svc-smtp protocol tcp port 25,465,587",
+        "set service svc-pop3 protocol tcp port 110,995",
+        "set service svc-imap protocol tcp port 143,993",
+        "set service svc-mssql protocol tcp port 1433",
+        "set service svc-rdp protocol tcp port 3389",
+        "set service svc-smb protocol tcp port 445,139",
+        "set service svc-winrm protocol tcp port 5985,5986",
+        "set service svc-splunk-web protocol tcp port 8000",
+        "set service svc-splunk-mgmt protocol tcp port 8089",
+        "set service svc-splunk-fwd protocol tcp port 9997",
+        "set service svc-ldap protocol tcp port 389,636",
+        "set service svc-kerberos-tcp protocol tcp port 88",
+        "set service svc-kerberos-udp protocol udp port 88",
+        "set service svc-rpc protocol tcp port 135",
+        "set service svc-ntp protocol udp port 123",
+        "set service-group grp-ad-services members [ svc-dns-tcp svc-dns-udp svc-winrm svc-ldap svc-kerberos-tcp svc-kerberos-udp svc-smb svc-rpc svc-ntp ]",
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+
+    // Security Profiles & Profile Group
+    if opts.enable_threat_inbound || opts.enable_threat_outbound || opts.enable_dns_sinkhole {
+        if opts.enable_dns_sinkhole {
+            push_clean_cmd(
+                &mut lines,
+                "set profiles spyware CCDC-AntiSpyware botnet-domains sinkhole ipv4-address pan-sinkhole-default-ip",
+            );
+            push_clean_cmd(
+                &mut lines,
+                "set profiles spyware CCDC-AntiSpyware botnet-domains sinkhole ipv6-address ::1",
+            );
+        }
+        let spyware_profile = if opts.enable_dns_sinkhole {
+            "CCDC-AntiSpyware"
+        } else {
+            "strict"
+        };
+        push_clean_cmd(
+            &mut lines,
+            "set profile-group CCDC-Threat-Protection virus default",
+        );
+        push_clean_cmd(
+            &mut lines,
+            format!("set profile-group CCDC-Threat-Protection spyware {spyware_profile}"),
+        );
+        push_clean_cmd(
+            &mut lines,
+            "set profile-group CCDC-Threat-Protection vulnerability default",
+        );
+        push_clean_cmd(
+            &mut lines,
+            "set profile-group CCDC-Threat-Protection wildfire-analysis default",
+        );
+    }
+
+    // Clean NAT & Security Rulebases (upstream VyOS handles NAT)
+    push_clean_cmd(&mut lines, "delete rulebase nat");
+    push_clean_cmd(&mut lines, "delete rulebase security");
+
+    if opts.enable_kill_shells {
+        push_clean_cmd(
+            &mut lines,
+            format!(
+                "set rulebase security rules KillReverseShells action drop from {int_zone} to {ext_zone} source any destination [ PrivateIP10 PrivateIP192 ] service any application any"
+            ),
+        );
+    }
+
+    push_clean_cmd(
+        &mut lines,
+        "set rulebase security rules AllowICMP action allow from any to any source any destination any application [ ping icmp ] service application-default",
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!(
+            "set rulebase security rules AllowNTPOutbound action allow from {int_zone} to {ext_zone} source any destination any application ntp service application-default"
+        ),
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!(
+            "set rulebase security rules AllowDNSOutbound-AppID action allow from {int_zone} to any source any destination Approved-DNS-Servers application dns service application-default{dns_threat}"
+        ),
+    );
+    if opts.enable_custom_fallback {
+        push_clean_cmd(
+            &mut lines,
+            format!(
+                "set rulebase security rules AllowDNSOutbound-CustomFallback action allow from {int_zone} to any source any destination Approved-DNS-Servers service [ svc-dns-udp svc-dns-tcp ] application any disabled yes"
+            ),
+        );
+    }
+    push_clean_cmd(
+        &mut lines,
+        format!(
+            "set rulebase security rules BlockUnauthorizedDNS action drop from {int_zone} to {ext_zone} source any destination any service [ svc-dns-udp svc-dns-tcp ] application any"
+        ),
+    );
+    push_clean_cmd(
+        &mut lines,
+        format!(
+            "set rulebase security rules AllowInternetOutbound-AppID action allow from {int_zone} to {ext_zone} source any destination any application [ web-browsing ssl apt-get yum ms-update git ocsp malwarebytes ] service application-default{outbound_threat}"
+        ),
+    );
+    if opts.enable_custom_fallback {
+        push_clean_cmd(
+            &mut lines,
+            format!(
+                "set rulebase security rules AllowInternetOutbound-CustomFallback action allow from {int_zone} to {ext_zone} source any destination any service [ svc-http svc-https ] application any{outbound_threat} disabled yes"
+            ),
+        );
+    }
+
+    // Inbound Scored Services - App-ID Rules (Active)
+    for cmd in [
+        format!(
+            "set rulebase security rules AllowEcomm-AppID action allow from {ext_zone} to {int_zone} source any destination EcommPrivate application [ web-browsing ssl ssh ] service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowEmail-AppID action allow from {ext_zone} to {int_zone} source any destination EmailPrivate application [ smtp pop3 imap web-browsing ssl ssh ] service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowSplunk-SSH-AppID action allow from {ext_zone} to {int_zone} source any destination SplunkPrivate application [ ssh ] service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowSplunk-WebMgmt-AppID action allow from {ext_zone} to {int_zone} source any destination SplunkPrivate application [ splunk web-browsing ssl ] service [ svc-splunk-web svc-splunk-mgmt ]{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowSplunk-NTP-AppID action allow from any to {int_zone} source any destination SplunkPrivate application ntp service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowSplunk-NTP-CustomFallback action allow from any to {int_zone} source any destination SplunkPrivate service svc-ntp application any{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowAD-AppID action allow from {ext_zone} to {int_zone} source any destination ADPrivate application [ active-directory ms-dc-replication dns windows-remote-management ldap kerberos ms-ds-smb msrpc ssl ] service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowMSSQL-AppID action allow from {ext_zone} to {int_zone} source any destination MSSQLPrivate application [ mssql-db-base mssql-db ms-rdp ms-ds-smb netbios-ss ] service application-default{inbound_threat}"
+        ),
+        format!(
+            "set rulebase security rules AllowNTP-To-AD-AppID action allow from any to {int_zone} source any destination [ ADPublic ADPrivate ] application ntp service application-default"
+        ),
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+
+    // Inbound Scored Services - Backup Custom Service Rules (Disabled by Default)
+    if opts.enable_custom_fallback {
+        for cmd in [
+            format!(
+                "set rulebase security rules AllowEcomm-CustomFallback action allow from {ext_zone} to {int_zone} source any destination EcommPrivate service [ svc-http svc-https svc-ssh ] application any disabled yes"
+            ),
+            format!(
+                "set rulebase security rules AllowEmail-CustomFallback action allow from {ext_zone} to {int_zone} source any destination EmailPrivate service [ svc-smtp svc-pop3 svc-imap svc-http svc-https svc-ssh ] application any disabled yes"
+            ),
+            format!(
+                "set rulebase security rules AllowSplunk-CustomFallback action allow from {ext_zone} to {int_zone} source any destination SplunkPrivate service [ svc-splunk-web svc-splunk-mgmt svc-ssh ] application any disabled yes"
+            ),
+            format!(
+                "set rulebase security rules AllowAD-CustomFallback action allow from {ext_zone} to {int_zone} source any destination ADPrivate service grp-ad-services application any disabled yes"
+            ),
+            format!(
+                "set rulebase security rules AllowMSSQL-CustomFallback action allow from {ext_zone} to {int_zone} source any destination MSSQLPrivate service [ svc-mssql svc-rdp svc-smb ] application any disabled yes"
+            ),
+            format!(
+                "set rulebase security rules AllowNTP-To-AD-CustomFallback action allow from any to {int_zone} source any destination [ ADPublic ADPrivate ] service svc-ntp application any disabled yes"
+            ),
+        ] {
+            push_clean_cmd(&mut lines, cmd);
+        }
+    }
+
+    // Intrazone & Explicit Default Deny
+    for cmd in [
+        format!(
+            "set rulebase security rules AllowIntrazoneLAN action allow from {int_zone} to {int_zone} source LAN destination LAN service any application any"
+        ),
+        format!(
+            "set rulebase security rules DENYINBOUND action deny from {ext_zone} to {int_zone} source any destination any service any application any"
+        ),
+        format!(
+            "set rulebase security rules DENYOUTBOUND action deny from {int_zone} to {ext_zone} source any destination any service any application any"
+        ),
+        "set rulebase security rules DENYANYANY action deny from any to any source any destination any service any application any".to_string(),
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+
+    // Zone Protection Profile ("Slime Zone")
+    for cmd in [
+        "set network profiles zone-protection-profile \"Slime Zone\" flood tcp-syn enable yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood tcp-syn action red alarm-rate 1000 activate-rate 2000 maximal-rate 4000",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood icmp enable yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood icmp red alarm-rate 500 activate-rate 1000 maximal-rate 2000",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood udp enable yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood udp red alarm-rate 2000 activate-rate 4000 maximal-rate 8000",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood other-ip enable yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" flood other-ip red alarm-rate 500 activate-rate 1000 maximal-rate 2000",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan tcp-port-scan action block-ip",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan tcp-port-scan interval 5",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan tcp-port-scan threshold 20",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan udp-port-scan action alert",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan udp-port-scan interval 5",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan udp-port-scan threshold 100",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan host-sweep action block-ip",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan host-sweep interval 5",
+        "set network profiles zone-protection-profile \"Slime Zone\" scan host-sweep threshold 20",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-ip-spoof yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-ip-frag no",
+        "set network profiles zone-protection-profile \"Slime Zone\" strict-ip-check yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-tcp-split-handshake yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-tcp-syn-with-data yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-tcp-synack-with-data yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-overlapping-tcp-segment-mismatch yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-icmp-ping-zero-id yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-icmp-frag yes",
+        "set network profiles zone-protection-profile \"Slime Zone\" discard-icmp-large-packet yes",
+    ] {
+        push_clean_cmd(&mut lines, cmd);
+    }
+    push_clean_cmd(
+        &mut lines,
+        format!("set zone {ext_zone} network zone-protection-profile \"Slime Zone\""),
+    );
+
+    // Optional Aggregate DoS Protection
+    if opts.enable_dos_rules {
+        for cmd in [
+            "delete rulebase dos",
+            "set profiles dos-protection CCDC_Protection type aggregate flood icmp enable yes",
+            "set profiles dos-protection CCDC_Protection type aggregate flood udp enable yes",
+            "set profiles dos-protection CCDC_Protection type aggregate flood other-ip enable yes",
+            "set profiles dos-protection CCDC_Protection type aggregate flood icmpv6 enable yes",
+            "set profiles dos-protection CCDC_Protection type aggregate flood tcp-syn enable yes",
+        ] {
+            push_clean_cmd(&mut lines, cmd);
+        }
+
+        for (rule, dest) in [
+            ("Ecomm-DOS", "EcommPrivate"),
+            ("Email-DOS", "EmailPrivate"),
+            ("Splunk-DOS", "SplunkPrivate"),
+            ("AD-DOS", "ADPrivate"),
+            ("MSSQL-DOS", "MSSQLPrivate"),
+        ] {
+            for cmd in [
+                format!("set rulebase dos rules {rule} from zone {ext_zone}"),
+                format!("set rulebase dos rules {rule} to zone {int_zone}"),
+                format!("set rulebase dos rules {rule} source [ any ]"),
+                format!("set rulebase dos rules {rule} destination [ {dest} ]"),
+                format!("set rulebase dos rules {rule} service [ any ]"),
+                format!("set rulebase dos rules {rule} action protect"),
+                format!("set rulebase dos rules {rule} protection aggregate profile CCDC_Protection"),
+            ] {
+                push_clean_cmd(&mut lines, cmd);
+            }
+        }
+
+        for cmd in [
+            "set rulebase dos rules ProtectDefault from [ any ]",
+            "set rulebase dos rules ProtectDefault to [ any ]",
+            "set rulebase dos rules ProtectDefault source [ any ]",
+            "set rulebase dos rules ProtectDefault destination [ any ]",
+            "set rulebase dos rules ProtectDefault service [ any ]",
+            "set rulebase dos rules ProtectDefault action protect",
+            "set rulebase dos rules ProtectDefault protection aggregate profile CCDC_Protection",
+        ] {
+            push_clean_cmd(&mut lines, cmd);
+        }
+    }
+
+    // Optional Dynamic Updates
+    if opts.enable_auto_updates {
+        push_clean_cmd(
+            &mut lines,
+            "set deviceconfig system update-schedule threats recurring hourly action download-and-install",
+        );
+        push_clean_cmd(
+            &mut lines,
+            "set deviceconfig system update-schedule anti-virus recurring hourly action download-and-install",
+        );
+    }
+
+    // Commit and exit scripting mode
+    push_clean_cmd(&mut lines, "commit");
+    push_clean_cmd(&mut lines, "exit");
+    push_clean_cmd(&mut lines, "set cli scripting-mode off");
+
+    Ok(lines.join("\n") + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_team_1_contains_wrapper_and_core_rules() {
+        let out = generate_default_config(&DefaultConfigOptions::with_team(1)).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.first(), Some(&"set cli scripting-mode on"));
+        assert_eq!(lines.get(1), Some(&"configure"));
+        assert_eq!(lines.get(lines.len() - 3), Some(&"commit"));
+        assert_eq!(lines.get(lines.len() - 2), Some(&"exit"));
+        assert_eq!(lines.last(), Some(&"set cli scripting-mode off"));
+        assert!(lines.iter().all(|l| !l.trim().is_empty() && !l.trim().starts_with('#')));
+        assert!(out.contains("set address EcommPublic ip-netmask 172.25.21.10/32"));
+        assert!(out.contains("set address MSSQLPublic ip-netmask 172.25.21.120/32"));
+        assert!(out.contains("destination EcommPrivate"));
+        assert!(out.contains("delete rulebase nat"));
+    }
+
+    #[test]
+    fn default_config_team_0_practice_uses_20_octet() {
+        let out = generate_default_config(&DefaultConfigOptions::with_team(0)).unwrap();
+        assert!(out.contains("set address EcommPublic ip-netmask 172.25.20.10/32"));
+        assert!(out.contains("set address ADPublic ip-netmask 172.25.20.100/32"));
+    }
+
+    #[test]
+    fn default_config_rejects_invalid_team_or_empty_fields() {
+        assert!(generate_default_config(&DefaultConfigOptions::with_team(21)).is_err());
+
+        let mut bad = DefaultConfigOptions::with_team(1);
+        bad.ext_zone = "   ".to_string();
+        assert!(generate_default_config(&bad).is_err());
+    }
+
+    #[test]
+    fn default_config_respects_feature_toggles() {
+        let mut opts = DefaultConfigOptions::with_team(3);
+        opts.include_subnet_fallback = false;
+        opts.enable_custom_fallback = false;
+        opts.enable_kill_shells = false;
+        opts.enable_dos_rules = false;
+        opts.enable_threat_inbound = false;
+        opts.enable_threat_outbound = false;
+        opts.enable_dns_sinkhole = false;
+        opts.enable_auto_updates = false;
+
+        let out = generate_default_config(&opts).unwrap();
+        assert!(!out.contains("permitted-ip 172.20.240.0/24"));
+        assert!(!out.contains("AllowEcomm-CustomFallback"));
+        assert!(!out.contains("KillReverseShells"));
+        assert!(!out.contains("delete rulebase dos"));
+        assert!(!out.contains("CCDC-Threat-Protection"));
+        assert!(!out.contains("CCDC-AntiSpyware"));
+        assert!(!out.contains("update-schedule"));
+        // Splunk NTP custom rule is unconditionally enabled for scoring reliability
+        assert!(out.contains("AllowSplunk-NTP-CustomFallback"));
+    }
 }

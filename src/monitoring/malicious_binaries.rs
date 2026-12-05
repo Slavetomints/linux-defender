@@ -386,11 +386,17 @@ mod tests {
         assert_eq!(f1.severity, Severity::Critical);
         assert_eq!(f1.module, "malicious_binaries");
         assert_eq!(
-            f1.context.get("package").map(String::as_str),
+            f1.context
+                .iter()
+                .find(|(k, _)| *k == "package")
+                .map(|(_, v)| v.as_str()),
             Some("postfix")
         );
         assert_eq!(
-            f1.context.get("file").map(String::as_str),
+            f1.context
+                .iter()
+                .find(|(k, _)| *k == "file")
+                .map(|(_, v)| v.as_str()),
             Some("/usr/sbin/postfix")
         );
 
@@ -415,11 +421,17 @@ mod tests {
         assert_eq!(f.severity, Severity::Critical);
         assert_eq!(f.module, "malicious_binaries");
         assert_eq!(
-            f.context.get("package").map(String::as_str),
+            f.context
+                .iter()
+                .find(|(k, _)| *k == "package")
+                .map(|(_, v)| v.as_str()),
             Some("openssh-server")
         );
         assert_eq!(
-            f.context.get("file").map(String::as_str),
+            f.context
+                .iter()
+                .find(|(k, _)| *k == "file")
+                .map(|(_, v)| v.as_str()),
             Some("/usr/sbin/sshd")
         );
 

@@ -667,7 +667,7 @@ pub fn detect_box_type() -> BoxType {
 
 #[cfg(test)]
 mod scored_unit_tests {
-    use super::is_scored_unit;
+    use super::{BoxType, is_scored_unit};
 
     #[test]
     fn scored_units_match_real_unit_names() {

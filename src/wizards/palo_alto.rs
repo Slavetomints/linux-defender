@@ -35,6 +35,7 @@ enum Step {
 
 /// Palo Alto PAN-OS default configuration generator wizard state.
 pub struct PaloAltoWizard {
+    /// Current wizard screen state.
     step: Step,
     /// Team number input string (`0..=20`, required).
     team_input: String,

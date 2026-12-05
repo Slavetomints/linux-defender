@@ -347,7 +347,7 @@ fn test_t1_f6_05_safe_args_masks_vyos_and_root_passwords() {
 
 #[test]
 fn test_t1_f7_01_dnat_default_target_is_private() {
-    let (code, stdout, _) =
+    let (code, _stdout, _) =
         run_vyos_script(&["--dry-run", "--harden", "--team", "1", "--pass", "testpass"]);
     assert_eq!(code, 0);
     // Verifies successful derivation and execution without error
@@ -355,7 +355,7 @@ fn test_t1_f7_01_dnat_default_target_is_private() {
 
 #[test]
 fn test_t1_f7_02_dnat_target_public_explicit() {
-    let (code, stdout, _) = run_vyos_script(&[
+    let (code, _stdout, _) = run_vyos_script(&[
         "--dry-run",
         "--harden",
         "--team",
@@ -427,7 +427,7 @@ fn test_t1_f8_04_pat_masquerade_translation_target() {
 
 #[test]
 fn test_t1_f8_05_pat_toggle_dry_run_validation() {
-    let (code, stdout, _) = run_vyos_script(&[
+    let (code, _stdout, _) = run_vyos_script(&[
         "--dry-run",
         "--restore-nat",
         "--team",
@@ -589,7 +589,7 @@ fn test_t1_f12_04_python_tool_redundant_nat_drift() {
 fn test_t1_f12_05_python_tool_remediation_generation() {
     let drift_xml = repo_root().join("tests/fixtures/palo_alto/drift_public_destinations.xml");
     let out_file = repo_root().join("target/temp_e2e_remedy.pan");
-    let (code, _, _) = run_palo_alto_tool(&[
+    let (_code, _, _) = run_palo_alto_tool(&[
         "--audit-xml",
         drift_xml.to_str().unwrap(),
         "--remediate",
@@ -885,7 +885,7 @@ fn test_t2_f4_05_corrupted_dpkg_verify_output_handling() {
 
 #[test]
 fn test_t2_f5_01_team_21_upper_bound_rejected() {
-    let (code, _, stderr) = run_vyos_script(&["--harden", "--team", "21", "--dry-run"]);
+    let (code, _, _stderr) = run_vyos_script(&["--harden", "--team", "21", "--dry-run"]);
     assert_ne!(code, 0);
 }
 
@@ -1107,7 +1107,7 @@ fn test_t2_f10_03_router_paths_hash_tampering_detected() {
 
 #[test]
 fn test_t2_f10_04_router_paths_empty_config_detection() {
-    let empty = "";
+    let empty = String::new();
     assert!(empty.is_empty());
 }
 
@@ -1179,7 +1179,7 @@ fn test_t2_f12_02_python_tool_malformed_xml_exit() {
 #[test]
 fn test_t2_f12_03_python_tool_empty_xml_handling() {
     let empty = repo_root().join("tests/fixtures/palo_alto/empty_config.xml");
-    let (code, stdout, _) = run_palo_alto_tool(&["--audit-xml", empty.to_str().unwrap()]);
+    let (code, _stdout, _) = run_palo_alto_tool(&["--audit-xml", empty.to_str().unwrap()]);
     assert_ne!(code, 0);
 }
 
@@ -1284,7 +1284,7 @@ fn test_t2_f14_05_timeout_countdown_zero_saturating() {
 #[test]
 fn test_t3_01_f7_f8_dnat_pat_coexistence() {
     // DNAT rules 10-14 and Outbound PAT rule 100 co-exist cleanly
-    let (code, stdout, _) = run_vyos_script(&[
+    let (code, _stdout, _) = run_vyos_script(&[
         "--dry-run",
         "--restore-nat",
         "--team",

@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 use linux_defender::core::finding::Severity;
 use linux_defender::tools::palo_alto::{
-    InterfaceConfig, RemediationScript, STANDARD_INTERFACES, XmlNode, ZoneConfig, audit_config,
-    diff_baseline, extract_interfaces, extract_nat_rules, extract_permitted_ips,
-    extract_security_rules, extract_zones,
+    RemediationScript, XmlNode, audit_config, diff_baseline, extract_interfaces, extract_zones,
 };
 
 const SAMPLE_CLEAN_BASELINE_XML: &str = r#"<?xml version="1.0"?>

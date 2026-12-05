@@ -27,6 +27,7 @@ const CONFIG_BOOT_PATHS: &[&str] = &[
 
 /// Path for recording detected NAT rules and routes for Tab 4 restore.
 const DETECTED_STATE_PATH_PRIMARY: &str = "/etc/linux-defender/vyos/detected_nat_routes.json";
+/// Fallback path for recording detected NAT rules and routes when `/etc` is not writable.
 const DETECTED_STATE_PATH_FALLBACK: &str = "/tmp/defender/vyos/detected_nat_routes.json";
 
 /// Scored CCDC server target definition for IP-centric NAT matching.
@@ -87,12 +88,11 @@ pub const SCORED_SERVERS: &[ScoredServerTarget] = &[
 pub fn load_config_boot() -> Option<(PathBuf, String)> {
     for p in CONFIG_BOOT_PATHS {
         let path = PathBuf::from(p);
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if !content.trim().is_empty() {
-                    return Some((path, content));
-                }
-            }
+        if path.exists()
+            && let Ok(content) = fs::read_to_string(&path)
+            && !content.trim().is_empty()
+        {
+            return Some((path, content));
         }
     }
     None
@@ -168,8 +168,7 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\":", key);
     let idx = line.find(&pattern)?;
     let rest = line[idx + pattern.len()..].trim();
-    if rest.starts_with('"') {
-        let content = &rest[1..];
+    if let Some(content) = rest.strip_prefix('"') {
         let end = content.find('"')?;
         Some(content[..end].to_string())
     } else {
@@ -177,6 +176,7 @@ fn extract_json_str(line: &str, key: &str) -> Option<String> {
     }
 }
 
+/// Helper to extract a `u32` field value from a JSON line without external serde dependency.
 fn extract_json_u32(line: &str, key: &str) -> Option<u32> {
     let pattern = format!("\"{}\":", key);
     let idx = line.find(&pattern)?;
@@ -185,6 +185,7 @@ fn extract_json_u32(line: &str, key: &str) -> Option<u32> {
     num_str.parse::<u32>().ok()
 }
 
+/// Helper to extract a `bool` field value from a JSON line without external serde dependency.
 fn extract_json_bool(line: &str, key: &str) -> Option<bool> {
     let pattern = format!("\"{}\":", key);
     let idx = line.find(&pattern)?;
@@ -213,53 +214,53 @@ pub fn save_detected_nat_routes_to_path(
     let mut final_routes: Vec<DetectedRoute> = detected_routes.to_vec();
     let mut final_outbound_pat = outbound_pat;
 
-    if target_path.exists() {
-        if let Ok(existing) = fs::read_to_string(target_path) {
-            let mut existing_nat = Vec::new();
-            let mut existing_routes = Vec::new();
+    if target_path.exists()
+        && let Ok(existing) = fs::read_to_string(target_path)
+    {
+        let mut existing_nat = Vec::new();
+        let mut existing_routes = Vec::new();
 
-            for line in existing.lines() {
-                if line.contains("\"rule\":") {
-                    if let (Some(rule_num), Some(description), Some(translation), Some(is_valid)) = (
-                        extract_json_u32(line, "rule"),
-                        extract_json_str(line, "description"),
-                        extract_json_str(line, "translation"),
-                        extract_json_bool(line, "valid"),
-                    ) {
-                        existing_nat.push(DetectedNatRule {
-                            rule_num,
-                            description,
-                            translation,
-                            is_valid,
-                        });
-                    }
-                } else if line.contains("\"prefix\":") {
-                    if let (Some(prefix), Some(next_hop), Some(is_valid)) = (
-                        extract_json_str(line, "prefix"),
-                        extract_json_str(line, "next_hop"),
-                        extract_json_bool(line, "valid"),
-                    ) {
-                        existing_routes.push(DetectedRoute {
-                            prefix,
-                            next_hop,
-                            is_valid,
-                        });
-                    }
+        for line in existing.lines() {
+            if line.contains("\"rule\":") {
+                if let (Some(rule_num), Some(description), Some(translation), Some(is_valid)) = (
+                    extract_json_u32(line, "rule"),
+                    extract_json_str(line, "description"),
+                    extract_json_str(line, "translation"),
+                    extract_json_bool(line, "valid"),
+                ) {
+                    existing_nat.push(DetectedNatRule {
+                        rule_num,
+                        description,
+                        translation,
+                        is_valid,
+                    });
                 }
+            } else if line.contains("\"prefix\":")
+                && let (Some(prefix), Some(next_hop), Some(is_valid)) = (
+                    extract_json_str(line, "prefix"),
+                    extract_json_str(line, "next_hop"),
+                    extract_json_bool(line, "valid"),
+                )
+            {
+                existing_routes.push(DetectedRoute {
+                    prefix,
+                    next_hop,
+                    is_valid,
+                });
             }
+        }
 
-            let existing_pat = extract_json_bool(&existing, "outbound_pat");
+        let existing_pat = extract_json_bool(&existing, "outbound_pat");
 
-            if final_nat.is_empty() && !existing_nat.is_empty() {
-                final_nat = existing_nat;
-                if let Some(ep) = existing_pat {
-                    final_outbound_pat = ep;
-                }
+        if final_nat.is_empty() && !existing_nat.is_empty() {
+            final_nat = existing_nat;
+            if let Some(ep) = existing_pat {
+                final_outbound_pat = ep;
             }
+        }
 
-            if final_routes.is_empty() && !existing_routes.is_empty() {
-                final_routes = existing_routes;
-            }
+        if final_routes.is_empty() && !existing_routes.is_empty() {
+            final_routes = existing_routes;
         }
     }
 
@@ -969,14 +970,14 @@ pub fn scan_commit_hooks(ctx: &DefenderContext) {
     let mut found_hooks = Vec::new();
     for &dir in hook_dirs {
         let p = Path::new(dir);
-        if p.exists() {
-            if let Ok(entries) = fs::read_dir(p) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let content = fs::read_to_string(&path).unwrap_or_default();
-                        found_hooks.push((dir, path, content));
-                    }
+        if p.exists()
+            && let Ok(entries) = fs::read_dir(p)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let content = fs::read_to_string(&path).unwrap_or_default();
+                    found_hooks.push((dir, path, content));
                 }
             }
         }
@@ -1068,22 +1069,22 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
 
     // 1. Audit /etc/cron.d/ for dropped persistence files
     let cron_d = Path::new("/etc/cron.d");
-    if cron_d.is_dir() {
-        if let Ok(entries) = fs::read_dir(cron_d) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    total_crons_checked += 1;
-                    let file_name = p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let is_standard = standard_cron_d.contains(&file_name.as_str());
-                    let file_content = fs::read_to_string(&p).unwrap_or_default();
-                    if !is_standard && !file_content.trim().is_empty() {
-                        rogue_cron_d_files.push((file_name, p.clone(), file_content));
-                    }
+    if cron_d.is_dir()
+        && let Ok(entries) = fs::read_dir(cron_d)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                total_crons_checked += 1;
+                let file_name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let is_standard = standard_cron_d.contains(&file_name.as_str());
+                let file_content = fs::read_to_string(&p).unwrap_or_default();
+                if !is_standard && !file_content.trim().is_empty() {
+                    rogue_cron_d_files.push((file_name, p.clone(), file_content));
                 }
             }
         }
@@ -1103,19 +1104,19 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
                     }
                 }
             }
-        } else if p.is_dir() {
-            if let Ok(entries) = fs::read_dir(p) {
-                for entry in entries.flatten() {
-                    total_crons_checked += 1;
-                    if let Ok(c) = fs::read_to_string(entry.path()) {
-                        for line in c.lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                                active_crons.push((
-                                    entry.path().display().to_string(),
-                                    trimmed.to_string(),
-                                ));
-                            }
+        } else if p.is_dir()
+            && let Ok(entries) = fs::read_dir(p)
+        {
+            for entry in entries.flatten() {
+                total_crons_checked += 1;
+                if let Ok(c) = fs::read_to_string(entry.path()) {
+                    for line in c.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                            active_crons.push((
+                                entry.path().display().to_string(),
+                                trimmed.to_string(),
+                            ));
                         }
                     }
                 }
@@ -1389,22 +1390,22 @@ pub fn scan_users(ctx: &DefenderContext) {
             }
         } else if trimmed.contains("authentication public-keys ") {
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            if let Some(pos) = tokens.iter().position(|&t| t == "public-keys") {
-                if pos + 1 < tokens.len() {
-                    let k_id = tokens[pos + 1].trim_matches('"').trim();
-                    let u_name = if let Some(u_pos) = tokens.iter().position(|&t| t == "user") {
-                        tokens.get(u_pos + 1).copied().unwrap_or("vyos")
-                    } else {
-                        "vyos"
-                    };
-                    if !configured_keys.iter().any(|(_, id, _, _)| id == k_id) {
-                        configured_keys.push((
-                            u_name.to_string(),
-                            k_id.to_string(),
-                            String::new(),
-                            String::new(),
-                        ));
-                    }
+            if let Some(pos) = tokens.iter().position(|&t| t == "public-keys")
+                && pos + 1 < tokens.len()
+            {
+                let k_id = tokens[pos + 1].trim_matches('"').trim();
+                let u_name = if let Some(u_pos) = tokens.iter().position(|&t| t == "user") {
+                    tokens.get(u_pos + 1).copied().unwrap_or("vyos")
+                } else {
+                    "vyos"
+                };
+                if !configured_keys.iter().any(|(_, id, _, _)| id == k_id) {
+                    configured_keys.push((
+                        u_name.to_string(),
+                        k_id.to_string(),
+                        String::new(),
+                        String::new(),
+                    ));
                 }
             }
         }
@@ -1599,10 +1600,11 @@ pub fn detect_static_route(content: &str, prefix: &str) -> Option<String> {
             }
         }
 
-        if let Some(next_c) = search_scope[pos + route_marker.len()..].chars().next() {
-            if !next_c.is_whitespace() && next_c != '{' {
-                continue;
-            }
+        if let Some(next_c) = search_scope[pos + route_marker.len()..].chars().next()
+            && !next_c.is_whitespace()
+            && next_c != '{'
+        {
+            continue;
         }
 
         let tail = &search_scope[pos..pos.saturating_add(300).min(search_scope.len())];
@@ -1658,25 +1660,25 @@ pub fn scan_containers(ctx: &DefenderContext) {
         ctx.emit(finding);
     }
 
-    if let Some(ps_out) = run_cmd_output("podman", &["ps", "-a", "--noheading"]) {
-        if !ps_out.trim().is_empty() {
-            found_containers = true;
-            let mut finding = Finding::new(
-                Severity::Critical,
-                "router_containers",
-                "Active Podman containers running on VyOS router",
-                ps_out.clone(),
-            );
-            finding
-                .context
-                .push(("Command Executed", "podman ps -a".into()));
-            finding.context.push((
-                "Output",
-                ps_out.lines().take(5).collect::<Vec<&str>>().join("\n"),
-            ));
-            finding.recommendation = "Stop and remove rogue containers: podman rm -f -a.".into();
-            ctx.emit(finding);
-        }
+    if let Some(ps_out) = run_cmd_output("podman", &["ps", "-a", "--noheading"])
+        && !ps_out.trim().is_empty()
+    {
+        found_containers = true;
+        let mut finding = Finding::new(
+            Severity::Critical,
+            "router_containers",
+            "Active Podman containers running on VyOS router",
+            ps_out.clone(),
+        );
+        finding
+            .context
+            .push(("Command Executed", "podman ps -a".into()));
+        finding.context.push((
+            "Output",
+            ps_out.lines().take(5).collect::<Vec<&str>>().join("\n"),
+        ));
+        finding.recommendation = "Stop and remove rogue containers: podman rm -f -a.".into();
+        ctx.emit(finding);
     }
 
     if !found_containers {
@@ -1748,10 +1750,10 @@ pub fn scan_listening_sockets(ctx: &DefenderContext) {
     let mut flagged_listeners = Vec::new();
 
     for line in ss_out.lines() {
-        if line.contains("LISTEN") {
-            if line.contains(":23 ") || line.contains(":8080 ") || line.contains(":4444 ") {
-                flagged_listeners.push(line.to_string());
-            }
+        if line.contains("LISTEN")
+            && (line.contains(":23 ") || line.contains(":8080 ") || line.contains(":4444 "))
+        {
+            flagged_listeners.push(line.to_string());
         }
     }
 
@@ -1825,71 +1827,71 @@ pub fn scan_dynamic_linker(ctx: &DefenderContext) {
     }
 
     let systemd_dir = Path::new("/etc/systemd/system");
-    if systemd_dir.exists() {
-        if let Ok(entries) = fs::read_dir(systemd_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() && p.extension().map_or(false, |ext| ext == "service") {
-                    let name = p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let content = fs::read_to_string(&p).unwrap_or_default();
-                    let is_standard_unit = name.starts_with("vyos")
-                        || name.starts_with("systemd")
-                        || name.starts_with("dbus")
-                        || name.starts_with("ssh")
-                        || name.starts_with("frr");
+    if systemd_dir.exists()
+        && let Ok(entries) = fs::read_dir(systemd_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|ext| ext == "service") {
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let content = fs::read_to_string(&p).unwrap_or_default();
+                let is_standard_unit = name.starts_with("vyos")
+                    || name.starts_with("systemd")
+                    || name.starts_with("dbus")
+                    || name.starts_with("ssh")
+                    || name.starts_with("frr");
 
-                    let has_suspicious_payload = content.contains("/config/scripts")
-                        || content.contains("/dev/tcp")
-                        || content.contains("while true")
-                        || content.contains("bash -i")
-                        || content.contains("nc ")
-                        || name.contains("backdoor")
-                        || name.contains("tunnel")
-                        || name.contains("c2");
+                let has_suspicious_payload = content.contains("/config/scripts")
+                    || content.contains("/dev/tcp")
+                    || content.contains("while true")
+                    || content.contains("bash -i")
+                    || content.contains("nc ")
+                    || name.contains("backdoor")
+                    || name.contains("tunnel")
+                    || name.contains("c2");
 
-                    if has_suspicious_payload || (!is_standard_unit && !content.trim().is_empty()) {
-                        let severity = if has_suspicious_payload {
-                            Severity::Critical
-                        } else {
-                            Severity::High
-                        };
-                        let mut finding = Finding::new(
-                            severity,
-                            "router_dyn_linker",
-                            format!("Rogue systemd service unit: {}", name),
-                            content.clone(),
-                        );
-                        finding.path = Some(p.clone());
-                        finding.context.push((
-                            "Command Executed",
-                            format!("cat /etc/systemd/system/{}", name),
-                        ));
-                        let preview = content.lines().take(12).collect::<Vec<_>>().join("\n");
-                        finding.context.push(("Relevant Output", preview));
-                        finding.context.push((
-                            "Threat Vector",
-                            "Systemd Service Persistence (Reinstalled on boot via postconfig hook)"
-                                .into(),
-                        ));
-                        finding.context.push((
-                            "Remediation Action",
-                            "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into(),
-                        ));
-                        let svc_stem = name.strip_suffix(".service").unwrap_or(&name);
-                        finding.context.push((
-                            "Manual CLI Command",
-                            format!("systemctl disable --now {} && rm -f /etc/systemd/system/{} && systemctl daemon-reload", svc_stem, name),
-                        ));
-                        finding.recommendation = format!(
-                            "Rogue systemd unit '{}' detected. Run 'Disable Unnecessary Services' in Tab [4] to disable, quarantine, and remove.",
-                            name
-                        );
-                        ctx.emit(finding);
-                    }
+                if has_suspicious_payload || (!is_standard_unit && !content.trim().is_empty()) {
+                    let severity = if has_suspicious_payload {
+                        Severity::Critical
+                    } else {
+                        Severity::High
+                    };
+                    let mut finding = Finding::new(
+                        severity,
+                        "router_dyn_linker",
+                        format!("Rogue systemd service unit: {}", name),
+                        content.clone(),
+                    );
+                    finding.path = Some(p.clone());
+                    finding.context.push((
+                        "Command Executed",
+                        format!("cat /etc/systemd/system/{}", name),
+                    ));
+                    let preview = content.lines().take(12).collect::<Vec<_>>().join("\n");
+                    finding.context.push(("Relevant Output", preview));
+                    finding.context.push((
+                        "Threat Vector",
+                        "Systemd Service Persistence (Reinstalled on boot via postconfig hook)"
+                            .into(),
+                    ));
+                    finding.context.push((
+                        "Remediation Action",
+                        "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into(),
+                    ));
+                    let svc_stem = name.strip_suffix(".service").unwrap_or(&name);
+                    finding.context.push((
+                        "Manual CLI Command",
+                        format!("systemctl disable --now {} && rm -f /etc/systemd/system/{} && systemctl daemon-reload", svc_stem, name),
+                    ));
+                    finding.recommendation = format!(
+                        "Rogue systemd unit '{}' detected. Run 'Disable Unnecessary Services' in Tab [4] to disable, quarantine, and remove.",
+                        name
+                    );
+                    ctx.emit(finding);
                 }
             }
         }
@@ -2010,125 +2012,124 @@ pub fn parse_all_dest_nat_rules(content: &str) -> Vec<ParsedDestNatRule> {
 
             let after = &body[pos + 5..];
             let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(rule_num) = num_str.parse::<u32>() {
-                if let Some(brace_rel) = after[num_str.len()..].find('{') {
-                    let open_brace = pos + 5 + num_str.len() + brace_rel;
-                    if let Some(rule_body) = extract_braced_block(body, open_brace) {
-                        let mut desc = String::new();
-                        let mut trans_addr = String::new();
-                        let mut dest_addr = String::new();
-                        let mut ports = String::new();
-                        let mut proto = "any".to_string();
-                        let mut iface = "eth0".to_string();
+            if let Ok(rule_num) = num_str.parse::<u32>()
+                && let Some(brace_rel) = after[num_str.len()..].find('{')
+            {
+                let open_brace = pos + 5 + num_str.len() + brace_rel;
+                if let Some(rule_body) = extract_braced_block(body, open_brace) {
+                    let mut desc = String::new();
+                    let mut trans_addr = String::new();
+                    let mut dest_addr = String::new();
+                    let mut ports = String::new();
+                    let mut proto = "any".to_string();
+                    let mut iface = "eth0".to_string();
 
-                        if let Some(p) = rule_body.find("description") {
-                            let val: String = rule_body[p + 11..]
-                                .trim_start()
-                                .chars()
-                                .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
-                                .collect();
-                            desc = val
-                                .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
-                                .to_string();
-                        }
-                        if let Some(trans_body) = find_named_block(rule_body, "translation") {
-                            if let Some(p) = trans_body.find("address") {
-                                let val: String = trans_body[p + 7..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
-                                    .collect();
-                                trans_addr =
-                                    val.trim_matches(|c| c == '\'' || c == '"').to_string();
-                            }
-                        }
-                        if let Some(dest_blk) = find_named_block(rule_body, "destination") {
-                            if let Some(p) = dest_blk.find("address") {
-                                let val: String = dest_blk[p + 7..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
-                                    .collect();
-                                dest_addr = val.trim_matches(|c| c == '\'' || c == '"').to_string();
-                            }
-                            if let Some(p) = dest_blk.find("port") {
-                                let val: String = dest_blk[p + 4..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
-                                    .collect();
-                                ports = val
-                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
-                                    .to_string();
-                            }
-                        }
-                        if dest_addr.is_empty() {
-                            if let Some(p) = rule_body.find("destination address") {
-                                let val: String = rule_body[p + 19..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
-                                    .collect();
-                                dest_addr = val
-                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
-                                    .to_string();
-                            }
-                        }
-                        if ports.is_empty() {
-                            if let Some(p) = rule_body.find("destination port") {
-                                let val: String = rule_body[p + 16..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
-                                    .collect();
-                                ports = val
-                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
-                                    .to_string();
-                            }
-                        }
-                        if let Some(p) = rule_body.find("protocol") {
-                            let val: String = rule_body[p + 8..]
+                    if let Some(p) = rule_body.find("description") {
+                        let val: String = rule_body[p + 11..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                            .collect();
+                        desc = val
+                            .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                            .to_string();
+                    }
+                    if let Some(trans_body) = find_named_block(rule_body, "translation")
+                        && let Some(p) = trans_body.find("address")
+                    {
+                        let val: String = trans_body[p + 7..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                            .collect();
+                        trans_addr = val.trim_matches(|c| c == '\'' || c == '"').to_string();
+                    }
+                    if let Some(dest_blk) = find_named_block(rule_body, "destination") {
+                        if let Some(p) = dest_blk.find("address") {
+                            let val: String = dest_blk[p + 7..]
                                 .trim_start()
                                 .chars()
                                 .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
                                 .collect();
-                            proto = val.trim_matches(|c| c == '\'' || c == '"').to_string();
+                            dest_addr = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                         }
-                        if let Some(iface_blk) = find_named_block(rule_body, "inbound-interface") {
-                            if let Some(p) = iface_blk.find("group") {
-                                let val: String = iface_blk[p + 5..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
-                                    .collect();
-                                iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
-                            } else if let Some(p) = iface_blk.find("name") {
-                                let val: String = iface_blk[p + 4..]
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
-                                    .collect();
-                                iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
-                            }
-                        } else if let Some(p) = rule_body.find("inbound-interface") {
-                            let val: String = rule_body[p + 17..]
+                        if let Some(p) = dest_blk.find("port") {
+                            let val: String = dest_blk[p + 4..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                                .collect();
+                            ports = val
+                                .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                                .to_string();
+                        }
+                    }
+                    if dest_addr.is_empty()
+                        && let Some(p) = rule_body.find("destination address")
+                    {
+                        let val: String = rule_body[p + 19..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                            .collect();
+                        dest_addr = val
+                            .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                            .to_string();
+                    }
+                    if ports.is_empty()
+                        && let Some(p) = rule_body.find("destination port")
+                    {
+                        let val: String = rule_body[p + 16..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                            .collect();
+                        ports = val
+                            .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                            .to_string();
+                    }
+                    if let Some(p) = rule_body.find("protocol") {
+                        let val: String = rule_body[p + 8..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                            .collect();
+                        proto = val.trim_matches(|c| c == '\'' || c == '"').to_string();
+                    }
+                    if let Some(iface_blk) = find_named_block(rule_body, "inbound-interface") {
+                        if let Some(p) = iface_blk.find("group") {
+                            let val: String = iface_blk[p + 5..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                .collect();
+                            iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
+                        } else if let Some(p) = iface_blk.find("name") {
+                            let val: String = iface_blk[p + 4..]
                                 .trim_start()
                                 .chars()
                                 .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
                                 .collect();
                             iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                         }
-
-                        parsed.push(ParsedDestNatRule {
-                            rule_num,
-                            description: desc,
-                            translation_address: trans_addr,
-                            destination_address: dest_addr,
-                            destination_ports: ports,
-                            protocol: proto,
-                            inbound_interface: iface,
-                        });
+                    } else if let Some(p) = rule_body.find("inbound-interface") {
+                        let val: String = rule_body[p + 17..]
+                            .trim_start()
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                            .collect();
+                        iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                     }
+
+                    parsed.push(ParsedDestNatRule {
+                        rule_num,
+                        description: desc,
+                        translation_address: trans_addr,
+                        destination_address: dest_addr,
+                        destination_ports: ports,
+                        protocol: proto,
+                        inbound_interface: iface,
+                    });
                 }
             }
         }
@@ -2139,39 +2140,39 @@ pub fn parse_all_dest_nat_rules(content: &str) -> Vec<ParsedDestNatRule> {
         let trimmed = line.trim();
         if trimmed.starts_with("set nat destination rule ") {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() >= 6 {
-                if let Ok(rule_num) = parts[4].parse::<u32>() {
-                    let idx = parsed.iter().position(|r| r.rule_num == rule_num);
-                    if trimmed.contains(" destination address ") && parts.len() >= 8 {
-                        let addr = parts[7].trim_matches(|c| c == '\'' || c == '"').to_string();
-                        if let Some(i) = idx {
-                            parsed[i].destination_address = addr;
-                        } else {
-                            parsed.push(ParsedDestNatRule {
-                                rule_num,
-                                description: String::new(),
-                                translation_address: String::new(),
-                                destination_address: addr,
-                                destination_ports: String::new(),
-                                protocol: "tcp".to_string(),
-                                inbound_interface: "eth0".to_string(),
-                            });
-                        }
-                    } else if trimmed.contains(" translation address ") && parts.len() >= 8 {
-                        let trans = parts[7].trim_matches(|c| c == '\'' || c == '"').to_string();
-                        if let Some(i) = idx {
-                            parsed[i].translation_address = trans;
-                        } else {
-                            parsed.push(ParsedDestNatRule {
-                                rule_num,
-                                description: String::new(),
-                                translation_address: trans,
-                                destination_address: String::new(),
-                                destination_ports: String::new(),
-                                protocol: "tcp".to_string(),
-                                inbound_interface: "eth0".to_string(),
-                            });
-                        }
+            if parts.len() >= 6
+                && let Ok(rule_num) = parts[4].parse::<u32>()
+            {
+                let idx = parsed.iter().position(|r| r.rule_num == rule_num);
+                if trimmed.contains(" destination address ") && parts.len() >= 8 {
+                    let addr = parts[7].trim_matches(|c| c == '\'' || c == '"').to_string();
+                    if let Some(i) = idx {
+                        parsed[i].destination_address = addr;
+                    } else {
+                        parsed.push(ParsedDestNatRule {
+                            rule_num,
+                            description: String::new(),
+                            translation_address: String::new(),
+                            destination_address: addr,
+                            destination_ports: String::new(),
+                            protocol: "tcp".to_string(),
+                            inbound_interface: "eth0".to_string(),
+                        });
+                    }
+                } else if trimmed.contains(" translation address ") && parts.len() >= 8 {
+                    let trans = parts[7].trim_matches(|c| c == '\'' || c == '"').to_string();
+                    if let Some(i) = idx {
+                        parsed[i].translation_address = trans;
+                    } else {
+                        parsed.push(ParsedDestNatRule {
+                            rule_num,
+                            description: String::new(),
+                            translation_address: trans,
+                            destination_address: String::new(),
+                            destination_ports: String::new(),
+                            protocol: "tcp".to_string(),
+                            inbound_interface: "eth0".to_string(),
+                        });
                     }
                 }
             }
@@ -3334,7 +3335,7 @@ nat {
     #[test]
     fn test_audit_nat_rules_by_ip_valid_baseline() {
         let rules = parse_all_dest_nat_rules(SAMPLE_HIERARCHICAL_CONFIG);
-        let outcome = audit_nat_rules_by_ip(&rules, false);
+        let outcome = audit_nat_rules_by_ip(&rules);
 
         assert_eq!(outcome.valid_targets.len(), 5);
         assert!(outcome.drifted_targets.is_empty());
@@ -3369,7 +3370,7 @@ nat {
 }
 "#;
         let rules = parse_all_dest_nat_rules(conflict_config);
-        let outcome = audit_nat_rules_by_ip(&rules, false);
+        let outcome = audit_nat_rules_by_ip(&rules);
 
         assert_eq!(outcome.duplicate_conflicts.len(), 1);
         let (target, conflict_rules) = &outcome.duplicate_conflicts[0];
@@ -3393,7 +3394,7 @@ nat {
 }
 "#;
         let rules = parse_all_dest_nat_rules(drift_config);
-        let outcome = audit_nat_rules_by_ip(&rules, false);
+        let outcome = audit_nat_rules_by_ip(&rules);
 
         assert_eq!(outcome.drifted_targets.len(), 1);
         let (target, rule, reason) = &outcome.drifted_targets[0];
@@ -3416,7 +3417,7 @@ nat {
 }
 "#;
         let rules = parse_all_dest_nat_rules(rogue_config);
-        let outcome = audit_nat_rules_by_ip(&rules, false);
+        let outcome = audit_nat_rules_by_ip(&rules);
 
         assert_eq!(outcome.rogue_rules.len(), 1);
         assert_eq!(outcome.rogue_rules[0].rule_num, 88);
@@ -3436,7 +3437,7 @@ nat {
 }
 "#;
         let rules = parse_all_dest_nat_rules(missing_config);
-        let outcome = audit_nat_rules_by_ip(&rules, false);
+        let outcome = audit_nat_rules_by_ip(&rules);
 
         assert_eq!(outcome.missing_targets.len(), 4);
         let missing_names: Vec<&str> = outcome.missing_targets.iter().map(|t| t.name).collect();

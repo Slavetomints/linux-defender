@@ -111,7 +111,7 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("configs", "Deploy Hardened Configs"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Dashboard,
     Logs,
@@ -1455,14 +1455,14 @@ impl App {
 
     /// Close the active wizard and sync any Palo Alto default script export to Tab 8.
     fn close_active_wizard(&mut self) {
-        if let Some(crate::wizards::ActiveWizard::PaloAlto(ref w)) = self.active_wizard {
-            if let Some(path) = w.export_path() {
-                self.palo_last_export = Some(path.to_string());
-                self.palo_status_msg = Some((
-                    format!("Default PAN-OS config script exported ({})", path),
-                    false,
-                ));
-            }
+        if let Some(crate::wizards::ActiveWizard::PaloAlto(ref w)) = self.active_wizard
+            && let Some(path) = w.export_path()
+        {
+            self.palo_last_export = Some(path.to_string());
+            self.palo_status_msg = Some((
+                format!("Default PAN-OS config script exported ({})", path),
+                false,
+            ));
         }
         self.active_wizard = None;
     }
@@ -2309,10 +2309,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             1 => {
                                 app.palo_baseline_path.push(c);
                             }
-                            2 => {
-                                if c.is_ascii_digit() {
-                                    app.palo_team.push(c);
-                                }
+                            2 if c.is_ascii_digit() => {
+                                app.palo_team.push(c);
                             }
                             _ => {}
                         }
@@ -2593,16 +2591,15 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             SelectedTool::from_cursor(app.tools_cursor)
                         {
                             let wizards = crate::tools::catalog::wizards_for_box_type(app.box_type);
-                            if let Some(w_def) = wizards.get(idx) {
-                                if w_def.name == "palo_alto_audit"
-                                    && app.box_type == BoxType::General
-                                {
-                                    app.tab = Tab::PaloAlto;
-                                    app.palo_focus = PaloFocus::Controls;
-                                    app.action_feedback =
-                                        Some("Switched to Palo Alto Audit tab [8]".into());
-                                    continue;
-                                }
+                            if let Some(w_def) = wizards.get(idx)
+                                && w_def.name == "palo_alto_audit"
+                                && app.box_type == BoxType::General
+                            {
+                                app.tab = Tab::PaloAlto;
+                                app.palo_focus = PaloFocus::Controls;
+                                app.action_feedback =
+                                    Some("Switched to Palo Alto Audit tab [8]".into());
+                                continue;
                             }
                             if let Some(w) = crate::wizards::ActiveWizard::new(idx, app.box_type) {
                                 app.active_wizard = Some(w);
@@ -2812,16 +2809,15 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             SelectedTool::Wizard(idx) => {
                                 let wizards =
                                     crate::tools::catalog::wizards_for_box_type(app.box_type);
-                                if let Some(w_def) = wizards.get(idx) {
-                                    if w_def.name == "palo_alto_audit"
-                                        && app.box_type == BoxType::General
-                                    {
-                                        app.tab = Tab::PaloAlto;
-                                        app.palo_focus = PaloFocus::Controls;
-                                        app.action_feedback =
-                                            Some("Switched to Palo Alto Audit tab [8]".into());
-                                        continue;
-                                    }
+                                if let Some(w_def) = wizards.get(idx)
+                                    && w_def.name == "palo_alto_audit"
+                                    && app.box_type == BoxType::General
+                                {
+                                    app.tab = Tab::PaloAlto;
+                                    app.palo_focus = PaloFocus::Controls;
+                                    app.action_feedback =
+                                        Some("Switched to Palo Alto Audit tab [8]".into());
+                                    continue;
                                 }
                                 if let Some(w) =
                                     crate::wizards::ActiveWizard::new(idx, app.box_type)
@@ -3033,10 +3029,11 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     // Palo Alto finding detail overlay
-    if app.tab == Tab::PaloAlto && app.palo_show_finding_detail {
-        if let Some(finding) = app.palo_findings.get(app.palo_findings_cursor) {
-            render_finding_detail(f, rows[1], finding, app.action_feedback.as_deref());
-        }
+    if app.tab == Tab::PaloAlto
+        && app.palo_show_finding_detail
+        && let Some(finding) = app.palo_findings.get(app.palo_findings_cursor)
+    {
+        render_finding_detail(f, rows[1], finding, app.action_feedback.as_deref());
     }
 
     render_statusbar(f, rows[2], app);
@@ -4415,33 +4412,31 @@ fn prompt_team_number(
             );
         })?;
 
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+        if event::poll(Duration::from_millis(200))?
+            && let Event::Key(key) = event::read()?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    if let Ok(t) = input.trim().parse::<u8>()
+                        && t <= 20
+                    {
+                        return Ok(t);
+                    } else {
+                        error_msg = Some("Invalid team! Must be 0 to 20.".into());
+                    }
                 }
-                match key.code {
-                    KeyCode::Enter => {
-                        if let Ok(t) = input.trim().parse::<u8>()
-                            && t <= 20
-                        {
-                            return Ok(t);
-                        } else {
-                            error_msg = Some("Invalid team! Must be 0 to 20.".into());
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        input.pop();
-                        error_msg = None;
-                    }
-                    KeyCode::Char(c) if c.is_ascii_digit() => {
-                        if input.len() < 3 {
-                            input.push(c);
-                            error_msg = None;
-                        }
-                    }
-                    _ => {}
+                KeyCode::Backspace => {
+                    input.pop();
+                    error_msg = None;
                 }
+                KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 3 => {
+                    input.push(c);
+                    error_msg = None;
+                }
+                _ => {}
             }
         }
     }
@@ -5051,9 +5046,19 @@ mod tests {
         assert_eq!(wizards[idx].name, "palo_alto_audit");
     }
 
+    fn test_app(team: Option<u8>) -> App {
+        let (tx, rx) = mpsc::channel();
+        let log_dashboard = LogDash {
+            box_type: BoxType::General,
+            panes: Vec::new(),
+            active: 0,
+        };
+        App::new(BoxType::General, log_dashboard, tx, rx, None, team)
+    }
+
     #[test]
     fn palo_scan_empty_or_missing_xml_directs_to_wizard() {
-        let mut app = App::new(BoxType::General, Vec::new(), Some(2));
+        let mut app = test_app(Some(2));
         app.palo_config_path.clear();
         app.run_palo_scan();
         let (msg, is_err) = app
@@ -5078,7 +5083,7 @@ mod tests {
     fn palo_scan_prompts_export_after_finding_remediations() {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/palo_alto/drift_public_destinations.xml");
-        let mut app = App::new(BoxType::General, Vec::new(), Some(1));
+        let mut app = test_app(Some(1));
         app.palo_config_path = fixture.to_string_lossy().into_owned();
         app.run_palo_scan();
 

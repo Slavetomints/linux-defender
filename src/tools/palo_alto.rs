@@ -336,7 +336,7 @@ impl XmlNode {
                         } else {
                             // CDATA or DOCTYPE <! ... >
                             let mut depth = 1;
-                            while let Some(c) = chars.next() {
+                            for c in chars.by_ref() {
                                 if c == '<' {
                                     depth += 1;
                                 } else if c == '>' {
@@ -410,13 +410,13 @@ impl XmlNode {
                     chars.next();
                 }
                 let decoded = decode_entities(text.trim());
-                if !decoded.is_empty() {
-                    if let Some(current) = stack.last_mut() {
-                        if !current.text.is_empty() {
-                            current.text.push(' ');
-                        }
-                        current.text.push_str(&decoded);
+                if !decoded.is_empty()
+                    && let Some(current) = stack.last_mut()
+                {
+                    if !current.text.is_empty() {
+                        current.text.push(' ');
                     }
+                    current.text.push_str(&decoded);
                 }
             }
         }
@@ -551,7 +551,7 @@ where
                     if quote == Some('"') || quote == Some('\'') {
                         let quote_char = quote.unwrap();
                         let mut attr_val = String::new();
-                        while let Some(c) = chars.next() {
+                        for c in chars.by_ref() {
                             if c == quote_char {
                                 break;
                             }
@@ -786,10 +786,10 @@ impl InterfaceConfig {
             mode = "layer3".to_string();
             if let Some(ip_node) = l3.child("ip") {
                 for ip_entry in ip_node.children_named("entry") {
-                    if let Some(ip_name) = ip_entry.name() {
-                        if !ip_addresses.contains(&ip_name.to_string()) {
-                            ip_addresses.push(ip_name.to_string());
-                        }
+                    if let Some(ip_name) = ip_entry.name()
+                        && !ip_addresses.contains(&ip_name.to_string())
+                    {
+                        ip_addresses.push(ip_name.to_string());
                     }
                 }
                 for m in ip_node.member_values() {
@@ -816,10 +816,10 @@ impl InterfaceConfig {
             mode = "layer3".to_string();
             if let Some(ip_node) = entry.child("ip") {
                 for ip_entry in ip_node.children_named("entry") {
-                    if let Some(ip_name) = ip_entry.name() {
-                        if !ip_addresses.contains(&ip_name.to_string()) {
-                            ip_addresses.push(ip_name.to_string());
-                        }
+                    if let Some(ip_name) = ip_entry.name()
+                        && !ip_addresses.contains(&ip_name.to_string())
+                    {
+                        ip_addresses.push(ip_name.to_string());
                     }
                 }
                 for m in ip_node.member_values() {
@@ -939,7 +939,7 @@ impl PaloAltoFinding {
         .with_verdict(verdict, "Apply recommended PAN-OS CLI remediation");
 
         if !self.remediation.is_empty() {
-            finding = finding.with_context("CLI Fix", &self.remediation.join(" ; "));
+            finding = finding.with_context("CLI Fix", self.remediation.join(" ; "));
         }
 
         if let Some(cmd) = self.remediation.first() {
@@ -1149,13 +1149,13 @@ pub fn extract_interfaces(root: &XmlNode, zones: &[ZoneConfig]) -> Vec<Interface
                     interfaces.push(iface);
                 }
                 // Also check for subinterfaces under <layer3><units>
-                if let Some(l3) = entry.child("layer3") {
-                    if let Some(units) = l3.child("units") {
-                        for u_entry in units.children_named("entry") {
-                            let u_iface = InterfaceConfig::from_xml(if_type, u_entry, zones);
-                            if !u_iface.name.is_empty() {
-                                interfaces.push(u_iface);
-                            }
+                if let Some(l3) = entry.child("layer3")
+                    && let Some(units) = l3.child("units")
+                {
+                    for u_entry in units.children_named("entry") {
+                        let u_iface = InterfaceConfig::from_xml(if_type, u_entry, zones);
+                        if !u_iface.name.is_empty() {
+                            interfaces.push(u_iface);
                         }
                     }
                 }
@@ -1245,22 +1245,22 @@ pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
 
     // 3. AUD-DIS-RULE: Disabled Scored Security Rules
     for &req_rule in REQUIRED_SCORED_RULES {
-        if let Some(r) = sec_rules_map.get(req_rule) {
-            if r.disabled {
-                findings.push(PaloAltoFinding {
-                    severity: Severity::Critical,
-                    check_id: "AUD-DIS-RULE",
-                    target: req_rule.to_string(),
-                    message: format!(
-                        "Essential scored security rule '{}' is set to disabled ('disabled yes').",
-                        req_rule
-                    ),
-                    remediation: vec![format!(
-                        "set rulebase security rules \"{}\" disabled no",
-                        req_rule
-                    )],
-                });
-            }
+        if let Some(r) = sec_rules_map.get(req_rule)
+            && r.disabled
+        {
+            findings.push(PaloAltoFinding {
+                severity: Severity::Critical,
+                check_id: "AUD-DIS-RULE",
+                target: req_rule.to_string(),
+                message: format!(
+                    "Essential scored security rule '{}' is set to disabled ('disabled yes').",
+                    req_rule
+                ),
+                remediation: vec![format!(
+                    "set rulebase security rules \"{}\" disabled no",
+                    req_rule
+                )],
+            });
         }
     }
 
@@ -1466,19 +1466,19 @@ pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
                     remediation: vec![format!("set network interface {} ethernet1/2 disabled no", iface.if_type)],
                 });
             }
-            if let Some(ref z) = iface.zone {
-                if z != "External" {
-                    findings.push(PaloAltoFinding {
-                        severity: Severity::Medium,
-                        check_id: "AUD-IFACE-EXTRA",
-                        target: iface.name.clone(),
-                        message: format!(
-                            "External uplink interface 'ethernet1/2' is assigned to unexpected zone '{}' (expected 'External').",
-                            z
-                        ),
-                        remediation: Vec::new(),
-                    });
-                }
+            if let Some(ref z) = iface.zone
+                && z != "External"
+            {
+                findings.push(PaloAltoFinding {
+                    severity: Severity::Medium,
+                    check_id: "AUD-IFACE-EXTRA",
+                    target: iface.name.clone(),
+                    message: format!(
+                        "External uplink interface 'ethernet1/2' is assigned to unexpected zone '{}' (expected 'External').",
+                        z
+                    ),
+                    remediation: Vec::new(),
+                });
             }
             if !iface.ip_addresses.is_empty()
                 && !iface
@@ -1507,19 +1507,19 @@ pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
                     remediation: vec![format!("set network interface {} ethernet1/3 disabled no", iface.if_type)],
                 });
             }
-            if let Some(ref z) = iface.zone {
-                if z != "Internal" {
-                    findings.push(PaloAltoFinding {
-                        severity: Severity::Medium,
-                        check_id: "AUD-IFACE-EXTRA",
-                        target: iface.name.clone(),
-                        message: format!(
-                            "Internal downlink interface 'ethernet1/3' is assigned to unexpected zone '{}' (expected 'Internal').",
-                            z
-                        ),
-                        remediation: Vec::new(),
-                    });
-                }
+            if let Some(ref z) = iface.zone
+                && z != "Internal"
+            {
+                findings.push(PaloAltoFinding {
+                    severity: Severity::Medium,
+                    check_id: "AUD-IFACE-EXTRA",
+                    target: iface.name.clone(),
+                    message: format!(
+                        "Internal downlink interface 'ethernet1/3' is assigned to unexpected zone '{}' (expected 'Internal').",
+                        z
+                    ),
+                    remediation: Vec::new(),
+                });
             }
             if !iface.ip_addresses.is_empty()
                 && !iface
@@ -1577,7 +1577,7 @@ pub fn diff_baseline(running: &XmlNode, baseline: &XmlNode) -> Vec<PaloAltoFindi
         baseline_rules.iter().map(|r| (r.name.clone(), r)).collect();
 
     // Check for rules present in baseline but missing from running
-    for (name, _b_rule) in &baseline_map {
+    for name in baseline_map.keys() {
         if !running_map.contains_key(name) {
             findings.push(PaloAltoFinding {
                 severity: Severity::High,
@@ -1658,7 +1658,7 @@ pub fn diff_baseline(running: &XmlNode, baseline: &XmlNode) -> Vec<PaloAltoFindi
     let baseline_nat_map: BTreeMap<String, &NatRule> =
         baseline_nat.iter().map(|r| (r.name.clone(), r)).collect();
 
-    for (name, _) in &running_nat_map {
+    for name in running_nat_map.keys() {
         if !baseline_nat_map.contains_key(name) {
             let is_redundant = REDUNDANT_NAT_NAMES.contains(&name.as_str())
                 || name.ends_with("-StaticNAT")
@@ -1783,12 +1783,11 @@ pub fn generate_api_key(host: &str, port: u16, user: &str, pass: &str) -> Result
     let resp = call_pan_api(host, port, &[("type", "keygen")], Some(&body))?;
     let node = XmlNode::parse(&resp)
         .map_err(|e| DefenderError::Command(format!("Failed to parse keygen XML response: {e}")))?;
-    if node.attr("status") == Some("success") {
-        if let Some(key_node) = node.find_all_deep("key").first() {
-            if !key_node.text.is_empty() {
-                return Ok(key_node.text.clone());
-            }
-        }
+    if node.attr("status") == Some("success")
+        && let Some(key_node) = node.find_all_deep("key").first()
+        && !key_node.text.is_empty()
+    {
+        return Ok(key_node.text.clone());
     }
     Err(DefenderError::Command(format!(
         "API keygen failed or key missing in response: {}",

@@ -737,8 +737,8 @@ fn carriage_return_sanitization() {
 
     assert_eq!(sanitize_cr("plain line"), "plain line");
     assert_eq!(
-        sanitize_cr("[INFO] Step 5: Disablin3 iRotating password for 'vyos'..."),
-        "[INFO] Step 5: Disablin3 iRotating password for 'vyos'..."
+        sanitize_cr("[INFO] Step 5: Disabling and Rotating password for 'vyos'..."),
+        "[INFO] Step 5: Disabling and Rotating password for 'vyos'..."
     );
     assert_eq!(
         sanitize_cr("[INFO] Old text\r[INFO] New text"),

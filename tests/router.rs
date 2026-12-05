@@ -93,19 +93,31 @@ fn build_script_args_maps_rollback_flag() {
 #[test]
 fn build_script_args_maps_remediation_flags() {
     assert_eq!(
-        build_script_args(&CliArgs { sanitize_hooks: true, ..Default::default() }),
+        build_script_args(&CliArgs {
+            sanitize_hooks: true,
+            ..Default::default()
+        }),
         vec!["--sanitize-hooks"]
     );
     assert_eq!(
-        build_script_args(&CliArgs { sanitize_cron: true, ..Default::default() }),
+        build_script_args(&CliArgs {
+            sanitize_cron: true,
+            ..Default::default()
+        }),
         vec!["--sanitize-cron"]
     );
     assert_eq!(
-        build_script_args(&CliArgs { clean_rootkits: true, ..Default::default() }),
+        build_script_args(&CliArgs {
+            clean_rootkits: true,
+            ..Default::default()
+        }),
         vec!["--clean-rootkits"]
     );
     assert_eq!(
-        build_script_args(&CliArgs { purge_containers: true, ..Default::default() }),
+        build_script_args(&CliArgs {
+            purge_containers: true,
+            ..Default::default()
+        }),
         vec!["--purge-containers"]
     );
 }
@@ -114,7 +126,10 @@ fn build_script_args_maps_remediation_flags() {
 fn router_steps_registry_is_valid() {
     assert_eq!(ROUTER_STEPS.len(), 13);
     let ids: Vec<&str> = ROUTER_STEPS.iter().map(|s| s.id).collect();
-    assert!(!ids.contains(&"audit"), "audit is superseded by Tab 3 modular scans");
+    assert!(
+        !ids.contains(&"audit"),
+        "audit is superseded by Tab 3 modular scans"
+    );
     assert!(ids.contains(&"diff"));
     assert!(ids.contains(&"harden"));
     assert!(ids.contains(&"router_nat"));
@@ -330,7 +345,11 @@ fn should_enter_pending_state_accepts_harden_and_restore_nat() {
 #[test]
 fn router_box_type_scan_modules_returns_fifteen_dedicated_modules() {
     let router_mods = BoxType::Router.scan_modules();
-    assert_eq!(router_mods.len(), 15, "Router must have exactly 15 dedicated audit modules");
+    assert_eq!(
+        router_mods.len(),
+        15,
+        "Router must have exactly 15 dedicated audit modules"
+    );
 
     let ids: Vec<&str> = router_mods.iter().map(|(id, _, _, _)| *id).collect();
     assert_eq!(
@@ -358,7 +377,11 @@ fn router_box_type_scan_modules_returns_fifteen_dedicated_modules() {
     let web_mods = BoxType::Web.scan_modules();
     assert_eq!(web_mods.len(), 49);
     assert!(!web_mods.iter().any(|(id, _, _, _)| *id == "router_nat"));
-    assert!(!web_mods.iter().any(|(id, _, _, _)| *id == "router_protocols"));
+    assert!(
+        !web_mods
+            .iter()
+            .any(|(id, _, _, _)| *id == "router_protocols")
+    );
 }
 
 #[test]
@@ -403,9 +426,15 @@ fn commit_failure_detection_and_checked_pending_state() {
     // Marker detection
     assert!(has_commit_failure("Commit failed"));
     assert!(has_commit_failure("[[nat destination rule 10]] failed"));
-    assert!(has_commit_failure("commit-confirm failed! Rollback will not be initiated."));
-    assert!(!has_commit_failure("Changes applied with commit-confirm 5!"));
-    assert!(!has_commit_failure("Configuration committed and saved permanently."));
+    assert!(has_commit_failure(
+        "commit-confirm failed! Rollback will not be initiated."
+    ));
+    assert!(!has_commit_failure(
+        "Changes applied with commit-confirm 5!"
+    ));
+    assert!(!has_commit_failure(
+        "Configuration committed and saved permanently."
+    ));
 
     // should_enter_pending_state_checked
     assert!(should_enter_pending_state_checked(
@@ -493,11 +522,36 @@ fn dashboard_router_status_helpers() {
 
     // Complete valid state: all 5 scored targets present as findings
     let all_5_findings = vec![
-        Finding::new(Severity::Info, "router_nat", "Scored DNAT Active: E-Commerce Web (Rule 10 -> 172.20.240.10)", ""),
-        Finding::new(Severity::Info, "router_nat", "Scored DNAT Active: Mail Server (Rule 11 -> 172.20.240.15)", ""),
-        Finding::new(Severity::Info, "router_nat", "Scored DNAT Active: Splunk SIEM (Rule 12 -> 172.20.240.20)", ""),
-        Finding::new(Severity::Info, "router_nat", "Scored DNAT Active: Active Directory (Rule 13 -> 172.20.240.100)", ""),
-        Finding::new(Severity::Info, "router_nat", "Scored DNAT Active: MSSQL Database (Rule 14 -> 172.20.240.120)", ""),
+        Finding::new(
+            Severity::Info,
+            "router_nat",
+            "Scored DNAT Active: E-Commerce Web (Rule 10 -> 172.20.240.10)",
+            "",
+        ),
+        Finding::new(
+            Severity::Info,
+            "router_nat",
+            "Scored DNAT Active: Mail Server (Rule 11 -> 172.20.240.15)",
+            "",
+        ),
+        Finding::new(
+            Severity::Info,
+            "router_nat",
+            "Scored DNAT Active: Splunk SIEM (Rule 12 -> 172.20.240.20)",
+            "",
+        ),
+        Finding::new(
+            Severity::Info,
+            "router_nat",
+            "Scored DNAT Active: Active Directory (Rule 13 -> 172.20.240.100)",
+            "",
+        ),
+        Finding::new(
+            Severity::Info,
+            "router_nat",
+            "Scored DNAT Active: MSSQL Database (Rule 14 -> 172.20.240.120)",
+            "",
+        ),
     ];
     let (nat_st_5, desc_5) = get_router_nat_status(&all_5_findings);
     assert_eq!(nat_st_5, RouterSubsystemStatus::Valid);
@@ -557,7 +611,10 @@ protocols {
     }
 }
 "#;
-    assert_eq!(evaluate_config_routes_status(team5_clean).0, RouterSubsystemStatus::Valid);
+    assert_eq!(
+        evaluate_config_routes_status(team5_clean).0,
+        RouterSubsystemStatus::Valid
+    );
 
     // Default route missing
     let missing_def = r#"
@@ -635,8 +692,10 @@ protocols {
     assert!(desc_hijack.contains("0.0.0.0/1"));
 
     // Live kernel FIB drift vs clean config.boot
-    let kernel_tampered = "default via 172.31.40.6 dev eth0\n172.20.240.0/24 via 172.16.0.1 dev eth1\n";
-    let (st_kern, desc_kern) = evaluate_config_routes_status_with_kernel(clean_routes, Some(kernel_tampered));
+    let kernel_tampered =
+        "default via 172.31.40.6 dev eth0\n172.20.240.0/24 via 172.16.0.1 dev eth1\n";
+    let (st_kern, desc_kern) =
+        evaluate_config_routes_status_with_kernel(clean_routes, Some(kernel_tampered));
     assert_eq!(st_kern, RouterSubsystemStatus::Invalid);
     assert!(desc_kern.contains("Kernel default route drift"));
 
@@ -933,9 +992,7 @@ nat {
         "Hijacked translation address must be marked invalid"
     );
     assert!(
-        drifted2
-            .iter()
-            .any(|(r, ip)| *r == 11 && ip == "10.0.0.99"),
+        drifted2.iter().any(|(r, ip)| *r == 11 && ip == "10.0.0.99"),
         "Drift must be reported with actual translation IP"
     );
 }
@@ -1153,10 +1210,12 @@ fn vyos_script_canonical_rules_10_20_30_40_50_with_destination_address_filtering
 #[test]
 fn test_context_silent_progress_absorbs_messages() {
     let report = linux_defender::core::log_path("test_silent.log");
-    let ctx = linux_defender::core::DefenderContext::new(report, false)
-        .with_silent_progress();
+    let ctx = linux_defender::core::DefenderContext::new(report, false).with_silent_progress();
     ctx.progress("This message should be silently absorbed into the progress sink channel");
-    assert!(!ctx.interactive(), "Context with progress channel is not interactive");
+    assert!(
+        !ctx.interactive(),
+        "Context with progress channel is not interactive"
+    );
 }
 
 #[test]

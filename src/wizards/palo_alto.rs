@@ -283,7 +283,11 @@ impl PaloAltoWizard {
                     ]))
                 } else {
                     let enabled = val.starts_with("[x]");
-                    let val_color = if enabled { Color::Green } else { Color::DarkGray };
+                    let val_color = if enabled {
+                        Color::Green
+                    } else {
+                        Color::DarkGray
+                    };
                     ListItem::new(Line::from(vec![
                         Span::styled(prefix, row_style.fg(Color::Yellow)),
                         Span::styled(val, row_style.fg(val_color).add_modifier(Modifier::BOLD)),
@@ -339,10 +343,7 @@ impl PaloAltoWizard {
             .split(area);
 
         let written_path = self.export_path.as_deref().unwrap_or("(unknown)");
-        let pub_octet = self
-            .parsed_team()
-            .map(|t| u16::from(t) + 20)
-            .unwrap_or(21);
+        let pub_octet = self.parsed_team().map(|t| u16::from(t) + 20).unwrap_or(21);
 
         let lines = vec![
             Line::from(""),
@@ -377,7 +378,9 @@ impl PaloAltoWizard {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from("   1. Log in via SSH to Palo Alto at 172.20.240.200 (or console)."),
-            Line::from("   2. Copy and paste the entire contents of the saved file into the operational CLI."),
+            Line::from(
+                "   2. Copy and paste the entire contents of the saved file into the operational CLI.",
+            ),
             Line::from(Span::styled(
                 "      Note: 'set cli scripting-mode on' and 'configure' are already added at the top;",
                 Style::default().fg(Color::Green),
@@ -386,7 +389,9 @@ impl PaloAltoWizard {
                 "            'commit', 'exit', and 'set cli scripting-mode off' run automatically at the end.",
                 Style::default().fg(Color::Green),
             )),
-            Line::from("   3. (Optional) Rotate admin password: set mgt-config users admin password"),
+            Line::from(
+                "   3. (Optional) Rotate admin password: set mgt-config users admin password",
+            ),
             Line::from("   4. (Optional) Clear stale sessions:    delete admin-sessions"),
             Line::from(""),
             Line::from(Span::styled(

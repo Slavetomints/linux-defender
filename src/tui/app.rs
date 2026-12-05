@@ -959,7 +959,9 @@ impl App {
             router_pending_confirm: None,
             router_active_step: None,
             router_active_args: None,
-            palo_config_path: if std::path::Path::new("/home/sysadmin/Downloads/running-config.xml").exists() {
+            palo_config_path: if std::path::Path::new("/home/sysadmin/Downloads/running-config.xml")
+                .exists()
+            {
                 "/home/sysadmin/Downloads/running-config.xml".to_string()
             } else {
                 String::new()
@@ -1332,12 +1334,14 @@ impl App {
                         all_raw.extend(diff_findings);
                     }
                     Err(e) => {
-                        self.palo_status_msg = Some((format!("Failed to parse baseline XML: {}", e), true));
+                        self.palo_status_msg =
+                            Some((format!("Failed to parse baseline XML: {}", e), true));
                         return;
                     }
                 },
                 Err(e) => {
-                    self.palo_status_msg = Some((format!("Failed to read baseline XML: {}", e), true));
+                    self.palo_status_msg =
+                        Some((format!("Failed to read baseline XML: {}", e), true));
                     return;
                 }
             }
@@ -1352,9 +1356,20 @@ impl App {
         self.findings.retain(|f| f.module != "palo-alto");
         self.findings.extend(converted);
 
-        let crit = self.palo_findings.iter().filter(|f| f.severity == Severity::Critical).count();
-        let high = self.palo_findings.iter().filter(|f| f.severity == Severity::High).count();
-        let has_remediation = self.palo_findings_raw.iter().any(|f| !f.remediation.is_empty());
+        let crit = self
+            .palo_findings
+            .iter()
+            .filter(|f| f.severity == Severity::Critical)
+            .count();
+        let high = self
+            .palo_findings
+            .iter()
+            .filter(|f| f.severity == Severity::High)
+            .count();
+        let has_remediation = self
+            .palo_findings_raw
+            .iter()
+            .any(|f| !f.remediation.is_empty());
         let status = if has_remediation {
             format!(
                 "Audit complete: {} findings ({} critical, {} high) — press [e] to export remediation script to {}/",
@@ -1378,7 +1393,10 @@ impl App {
     /// Export the PAN-OS CLI remediation script generated from current findings.
     pub fn export_palo_remediation(&mut self) {
         if self.palo_findings_raw.is_empty() {
-            self.palo_status_msg = Some(("No audit findings to generate remediation from".to_string(), true));
+            self.palo_status_msg = Some((
+                "No audit findings to generate remediation from".to_string(),
+                true,
+            ));
             return;
         }
 
@@ -1390,18 +1408,29 @@ impl App {
         }
 
         if script.commands.is_empty() {
-            self.palo_status_msg = Some(("All findings are informational or require manual review; no automated commands".to_string(), false));
+            self.palo_status_msg = Some((
+                "All findings are informational or require manual review; no automated commands"
+                    .to_string(),
+                false,
+            ));
             return;
         }
 
         let out_dir = std::path::Path::new(crate::tools::palo_alto::PA_OUTPUT_DIR);
         if let Err(e) = std::fs::create_dir_all(out_dir) {
-            self.palo_status_msg = Some((format!("Failed to create {}: {}", out_dir.display(), e), true));
+            self.palo_status_msg = Some((
+                format!("Failed to create {}: {}", out_dir.display(), e),
+                true,
+            ));
             return;
         }
 
         let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-        let primary_path = format!("{}/remediation_{}.set", crate::tools::palo_alto::PA_OUTPUT_DIR, timestamp);
+        let primary_path = format!(
+            "{}/remediation_{}.set",
+            crate::tools::palo_alto::PA_OUTPUT_DIR,
+            timestamp
+        );
         let rendered = script.render();
 
         if let Err(e) = std::fs::write(&primary_path, &rendered) {
@@ -1410,7 +1439,10 @@ impl App {
         }
 
         self.palo_last_export = Some(primary_path.clone());
-        self.palo_status_msg = Some((format!("Remediation script exported ({})", primary_path), false));
+        self.palo_status_msg = Some((
+            format!("Remediation script exported ({})", primary_path),
+            false,
+        ));
     }
 
     /// Open the Palo Alto Default Config Wizard modal, pre-filling team if entered.
@@ -1726,26 +1758,31 @@ impl App {
                 // The error line is already recorded in router_log.
             } else if id == "rollback" && success {
                 self.router_pending_confirm = None;
-                self.router_log
-                    .push("✓ VyOS configuration rolled back. Pending changes cancelled.".to_string());
+                self.router_log.push(
+                    "✓ VyOS configuration rolled back. Pending changes cancelled.".to_string(),
+                );
             }
 
-            if success && matches!(
-                id,
-                "harden"
-                    | "router_nat"
-                    | "restore_nat"
-                    | "confirm"
-                    | "rollback"
-                    | "sanitize_hooks"
-                    | "sanitize_cron"
-                    | "rotate_passwords"
-                    | "clean_rootkits"
-                    | "services"
-            ) {
+            if success
+                && matches!(
+                    id,
+                    "harden"
+                        | "router_nat"
+                        | "restore_nat"
+                        | "confirm"
+                        | "rollback"
+                        | "sanitize_hooks"
+                        | "sanitize_cron"
+                        | "rotate_passwords"
+                        | "clean_rootkits"
+                        | "services"
+                )
+            {
                 // Clear stale findings so fresh post-remediation audit findings populate
                 self.findings.retain(|f| match id {
-                    "sanitize_hooks" => f.module != "router_boot_hooks" && f.module != "router_commit_hooks",
+                    "sanitize_hooks" => {
+                        f.module != "router_boot_hooks" && f.module != "router_commit_hooks"
+                    }
                     "sanitize_cron" => f.module != "router_task_scheduler",
                     "rotate_passwords" => f.module != "router_users",
                     "clean_rootkits" => f.module != "router_dyn_linker",
@@ -2557,16 +2594,17 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         {
                             let wizards = crate::tools::catalog::wizards_for_box_type(app.box_type);
                             if let Some(w_def) = wizards.get(idx) {
-                                if w_def.name == "palo_alto_audit" && app.box_type == BoxType::General {
+                                if w_def.name == "palo_alto_audit"
+                                    && app.box_type == BoxType::General
+                                {
                                     app.tab = Tab::PaloAlto;
                                     app.palo_focus = PaloFocus::Controls;
-                                    app.action_feedback = Some("Switched to Palo Alto Audit tab [8]".into());
+                                    app.action_feedback =
+                                        Some("Switched to Palo Alto Audit tab [8]".into());
                                     continue;
                                 }
                             }
-                            if let Some(w) =
-                                crate::wizards::ActiveWizard::new(idx, app.box_type)
-                            {
+                            if let Some(w) = crate::wizards::ActiveWizard::new(idx, app.box_type) {
                                 app.active_wizard = Some(w);
                             }
                         }
@@ -2580,26 +2618,24 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                         app.palo_show_finding_detail = true;
                                     }
                                 }
-                                PaloFocus::Controls => {
-                                    match app.palo_control_cursor {
-                                        0 | 1 => {
-                                            app.palo_control_cursor += 1;
-                                        }
-                                        2 => {
-                                            app.palo_control_cursor = 3;
-                                        }
-                                        3 => {
-                                            app.run_palo_scan();
-                                        }
-                                        4 => {
-                                            app.export_palo_remediation();
-                                        }
-                                        5 => {
-                                            app.open_palo_wizard();
-                                        }
-                                        _ => {}
+                                PaloFocus::Controls => match app.palo_control_cursor {
+                                    0 | 1 => {
+                                        app.palo_control_cursor += 1;
                                     }
-                                }
+                                    2 => {
+                                        app.palo_control_cursor = 3;
+                                    }
+                                    3 => {
+                                        app.run_palo_scan();
+                                    }
+                                    4 => {
+                                        app.export_palo_remediation();
+                                    }
+                                    5 => {
+                                        app.open_palo_wizard();
+                                    }
+                                    _ => {}
+                                },
                             }
                         }
                     }
@@ -2774,12 +2810,16 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 });
                             }
                             SelectedTool::Wizard(idx) => {
-                                let wizards = crate::tools::catalog::wizards_for_box_type(app.box_type);
+                                let wizards =
+                                    crate::tools::catalog::wizards_for_box_type(app.box_type);
                                 if let Some(w_def) = wizards.get(idx) {
-                                    if w_def.name == "palo_alto_audit" && app.box_type == BoxType::General {
+                                    if w_def.name == "palo_alto_audit"
+                                        && app.box_type == BoxType::General
+                                    {
                                         app.tab = Tab::PaloAlto;
                                         app.palo_focus = PaloFocus::Controls;
-                                        app.action_feedback = Some("Switched to Palo Alto Audit tab [8]".into());
+                                        app.action_feedback =
+                                            Some("Switched to Palo Alto Audit tab [8]".into());
                                         continue;
                                     }
                                 }
@@ -3592,10 +3632,7 @@ fn render_finding_detail(
                 ]));
                 let indent = " ".repeat(label_width + 2);
                 for r in rest {
-                    lines.push(Line::from(vec![
-                        Span::raw(indent.clone()),
-                        Span::raw(*r),
-                    ]));
+                    lines.push(Line::from(vec![Span::raw(indent.clone()), Span::raw(*r)]));
                 }
             }
         }
@@ -4703,9 +4740,7 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
         Span::raw("keep changes (confirm + save)   "),
         Span::styled(
             "[n] ",
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ),
         Span::raw("cancel & rollback now   "),
         Span::styled(
@@ -4858,7 +4893,8 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
             .skip(start)
             .take(visible)
             .map(|s| {
-                let style = if s.starts_with('✓') || s.contains("[ OK ]") || s.contains("PROOF:") {
+                let style = if s.starts_with('✓') || s.contains("[ OK ]") || s.contains("PROOF:")
+                {
                     Style::default().fg(Color::Green)
                 } else if s.starts_with('✗') || s.contains("[ERR ]") || s.contains("ERROR") {
                     Style::default().fg(Color::Red)
@@ -4886,11 +4922,7 @@ mod tests {
 
     #[test]
     fn server_tabs_include_service_restore() {
-        for bt in [
-            BoxType::Web,
-            BoxType::Mail,
-            BoxType::Splunk,
-        ] {
+        for bt in [BoxType::Web, BoxType::Mail, BoxType::Splunk] {
             let tabs = Tab::for_box_type(bt);
             assert_eq!(tabs.len(), 8, "Expected 8 tabs for {:?}", bt);
             assert_eq!(
@@ -5011,7 +5043,10 @@ mod tests {
     fn general_box_tools_wizard_selection_identifies_palo_alto() {
         let wizards = crate::tools::catalog::wizards_for_box_type(BoxType::General);
         let pa_idx = wizards.iter().position(|w| w.name == "palo_alto_audit");
-        assert!(pa_idx.is_some(), "Palo Alto wizard should exist for General");
+        assert!(
+            pa_idx.is_some(),
+            "Palo Alto wizard should exist for General"
+        );
         let idx = pa_idx.unwrap();
         assert_eq!(wizards[idx].name, "palo_alto_audit");
     }
@@ -5021,13 +5056,19 @@ mod tests {
         let mut app = App::new(BoxType::General, Vec::new(), Some(2));
         app.palo_config_path.clear();
         app.run_palo_scan();
-        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
         assert!(*is_err);
         assert!(msg.contains("Press [w]"));
 
         app.palo_config_path = "/nonexistent/palo/running-config.xml".to_string();
         app.run_palo_scan();
-        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
         assert!(*is_err);
         assert!(msg.contains("not found"));
         assert!(msg.contains("Press [w]"));
@@ -5041,7 +5082,10 @@ mod tests {
         app.palo_config_path = fixture.to_string_lossy().into_owned();
         app.run_palo_scan();
 
-        let (msg, is_err) = app.palo_status_msg.as_ref().expect("status message expected");
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
         assert!(!*is_err);
         assert!(msg.contains("press [e] to export remediation script"));
         assert!(msg.contains(crate::tools::palo_alto::PA_OUTPUT_DIR));

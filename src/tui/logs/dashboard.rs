@@ -182,20 +182,14 @@ fn pane_configs(box_type: BoxType) -> Vec<(&'static str, PaneSource)> {
             (
                 "syslog",
                 PaneSource {
-                    paths: vec![
-                        "/var/log/messages".into(),
-                        "/var/log/syslog".into(),
-                    ],
+                    paths: vec!["/var/log/messages".into(), "/var/log/syslog".into()],
                     filters: vec![],
                 },
             ),
             (
                 "journal",
                 PaneSource {
-                    paths: vec![
-                        "/var/log/messages".into(),
-                        "/var/log/syslog".into(),
-                    ],
+                    paths: vec!["/var/log/messages".into(), "/var/log/syslog".into()],
                     filters: vec![],
                 },
             ),

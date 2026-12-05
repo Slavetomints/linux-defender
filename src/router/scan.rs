@@ -100,17 +100,13 @@ pub fn load_config_boot() -> Option<(PathBuf, String)> {
 
 /// Helper to execute a command with args, returning stdout if successful.
 fn run_cmd_output(cmd: &str, args: &[&str]) -> Option<String> {
-    Command::new(cmd)
-        .args(args)
-        .output()
-        .ok()
-        .and_then(|out| {
-            if out.status.success() {
-                Some(String::from_utf8_lossy(&out.stdout).to_string())
-            } else {
-                None
-            }
-        })
+    Command::new(cmd).args(args).output().ok().and_then(|out| {
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// Helper to extract the contents of a braced block: `{ ... }` given the position of `{`.
@@ -402,30 +398,49 @@ pub fn evaluate_config_nat_status(content: &str) -> (RouterSubsystemStatus, Stri
         let missing_names: Vec<&str> = outcome.missing_targets.iter().map(|t| t.name).collect();
         (
             RouterSubsystemStatus::Invalid,
-            format!("Missing {} scored target(s): {}", outcome.missing_targets.len(), missing_names.join(", ")),
+            format!(
+                "Missing {} scored target(s): {}",
+                outcome.missing_targets.len(),
+                missing_names.join(", ")
+            ),
         )
     } else if !outcome.drifted_targets.is_empty() {
         let (target, rule, reason) = &outcome.drifted_targets[0];
         (
             RouterSubsystemStatus::Invalid,
-            format!("Port drift on {} (Rule {}): {}", target.name, rule.rule_num, reason),
+            format!(
+                "Port drift on {} (Rule {}): {}",
+                target.name, rule.rule_num, reason
+            ),
         )
     } else if !outcome.duplicate_conflicts.is_empty() {
         let (target, rules) = &outcome.duplicate_conflicts[0];
         let nums: Vec<String> = rules.iter().map(|r| r.rule_num.to_string()).collect();
         (
             RouterSubsystemStatus::Invalid,
-            format!("Conflicting rules for {} ({})", target.name, nums.join(", ")),
+            format!(
+                "Conflicting rules for {} ({})",
+                target.name,
+                nums.join(", ")
+            ),
         )
     } else if !outcome.rogue_rules.is_empty() {
         (
             RouterSubsystemStatus::Invalid,
-            format!("Rogue NAT Rule {} -> {}:{}", outcome.rogue_rules[0].rule_num, outcome.rogue_rules[0].translation_address, outcome.rogue_rules[0].destination_ports),
+            format!(
+                "Rogue NAT Rule {} -> {}:{}",
+                outcome.rogue_rules[0].rule_num,
+                outcome.rogue_rules[0].translation_address,
+                outcome.rogue_rules[0].destination_ports
+            ),
         )
     } else {
         (
             RouterSubsystemStatus::Invalid,
-            format!("Incomplete: {}/5 Scored Targets Active", outcome.valid_targets.len()),
+            format!(
+                "Incomplete: {}/5 Scored Targets Active",
+                outcome.valid_targets.len()
+            ),
         )
     }
 }
@@ -473,7 +488,14 @@ pub fn evaluate_config_routes_status_with_kernel(
     }
 
     // Check rogue tunnels first
-    for tunnel in &["wireguard", "openvpn", "vti", "tunnel", "pseudo-ethernet", "vxlan"] {
+    for tunnel in &[
+        "wireguard",
+        "openvpn",
+        "vti",
+        "tunnel",
+        "pseudo-ethernet",
+        "vxlan",
+    ] {
         if content.contains(&format!("interfaces {} ", tunnel)) {
             return (
                 RouterSubsystemStatus::Invalid,
@@ -516,13 +538,19 @@ pub fn evaluate_config_routes_status_with_kernel(
             {
                 return (
                     RouterSubsystemStatus::Invalid,
-                    format!("Default route drift: 0.0.0.0/0 -> {} (expected {})", def_nh, exp_gw),
+                    format!(
+                        "Default route drift: 0.0.0.0/0 -> {} (expected {})",
+                        def_nh, exp_gw
+                    ),
                 );
             }
             if dmz_nh != "172.16.0.1" {
                 return (
                     RouterSubsystemStatus::Invalid,
-                    format!("DMZ transit drift: 172.20.240.0/24 -> {} (expected 172.16.0.1)", dmz_nh),
+                    format!(
+                        "DMZ transit drift: 172.20.240.0/24 -> {} (expected 172.16.0.1)",
+                        dmz_nh
+                    ),
                 );
             }
         }
@@ -658,8 +686,13 @@ pub fn scan_version(ctx: &DefenderContext) {
         output.clone(),
     );
 
-    finding.context.push(("Command Executed", "show version || cat /etc/os-release".into()));
-    finding.context.push(("System Release", release_line.to_string()));
+    finding.context.push((
+        "Command Executed",
+        "show version || cat /etc/os-release".into(),
+    ));
+    finding
+        .context
+        .push(("System Release", release_line.to_string()));
     finding.recommendation = "Verify system release train, kernel version, and build UUID match official competition baseline.".into();
 
     ctx.emit(finding);
@@ -689,14 +722,27 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
             let mut finding = Finding::new(
                 Severity::Critical,
                 "router_boot_hooks",
-                format!("Active rogue process executing from /config/scripts/ ({} detected)", procs.len()),
+                format!(
+                    "Active rogue process executing from /config/scripts/ ({} detected)",
+                    procs.len()
+                ),
                 procs.join("\n"),
             );
-            finding.context.push(("Command Executed", "pgrep -a -f /config/scripts/".into()));
+            finding
+                .context
+                .push(("Command Executed", "pgrep -a -f /config/scripts/".into()));
             finding.context.push(("Relevant Output", procs.join("\n")));
-            finding.context.push(("Threat Vector", "Live C2 Callback / Persistence Process".into()));
-            finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into()));
-            finding.context.push(("Manual CLI Command", "pkill -9 -f /config/scripts/".into()));
+            finding.context.push((
+                "Threat Vector",
+                "Live C2 Callback / Persistence Process".into(),
+            ));
+            finding.context.push((
+                "Remediation Action",
+                "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into(),
+            ));
+            finding
+                .context
+                .push(("Manual CLI Command", "pkill -9 -f /config/scripts/".into()));
             finding.recommendation = "Active process running from /config/scripts/. Navigate to Tab [4] and run 'Sanitize Boot & Commit Hooks' to kill rogue processes and quarantine files.".into();
             ctx.emit(finding);
         }
@@ -710,8 +756,12 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
             "/config/scripts directory does not exist (Clean)",
             "No persistence scripts present.",
         );
-        finding.context.push(("Directory", "/config/scripts/".into()));
-        finding.context.push(("Status", "Clean - directory absent".into()));
+        finding
+            .context
+            .push(("Directory", "/config/scripts/".into()));
+        finding
+            .context
+            .push(("Status", "Clean - directory absent".into()));
         ctx.emit(finding);
         return;
     }
@@ -723,10 +773,28 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
     ];
 
     let suspicious_tokens = &[
-        "/dev/tcp", "nc ", "bash -i", "sh -i", "curl ", "wget ", "python ",
-        "perl ", "ruby ", "useradd", "usermod", "chpasswd", "rm -rf",
-        ">>>RT_", "systemctl ", "/etc/cron", "chmod ", "nohup ", "disown",
-        "cp /config/scripts", "cat > /etc/", "cat >> /etc/",
+        "/dev/tcp",
+        "nc ",
+        "bash -i",
+        "sh -i",
+        "curl ",
+        "wget ",
+        "python ",
+        "perl ",
+        "ruby ",
+        "useradd",
+        "usermod",
+        "chpasswd",
+        "rm -rf",
+        ">>>RT_",
+        "systemctl ",
+        "/etc/cron",
+        "chmod ",
+        "nohup ",
+        "disown",
+        "cp /config/scripts",
+        "cat > /etc/",
+        "cat >> /etc/",
     ];
 
     let mut found_scripts = Vec::new();
@@ -737,7 +805,11 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
                 let content = fs::read_to_string(&path).unwrap_or_default();
                 found_scripts.push((name.clone(), path.clone(), content.clone()));
 
@@ -782,7 +854,11 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
 
     // Emit atomic findings for rogue files in /config/scripts/
     for (name, path, tokens, content) in rogue_files {
-        let severity = if !tokens.is_empty() { Severity::Critical } else { Severity::High };
+        let severity = if !tokens.is_empty() {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
         let mut finding = Finding::new(
             severity,
             "router_boot_hooks",
@@ -790,15 +866,28 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
             content.clone(),
         );
         finding.path = Some(path.clone());
-        finding.context.push(("Command Executed", format!("cat /config/scripts/{}", name)));
+        finding
+            .context
+            .push(("Command Executed", format!("cat /config/scripts/{}", name)));
         let preview = content.lines().take(12).collect::<Vec<_>>().join("\n");
         finding.context.push(("Relevant Output", preview));
-        finding.context.push(("Threat Vector", "VyOS OverlayFS Persistent Script (survives reboot)".into()));
+        finding.context.push((
+            "Threat Vector",
+            "VyOS OverlayFS Persistent Script (survives reboot)".into(),
+        ));
         if !tokens.is_empty() {
-            finding.context.push(("Matched Indicators", tokens.join(", ")));
+            finding
+                .context
+                .push(("Matched Indicators", tokens.join(", ")));
         }
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into()));
-        finding.context.push(("Manual CLI Command", format!("rm -f /config/scripts/{}", name)));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into(),
+        ));
+        finding.context.push((
+            "Manual CLI Command",
+            format!("rm -f /config/scripts/{}", name),
+        ));
         finding.recommendation = format!(
             "Rogue file '{}' found in /config/scripts/. Navigate to Tab [4] Router Operations and run 'Sanitize Boot & Commit Hooks' to quarantine.",
             name
@@ -811,20 +900,37 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Critical,
             "router_boot_hooks",
-            format!("Injected boot hook code detected in /config/scripts/{}", name),
+            format!(
+                "Injected boot hook code detected in /config/scripts/{}",
+                name
+            ),
             content.clone(),
         );
         finding.path = Some(path.clone());
         finding.context.push((
             "Command Executed",
-            format!("grep -n -E '(>>>RT_|systemctl|cron|/config/scripts|/dev/tcp)' /config/scripts/{}", name),
+            format!(
+                "grep -n -E '(>>>RT_|systemctl|cron|/config/scripts|/dev/tcp)' /config/scripts/{}",
+                name
+            ),
         ));
-        finding.context.push(("Relevant Output", matched_lines.join("\n")));
-        finding.context.push(("Threat Vector", "Reboot Re-infection Hook (OverlayFS Bypass)".into()));
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into()));
+        finding
+            .context
+            .push(("Relevant Output", matched_lines.join("\n")));
+        finding.context.push((
+            "Threat Vector",
+            "Reboot Re-infection Hook (OverlayFS Bypass)".into(),
+        ));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Sanitize Boot & Commit Hooks'".into(),
+        ));
         finding.context.push((
             "Manual CLI Command",
-            format!("sed -i '/>>>RT_BEGIN<<</,/>>>RT_END<<</d' /config/scripts/{}", name),
+            format!(
+                "sed -i '/>>>RT_BEGIN<<</,/>>>RT_END<<</d' /config/scripts/{}",
+                name
+            ),
         ));
         finding.recommendation = format!(
             "Injected persistence hook detected in standard boot script '{}'. Navigate to Tab [4] Router Operations and run 'Sanitize Boot & Commit Hooks' to sanitize.",
@@ -840,7 +946,9 @@ pub fn scan_boot_hooks(ctx: &DefenderContext) {
             "Boot Hooks Clean: /config/scripts/ is empty",
             "No persistence scripts present.",
         );
-        finding.context.push(("Command Executed", "ls -la /config/scripts/".into()));
+        finding
+            .context
+            .push(("Command Executed", "ls -la /config/scripts/".into()));
         finding.context.push(("Status", "Clean".into()));
         ctx.emit(finding);
     }
@@ -881,7 +989,10 @@ pub fn scan_commit_hooks(ctx: &DefenderContext) {
             "Commit Hooks Clean: No pre-hooks or post-hooks configured",
             "VyOS stock image has 0 commit hooks.",
         );
-        finding.context.push(("Directories Checked", "/config/scripts/commit/(pre|post)-hooks.d/".into()));
+        finding.context.push((
+            "Directories Checked",
+            "/config/scripts/commit/(pre|post)-hooks.d/".into(),
+        ));
         finding.context.push(("Status", "Clean".into()));
         ctx.emit(finding);
     } else {
@@ -893,8 +1004,14 @@ pub fn scan_commit_hooks(ctx: &DefenderContext) {
                 content.clone(),
             );
             finding.path = Some(path.clone());
-            finding.context.push(("Command Executed", format!("ls -la {} && cat {}", dir, path.display())));
-            finding.context.push(("Detection Trigger", "Commit hook scripts execute as root on every configuration commit!".into()));
+            finding.context.push((
+                "Command Executed",
+                format!("ls -la {} && cat {}", dir, path.display()),
+            ));
+            finding.context.push((
+                "Detection Trigger",
+                "Commit hook scripts execute as root on every configuration commit!".into(),
+            ));
             finding.recommendation = "Run 'Sanitize Boot & Commit Hooks' in Tab [4] Router Operations immediately to delete commit hooks.".into();
             ctx.emit(finding);
         }
@@ -920,12 +1037,27 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
             "VyOS system task-scheduler persistence found in configuration",
             task_body.to_string(),
         );
-        finding.context.push(("Command Executed", "show configuration commands | grep task-scheduler".into()));
-        finding.context.push(("Relevant Output", task_body.to_string()));
-        finding.context.push(("Detection Trigger", "Active task-scheduler block in /config/config.boot".into()));
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into()));
-        finding.context.push(("Manual CLI Command", "delete system task-scheduler".into()));
-        finding.recommendation = "Navigate to Tab [4] Router Operations and run 'Sanitize Task Scheduler & Crons'.".into();
+        finding.context.push((
+            "Command Executed",
+            "show configuration commands | grep task-scheduler".into(),
+        ));
+        finding
+            .context
+            .push(("Relevant Output", task_body.to_string()));
+        finding.context.push((
+            "Detection Trigger",
+            "Active task-scheduler block in /config/config.boot".into(),
+        ));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into(),
+        ));
+        finding
+            .context
+            .push(("Manual CLI Command", "delete system task-scheduler".into()));
+        finding.recommendation =
+            "Navigate to Tab [4] Router Operations and run 'Sanitize Task Scheduler & Crons'."
+                .into();
         ctx.emit(finding);
     }
 
@@ -942,7 +1074,11 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
                 let p = entry.path();
                 if p.is_file() {
                     total_crons_checked += 1;
-                    let file_name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let file_name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
                     let is_standard = standard_cron_d.contains(&file_name.as_str());
                     let file_content = fs::read_to_string(&p).unwrap_or_default();
                     if !is_standard && !file_content.trim().is_empty() {
@@ -975,7 +1111,10 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
                         for line in c.lines() {
                             let trimmed = line.trim();
                             if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                                active_crons.push((entry.path().display().to_string(), trimmed.to_string()));
+                                active_crons.push((
+                                    entry.path().display().to_string(),
+                                    trimmed.to_string(),
+                                ));
                             }
                         }
                     }
@@ -986,8 +1125,14 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
 
     // Emit atomic findings for rogue /etc/cron.d files
     for (name, path, file_content) in rogue_cron_d_files {
-        let has_callback = file_content.contains("/config/scripts") || file_content.contains("/dev/tcp") || file_content.contains("net-diag");
-        let severity = if has_callback { Severity::Critical } else { Severity::High };
+        let has_callback = file_content.contains("/config/scripts")
+            || file_content.contains("/dev/tcp")
+            || file_content.contains("net-diag");
+        let severity = if has_callback {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
         let mut finding = Finding::new(
             severity,
             "router_task_scheduler",
@@ -995,12 +1140,26 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
             file_content.clone(),
         );
         finding.path = Some(path.clone());
-        finding.context.push(("Command Executed", format!("cat {}", path.display())));
-        let preview = file_content.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).collect::<Vec<_>>().join("\n");
+        finding
+            .context
+            .push(("Command Executed", format!("cat {}", path.display())));
+        let preview = file_content
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
         finding.context.push(("Relevant Output", preview));
-        finding.context.push(("Threat Vector", "Periodic Scheduled Execution (Survives reboot via boot script drop)".into()));
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into()));
-        finding.context.push(("Manual CLI Command", format!("rm -f {}", path.display())));
+        finding.context.push((
+            "Threat Vector",
+            "Periodic Scheduled Execution (Survives reboot via boot script drop)".into(),
+        ));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into(),
+        ));
+        finding
+            .context
+            .push(("Manual CLI Command", format!("rm -f {}", path.display())));
         finding.recommendation = format!(
             "Rogue cron file '{}' detected in /etc/cron.d/. Run 'Sanitize Task Scheduler & Crons' in Tab [4] to quarantine and purge.",
             name
@@ -1016,11 +1175,25 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
             format!("Active Linux cron entry found in {}", path),
             line.clone(),
         );
-        finding.context.push(("Command Executed", format!("cat {}", path)));
+        finding
+            .context
+            .push(("Command Executed", format!("cat {}", path)));
         finding.context.push(("Relevant Output", line.clone()));
-        finding.context.push(("Threat Vector", "User or System Crontab Persistence".into()));
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into()));
-        finding.context.push(("Manual CLI Command", format!("crontab -r || sed -i '/{}/d' {}", line.replace('/', "\\/"), path)));
+        finding
+            .context
+            .push(("Threat Vector", "User or System Crontab Persistence".into()));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Sanitize Task Scheduler & Crons'".into(),
+        ));
+        finding.context.push((
+            "Manual CLI Command",
+            format!(
+                "crontab -r || sed -i '/{}/d' {}",
+                line.replace('/', "\\/"),
+                path
+            ),
+        ));
         finding.recommendation = "Review scheduled task. Run 'Sanitize Task Scheduler & Crons' in Tab [4] to flush rogue crontabs.".into();
         ctx.emit(finding);
     }
@@ -1054,7 +1227,11 @@ pub fn scan_users(ctx: &DefenderContext) {
         for line in login_body.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("user ") {
-                let user = trimmed.strip_prefix("user ").unwrap_or("").trim_end_matches('{').trim();
+                let user = trimmed
+                    .strip_prefix("user ")
+                    .unwrap_or("")
+                    .trim_end_matches('{')
+                    .trim();
                 if user != "vyos" && !user.is_empty() {
                     let mut finding = Finding::new(
                         Severity::Critical,
@@ -1062,9 +1239,15 @@ pub fn scan_users(ctx: &DefenderContext) {
                         format!("Unauthorized VyOS operator account configured: '{}'", user),
                         format!("Config line: {}", trimmed),
                     );
-                    finding.context.push(("Command Executed", "show configuration commands | grep 'system login'".into()));
-                    finding.context.push(("Unauthorized User", user.to_string()));
-                    finding.recommendation = "Delete unauthorized operator: delete system login user <name>.".into();
+                    finding.context.push((
+                        "Command Executed",
+                        "show configuration commands | grep 'system login'".into(),
+                    ));
+                    finding
+                        .context
+                        .push(("Unauthorized User", user.to_string()));
+                    finding.recommendation =
+                        "Delete unauthorized operator: delete system login user <name>.".into();
                     ctx.emit(finding);
                 }
             }
@@ -1075,8 +1258,13 @@ pub fn scan_users(ctx: &DefenderContext) {
                     "User configured with plaintext-password in /config/config.boot",
                     trimmed.to_string(),
                 );
-                finding.context.push(("Risk", "Cleartext password exposure in configuration file".into()));
-                finding.recommendation = "Run 'Update VyOS & Linux Root Passwords' in Tab [4] to encrypt credentials.".into();
+                finding.context.push((
+                    "Risk",
+                    "Cleartext password exposure in configuration file".into(),
+                ));
+                finding.recommendation =
+                    "Run 'Update VyOS & Linux Root Passwords' in Tab [4] to encrypt credentials."
+                        .into();
                 ctx.emit(finding);
             }
         }
@@ -1093,25 +1281,39 @@ pub fn scan_users(ctx: &DefenderContext) {
                     let mut finding = Finding::new(
                         Severity::Critical,
                         "router_users",
-                        format!("Rogue UID 0 superuser account found in /etc/passwd: '{}'", name),
+                        format!(
+                            "Rogue UID 0 superuser account found in /etc/passwd: '{}'",
+                            name
+                        ),
                         line.to_string(),
                     );
-                    finding.context.push(("Command Executed", "awk -F: '($3 == 0) {print $1}' /etc/passwd".into()));
+                    finding.context.push((
+                        "Command Executed",
+                        "awk -F: '($3 == 0) {print $1}' /etc/passwd".into(),
+                    ));
                     finding.context.push(("Account", name.to_string()));
                     finding.recommendation = "Remove rogue superuser account immediately.".into();
                     ctx.emit(finding);
                 }
                 let shell = parts[6];
-                if uid >= 1000 && name != "vyos" && !shell.contains("nologin") && !shell.contains("false") {
+                if uid >= 1000
+                    && name != "vyos"
+                    && !shell.contains("nologin")
+                    && !shell.contains("false")
+                {
                     let mut finding = Finding::new(
                         Severity::Critical,
                         "router_users",
-                        format!("Unauthorized interactive Linux account: '{}' (UID {})", name, uid),
+                        format!(
+                            "Unauthorized interactive Linux account: '{}' (UID {})",
+                            name, uid
+                        ),
                         line.to_string(),
                     );
                     finding.context.push(("User", name.to_string()));
                     finding.context.push(("Shell", shell.to_string()));
-                    finding.recommendation = "Lock account: passwd -l <user> and delete from /etc/passwd.".into();
+                    finding.recommendation =
+                        "Lock account: passwd -l <user> and delete from /etc/passwd.".into();
                     ctx.emit(finding);
                 }
             }
@@ -1220,21 +1422,36 @@ pub fn scan_users(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Critical,
             "router_users",
-            format!("Unauthorized VyOS configuration public key: '{}' (user: {})", key_id, user),
+            format!(
+                "Unauthorized VyOS configuration public key: '{}' (user: {})",
+                key_id, user
+            ),
             format!(
                 "Configured SSH Public Key in /config/config.boot:\nUser: {}\nKey ID: {}\nType: {}\nKey: {}",
                 user, key_id, key_type, key_body
             ),
         );
-        finding.context.push(("Command Executed", "show configuration commands | grep 'authentication public-keys'".into()));
+        finding.context.push((
+            "Command Executed",
+            "show configuration commands | grep 'authentication public-keys'".into(),
+        ));
         finding.context.push(("Relevant Output", format!(
             "set system login user {} authentication public-keys {} type {}\nset system login user {} authentication public-keys {} key {}",
             user, key_id, if key_type.is_empty() { "ssh-ed25519" } else { &key_type },
             user, key_id, if key_body.is_empty() { "<key_body>" } else { &key_body }
         )));
         finding.context.push(("Threat Vector", "Persistent VyOS Configuration SSH Backdoor (Committed to config.boot, populates authorized_keys on boot)".into()));
-        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Update VyOS & Linux Root Passwords'".into()));
-        finding.context.push(("Manual CLI Command", format!("delete system login user {} authentication public-keys {}", user, key_id)));
+        finding.context.push((
+            "Remediation Action",
+            "Tab [4] Router Operations -> 'Update VyOS & Linux Root Passwords'".into(),
+        ));
+        finding.context.push((
+            "Manual CLI Command",
+            format!(
+                "delete system login user {} authentication public-keys {}",
+                user, key_id
+            ),
+        ));
         finding.recommendation = format!(
             "Unauthorized SSH public key '{}' is committed to /config/config.boot. Run 'Update VyOS & Linux Root Passwords' in Tab [4] to purge.",
             key_id
@@ -1243,7 +1460,10 @@ pub fn scan_users(ctx: &DefenderContext) {
     }
 
     // 4. Check SSH authorized_keys
-    for path in &["/home/vyos/.ssh/authorized_keys", "/root/.ssh/authorized_keys"] {
+    for path in &[
+        "/home/vyos/.ssh/authorized_keys",
+        "/root/.ssh/authorized_keys",
+    ] {
         if let Ok(keys) = fs::read_to_string(path) {
             for (line_no, line) in keys.lines().enumerate() {
                 let trimmed = line.trim();
@@ -1251,16 +1471,35 @@ pub fn scan_users(ctx: &DefenderContext) {
                     let mut finding = Finding::new(
                         Severity::High,
                         "router_users",
-                        format!("Authorized SSH Key found in {} (line {})", path, line_no + 1),
+                        format!(
+                            "Authorized SSH Key found in {} (line {})",
+                            path,
+                            line_no + 1
+                        ),
                         trimmed.to_string(),
                     );
                     finding.path = Some(PathBuf::from(path));
-                    finding.context.push(("Command Executed", format!("cat {}", path)));
-                    finding.context.push(("Relevant Output", trimmed.to_string()));
-                    finding.context.push(("Threat Vector", "Host SSH Authorized Key Persistence".into()));
-                    finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Update VyOS & Linux Root Passwords'".into()));
-                    finding.context.push(("Manual CLI Command", format!("> {} && chmod 600 {}", path, path)));
-                    finding.recommendation = "Sanitize authorized_keys in Tab [4] (Update VyOS & Linux Root Passwords).".into();
+                    finding
+                        .context
+                        .push(("Command Executed", format!("cat {}", path)));
+                    finding
+                        .context
+                        .push(("Relevant Output", trimmed.to_string()));
+                    finding.context.push((
+                        "Threat Vector",
+                        "Host SSH Authorized Key Persistence".into(),
+                    ));
+                    finding.context.push((
+                        "Remediation Action",
+                        "Tab [4] Router Operations -> 'Update VyOS & Linux Root Passwords'".into(),
+                    ));
+                    finding.context.push((
+                        "Manual CLI Command",
+                        format!("> {} && chmod 600 {}", path, path),
+                    ));
+                    finding.recommendation =
+                        "Sanitize authorized_keys in Tab [4] (Update VyOS & Linux Root Passwords)."
+                            .into();
                     ctx.emit(finding);
                 }
             }
@@ -1285,7 +1524,14 @@ pub fn scan_interfaces(ctx: &DefenderContext) {
     let iface_block = find_named_block(&content, "interfaces");
 
     // Check rogue tunnels in both flat commands and hierarchical `interfaces { <tunnel> ... }`
-    for tunnel in &["wireguard", "openvpn", "vti", "tunnel", "pseudo-ethernet", "vxlan"] {
+    for tunnel in &[
+        "wireguard",
+        "openvpn",
+        "vti",
+        "tunnel",
+        "pseudo-ethernet",
+        "vxlan",
+    ] {
         let in_flat = content.contains(&format!("interfaces {} ", tunnel));
         let in_hier = iface_block.is_some_and(|ib| {
             ib.lines().any(|l| {
@@ -1298,11 +1544,15 @@ pub fn scan_interfaces(ctx: &DefenderContext) {
             let mut finding = Finding::new(
                 Severity::Critical,
                 "router_interfaces",
-                format!("Unauthorized tunnel/VPN interface type configured: '{}'", tunnel),
+                format!(
+                    "Unauthorized tunnel/VPN interface type configured: '{}'",
+                    tunnel
+                ),
                 format!("Matched interfaces {} definition in VyOS config", tunnel),
             );
             finding.context.push(("Interface Type", tunnel.to_string()));
-            finding.recommendation = "Remove rogue tunnel interface: delete interfaces <type>.".into();
+            finding.recommendation =
+                "Remove rogue tunnel interface: delete interfaces <type>.".into();
             ctx.emit(finding);
         }
     }
@@ -1316,7 +1566,9 @@ pub fn scan_interfaces(ctx: &DefenderContext) {
             "Network Interfaces Clean: No unauthorized tunnels or VPN interfaces detected",
             format!("Expected WAN gateway from interface addressing: {}", wan_gw),
         );
-        finding.context.push(("Tunnel Check", "Clean (0 rogue tunnels)".into()));
+        finding
+            .context
+            .push(("Tunnel Check", "Clean (0 rogue tunnels)".into()));
         finding.context.push(("Derived WAN Gateway", wan_gw));
         ctx.emit(finding);
     }
@@ -1359,7 +1611,9 @@ pub fn detect_static_route(content: &str, prefix: &str) -> Option<String> {
             let ip_token: String = after_nh
                 .trim_start()
                 .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '{' && *c != ';' && *c != '\'' && *c != '"')
+                .take_while(|c| {
+                    !c.is_whitespace() && *c != '{' && *c != ';' && *c != '\'' && *c != '"'
+                })
                 .collect();
             if !ip_token.is_empty() {
                 return Some(ip_token);
@@ -1391,9 +1645,16 @@ pub fn scan_containers(ctx: &DefenderContext) {
             "VyOS container configuration block found in /config/config.boot",
             container_body.to_string(),
         );
-        finding.context.push(("Command Executed", "show configuration commands | grep container".into()));
-        finding.context.push(("Risk", "Containers on routers frequently host C2 payloads or network proxies".into()));
-        finding.recommendation = "Run 'Purge Rogue Containers' in Tab [4] Router Operations.".into();
+        finding.context.push((
+            "Command Executed",
+            "show configuration commands | grep container".into(),
+        ));
+        finding.context.push((
+            "Risk",
+            "Containers on routers frequently host C2 payloads or network proxies".into(),
+        ));
+        finding.recommendation =
+            "Run 'Purge Rogue Containers' in Tab [4] Router Operations.".into();
         ctx.emit(finding);
     }
 
@@ -1406,8 +1667,13 @@ pub fn scan_containers(ctx: &DefenderContext) {
                 "Active Podman containers running on VyOS router",
                 ps_out.clone(),
             );
-            finding.context.push(("Command Executed", "podman ps -a".into()));
-            finding.context.push(("Output", ps_out.lines().take(5).collect::<Vec<&str>>().join("\n")));
+            finding
+                .context
+                .push(("Command Executed", "podman ps -a".into()));
+            finding.context.push((
+                "Output",
+                ps_out.lines().take(5).collect::<Vec<&str>>().join("\n"),
+            ));
             finding.recommendation = "Stop and remove rogue containers: podman rm -f -a.".into();
             ctx.emit(finding);
         }
@@ -1439,7 +1705,9 @@ pub fn scan_services_config(ctx: &DefenderContext) {
 
     let insecure = &["telnet", "http", "tftp", "rsh"];
     for &svc in insecure {
-        if content.contains(&format!("service {} ", svc)) || content.contains(&format!("{} {{", svc)) {
+        if content.contains(&format!("service {} ", svc))
+            || content.contains(&format!("{} {{", svc))
+        {
             let mut finding = Finding::new(
                 Severity::Critical,
                 "router_services_config",
@@ -1459,8 +1727,12 @@ pub fn scan_services_config(ctx: &DefenderContext) {
             "Configured Services Baseline: Inspected active VyOS service nodes",
             svc_body.to_string(),
         );
-        finding.context.push(("Command Executed", "show configuration commands | grep '^set service'".into()));
-        finding.recommendation = "Review configured service nodes against approved CCDC baseline.".into();
+        finding.context.push((
+            "Command Executed",
+            "show configuration commands | grep '^set service'".into(),
+        ));
+        finding.recommendation =
+            "Review configured service nodes against approved CCDC baseline.".into();
         ctx.emit(finding);
     }
 }
@@ -1492,7 +1764,8 @@ pub fn scan_listening_sockets(ctx: &DefenderContext) {
                 l.clone(),
             );
             finding.context.push(("Socket Entry", l));
-            finding.recommendation = "Investigate listening PID and terminate unauthorized listener.".into();
+            finding.recommendation =
+                "Investigate listening PID and terminate unauthorized listener.".into();
             ctx.emit(finding);
         }
     }
@@ -1501,9 +1774,15 @@ pub fn scan_listening_sockets(ctx: &DefenderContext) {
         Severity::Info,
         "router_listening_sockets",
         "Listening Sockets Baseline captured",
-        if ss_out.is_empty() { "No active socket output".into() } else { ss_out.clone() },
+        if ss_out.is_empty() {
+            "No active socket output".into()
+        } else {
+            ss_out.clone()
+        },
     );
-    finding.context.push(("Command Executed", "ss -tulpn".into()));
+    finding
+        .context
+        .push(("Command Executed", "ss -tulpn".into()));
     ctx.emit(finding);
 }
 
@@ -1524,9 +1803,15 @@ pub fn scan_dynamic_linker(ctx: &DefenderContext) {
             content.clone(),
         );
         finding.path = Some(preload.to_path_buf());
-        finding.context.push(("Command Executed", "cat /etc/ld.so.preload".into()));
-        finding.context.push(("Risk", "ld.so.preload hijacks libc function calls across all processes".into()));
-        finding.recommendation = "Run 'Remove Linker Overrides' in Tab [4] to delete /etc/ld.so.preload.".into();
+        finding
+            .context
+            .push(("Command Executed", "cat /etc/ld.so.preload".into()));
+        finding.context.push((
+            "Risk",
+            "ld.so.preload hijacks libc function calls across all processes".into(),
+        ));
+        finding.recommendation =
+            "Run 'Remove Linker Overrides' in Tab [4] to delete /etc/ld.so.preload.".into();
         ctx.emit(finding);
     } else {
         let mut finding = Finding::new(
@@ -1545,7 +1830,11 @@ pub fn scan_dynamic_linker(ctx: &DefenderContext) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_file() && p.extension().map_or(false, |ext| ext == "service") {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
                     let content = fs::read_to_string(&p).unwrap_or_default();
                     let is_standard_unit = name.starts_with("vyos")
                         || name.starts_with("systemd")
@@ -1575,11 +1864,21 @@ pub fn scan_dynamic_linker(ctx: &DefenderContext) {
                             content.clone(),
                         );
                         finding.path = Some(p.clone());
-                        finding.context.push(("Command Executed", format!("cat /etc/systemd/system/{}", name)));
+                        finding.context.push((
+                            "Command Executed",
+                            format!("cat /etc/systemd/system/{}", name),
+                        ));
                         let preview = content.lines().take(12).collect::<Vec<_>>().join("\n");
                         finding.context.push(("Relevant Output", preview));
-                        finding.context.push(("Threat Vector", "Systemd Service Persistence (Reinstalled on boot via postconfig hook)".into()));
-                        finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into()));
+                        finding.context.push((
+                            "Threat Vector",
+                            "Systemd Service Persistence (Reinstalled on boot via postconfig hook)"
+                                .into(),
+                        ));
+                        finding.context.push((
+                            "Remediation Action",
+                            "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into(),
+                        ));
                         let svc_stem = name.strip_suffix(".service").unwrap_or(&name);
                         finding.context.push((
                             "Manual CLI Command",
@@ -1606,12 +1905,31 @@ pub fn scan_suid_files(ctx: &DefenderContext) {
 
     let mut suspicious_suid = Vec::new();
     let common_suid = &[
-        "/usr/bin/sudo", "/usr/bin/su", "/usr/bin/passwd",
-        "/usr/bin/chfn", "/usr/bin/chsh", "/usr/bin/newgrp",
-        "/usr/bin/gpasswd", "/bin/mount", "/bin/umount", "/bin/ping",
+        "/usr/bin/sudo",
+        "/usr/bin/su",
+        "/usr/bin/passwd",
+        "/usr/bin/chfn",
+        "/usr/bin/chsh",
+        "/usr/bin/newgrp",
+        "/usr/bin/gpasswd",
+        "/bin/mount",
+        "/bin/umount",
+        "/bin/ping",
     ];
 
-    if let Some(out) = run_cmd_output("find", &["/bin", "/sbin", "/usr/bin", "/usr/sbin", "-perm", "-4000", "-type", "f"]) {
+    if let Some(out) = run_cmd_output(
+        "find",
+        &[
+            "/bin",
+            "/sbin",
+            "/usr/bin",
+            "/usr/sbin",
+            "-perm",
+            "-4000",
+            "-type",
+            "f",
+        ],
+    ) {
         for line in out.lines() {
             let path = line.trim();
             if !path.is_empty() && !common_suid.contains(&path) {
@@ -1660,9 +1978,15 @@ pub fn scan_commit_history(ctx: &DefenderContext) {
         Severity::Info,
         "router_commit_history",
         "VyOS Commit History Log captured",
-        if commit_log.is_empty() { "No commit history found in runtime.".into() } else { commit_log.clone() },
+        if commit_log.is_empty() {
+            "No commit history found in runtime.".into()
+        } else {
+            commit_log.clone()
+        },
     );
-    finding.context.push(("Command Executed", "show system commit".into()));
+    finding
+        .context
+        .push(("Command Executed", "show system commit".into()));
     finding.recommendation = "Verify authors of recent configuration commits. Use Tab [4] to rollback if unauthorized changes occurred.".into();
     ctx.emit(finding);
 }
@@ -1698,51 +2022,100 @@ pub fn parse_all_dest_nat_rules(content: &str) -> Vec<ParsedDestNatRule> {
                         let mut iface = "eth0".to_string();
 
                         if let Some(p) = rule_body.find("description") {
-                            let val: String = rule_body[p + 11..].trim_start().chars().take_while(|c| *c != ';' && *c != '\n' && *c != '}').collect();
-                            desc = val.trim_matches(|c| c == '\'' || c == '"' || c == ' ').to_string();
+                            let val: String = rule_body[p + 11..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                                .collect();
+                            desc = val
+                                .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                                .to_string();
                         }
                         if let Some(trans_body) = find_named_block(rule_body, "translation") {
                             if let Some(p) = trans_body.find("address") {
-                                let val: String = trans_body[p + 7..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
-                                trans_addr = val.trim_matches(|c| c == '\'' || c == '"').to_string();
+                                let val: String = trans_body[p + 7..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                    .collect();
+                                trans_addr =
+                                    val.trim_matches(|c| c == '\'' || c == '"').to_string();
                             }
                         }
                         if let Some(dest_blk) = find_named_block(rule_body, "destination") {
                             if let Some(p) = dest_blk.find("address") {
-                                let val: String = dest_blk[p + 7..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
+                                let val: String = dest_blk[p + 7..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                    .collect();
                                 dest_addr = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                             }
                             if let Some(p) = dest_blk.find("port") {
-                                let val: String = dest_blk[p + 4..].trim_start().chars().take_while(|c| *c != ';' && *c != '\n' && *c != '}').collect();
-                                ports = val.trim_matches(|c| c == '\'' || c == '"' || c == ' ').to_string();
+                                let val: String = dest_blk[p + 4..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                                    .collect();
+                                ports = val
+                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                                    .to_string();
                             }
                         }
                         if dest_addr.is_empty() {
                             if let Some(p) = rule_body.find("destination address") {
-                                let val: String = rule_body[p + 19..].trim_start().chars().take_while(|c| *c != ';' && *c != '\n' && *c != '}').collect();
-                                dest_addr = val.trim_matches(|c| c == '\'' || c == '"' || c == ' ').to_string();
+                                let val: String = rule_body[p + 19..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                                    .collect();
+                                dest_addr = val
+                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                                    .to_string();
                             }
                         }
                         if ports.is_empty() {
                             if let Some(p) = rule_body.find("destination port") {
-                                let val: String = rule_body[p + 16..].trim_start().chars().take_while(|c| *c != ';' && *c != '\n' && *c != '}').collect();
-                                ports = val.trim_matches(|c| c == '\'' || c == '"' || c == ' ').to_string();
+                                let val: String = rule_body[p + 16..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| *c != ';' && *c != '\n' && *c != '}')
+                                    .collect();
+                                ports = val
+                                    .trim_matches(|c| c == '\'' || c == '"' || c == ' ')
+                                    .to_string();
                             }
                         }
                         if let Some(p) = rule_body.find("protocol") {
-                            let val: String = rule_body[p + 8..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
+                            let val: String = rule_body[p + 8..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                .collect();
                             proto = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                         }
                         if let Some(iface_blk) = find_named_block(rule_body, "inbound-interface") {
                             if let Some(p) = iface_blk.find("group") {
-                                let val: String = iface_blk[p + 5..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
+                                let val: String = iface_blk[p + 5..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                    .collect();
                                 iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                             } else if let Some(p) = iface_blk.find("name") {
-                                let val: String = iface_blk[p + 4..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
+                                let val: String = iface_blk[p + 4..]
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                    .collect();
                                 iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                             }
                         } else if let Some(p) = rule_body.find("inbound-interface") {
-                            let val: String = rule_body[p + 17..].trim_start().chars().take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}').collect();
+                            let val: String = rule_body[p + 17..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| !c.is_whitespace() && *c != ';' && *c != '}')
+                                .collect();
                             iface = val.trim_matches(|c| c == '\'' || c == '"').to_string();
                         }
 
@@ -1974,13 +2347,30 @@ pub fn scan_nat(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Info,
             "router_nat",
-            format!("Scored DNAT Active: {} (Rule {} {} -> {})", target.name, rule.rule_num, dest_disp, rule.translation_address),
-            format!("Discovered Rule {}: dest={}, in-int={}, proto={}, ports='{}', target={}", rule.rule_num, dest_disp, rule.inbound_interface, rule.protocol, ports_disp, rule.translation_address),
+            format!(
+                "Scored DNAT Active: {} (Rule {} {} -> {})",
+                target.name, rule.rule_num, dest_disp, rule.translation_address
+            ),
+            format!(
+                "Discovered Rule {}: dest={}, in-int={}, proto={}, ports='{}', target={}",
+                rule.rule_num,
+                dest_disp,
+                rule.inbound_interface,
+                rule.protocol,
+                ports_disp,
+                rule.translation_address
+            ),
         );
-        finding.context.push(("Target Server", target.name.to_string()));
-        finding.context.push(("Discovered Rule", rule.rule_num.to_string()));
+        finding
+            .context
+            .push(("Target Server", target.name.to_string()));
+        finding
+            .context
+            .push(("Discovered Rule", rule.rule_num.to_string()));
         finding.context.push(("Destination IP", dest_disp));
-        finding.context.push(("Translation IP", rule.translation_address.clone()));
+        finding
+            .context
+            .push(("Translation IP", rule.translation_address.clone()));
         finding.context.push(("Ports Bound", ports_disp));
         ctx.emit(finding);
     }
@@ -1990,13 +2380,26 @@ pub fn scan_nat(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::High,
             "router_nat",
-            format!("Port Drift on {}: Rule {} target {} ({})", target.name, rule.rule_num, rule.translation_address, reason),
-            format!("Expected ports: {:?}, configured: '{}'", target.expected_ports, rule.destination_ports),
+            format!(
+                "Port Drift on {}: Rule {} target {} ({})",
+                target.name, rule.rule_num, rule.translation_address, reason
+            ),
+            format!(
+                "Expected ports: {:?}, configured: '{}'",
+                target.expected_ports, rule.destination_ports
+            ),
         );
-        finding.context.push(("Target Server", target.name.to_string()));
-        finding.context.push(("Rule Number", rule.rule_num.to_string()));
-        finding.context.push(("Configured Ports", rule.destination_ports.clone()));
-        finding.recommendation = "Run 'Restore NAT Baseline on Router' in Tab [4] to restore standard ports.".into();
+        finding
+            .context
+            .push(("Target Server", target.name.to_string()));
+        finding
+            .context
+            .push(("Rule Number", rule.rule_num.to_string()));
+        finding
+            .context
+            .push(("Configured Ports", rule.destination_ports.clone()));
+        finding.recommendation =
+            "Run 'Restore NAT Baseline on Router' in Tab [4] to restore standard ports.".into();
         ctx.emit(finding);
     }
 
@@ -2006,12 +2409,24 @@ pub fn scan_nat(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::High,
             "router_nat",
-            format!("Conflicting Duplicate DNAT Rules for {}: Rules [{}] both point to target", target.name, rule_nums.join(", ")),
-            format!("Multiple rules found pointing to {}: {:?}", target.internal_ip, rule_nums),
+            format!(
+                "Conflicting Duplicate DNAT Rules for {}: Rules [{}] both point to target",
+                target.name,
+                rule_nums.join(", ")
+            ),
+            format!(
+                "Multiple rules found pointing to {}: {:?}",
+                target.internal_ip, rule_nums
+            ),
         );
-        finding.context.push(("Target Server", target.name.to_string()));
-        finding.context.push(("Conflicting Rules", rule_nums.join(", ")));
-        finding.recommendation = "Run 'Restore NAT Baseline on Router' in Tab [4] to wipe duplicate rules.".into();
+        finding
+            .context
+            .push(("Target Server", target.name.to_string()));
+        finding
+            .context
+            .push(("Conflicting Rules", rule_nums.join(", ")));
+        finding.recommendation =
+            "Run 'Restore NAT Baseline on Router' in Tab [4] to wipe duplicate rules.".into();
         ctx.emit(finding);
     }
 
@@ -2020,12 +2435,24 @@ pub fn scan_nat(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Critical,
             "router_nat",
-            format!("Missing Scored DNAT: {} ({} has no inbound translation rule!)", target.name, target.internal_ip),
-            format!("Scored service '{}' is completely unreachable from WAN upstream.", target.name),
+            format!(
+                "Missing Scored DNAT: {} ({} has no inbound translation rule!)",
+                target.name, target.internal_ip
+            ),
+            format!(
+                "Scored service '{}' is completely unreachable from WAN upstream.",
+                target.name
+            ),
         );
-        finding.context.push(("Missing Target", target.name.to_string()));
-        finding.context.push(("Expected IP", target.internal_ip.to_string()));
-        finding.recommendation = "Navigate to Tab [4] Router Operations and run 'Restore NAT Baseline on Router'.".into();
+        finding
+            .context
+            .push(("Missing Target", target.name.to_string()));
+        finding
+            .context
+            .push(("Expected IP", target.internal_ip.to_string()));
+        finding.recommendation =
+            "Navigate to Tab [4] Router Operations and run 'Restore NAT Baseline on Router'."
+                .into();
         ctx.emit(finding);
     }
 
@@ -2034,12 +2461,24 @@ pub fn scan_nat(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Critical,
             "router_nat",
-            format!("Rogue Destination NAT Rule Detected: Rule {} -> {}:{}", rogue.rule_num, rogue.translation_address, rogue.destination_ports),
-            format!("Rule {} translates to non-competition target '{}'", rogue.rule_num, rogue.translation_address),
+            format!(
+                "Rogue Destination NAT Rule Detected: Rule {} -> {}:{}",
+                rogue.rule_num, rogue.translation_address, rogue.destination_ports
+            ),
+            format!(
+                "Rule {} translates to non-competition target '{}'",
+                rogue.rule_num, rogue.translation_address
+            ),
         );
-        finding.context.push(("Rogue Rule", rogue.rule_num.to_string()));
-        finding.context.push(("Target IP", rogue.translation_address.clone()));
-        finding.recommendation = "Delete rogue destination NAT rule immediately: delete nat destination rule <num>.".into();
+        finding
+            .context
+            .push(("Rogue Rule", rogue.rule_num.to_string()));
+        finding
+            .context
+            .push(("Target IP", rogue.translation_address.clone()));
+        finding.recommendation =
+            "Delete rogue destination NAT rule immediately: delete nat destination rule <num>."
+                .into();
         ctx.emit(finding);
     }
 
@@ -2051,8 +2490,11 @@ pub fn scan_nat(ctx: &DefenderContext) {
             "Outbound PAT (Masquerade) is ENABLED on eth0: LAN hosts can egress to WAN",
             "CCDC Best Practice: Keep outbound PAT disabled to deny reverse shells unless explicitly needed.",
         );
-        finding.context.push(("Status", "Outbound PAT Active".into()));
-        finding.recommendation = "Disable outbound PAT via Tab [4] Restore NAT Baseline (default).".into();
+        finding
+            .context
+            .push(("Status", "Outbound PAT Active".into()));
+        finding.recommendation =
+            "Disable outbound PAT via Tab [4] Restore NAT Baseline (default).".into();
         ctx.emit(finding);
     } else {
         let mut finding = Finding::new(
@@ -2061,7 +2503,9 @@ pub fn scan_nat(ctx: &DefenderContext) {
             "Outbound PAT is DISABLED: Anti-reverse-shell egress protection active",
             "Workstations cannot establish direct outbound WAN connections.",
         );
-        finding.context.push(("Status", "Egress Protection Active".into()));
+        finding
+            .context
+            .push(("Status", "Egress Protection Active".into()));
         ctx.emit(finding);
     }
 }
@@ -2071,25 +2515,91 @@ pub fn scan_nat(ctx: &DefenderContext) {
 // ==============================================================================
 /// Approved baseline of standard VyOS router daemons and services.
 pub const ROUTER_WHITELIST: &[&str] = &[
-    "vyos-router", "vyos-configd", "vyos-hostkey", "vyos-telegraf",
-    "frr", "zebra", "bgpd", "ospfd", "ospf6d", "ripd", "ripngd", "staticd",
-    "bfdd", "isisd", "fabricd", "vrrpd", "pimd", "pim6d", "eigrpd",
-    "nftables", "conntrackd", "keepalived", "lldpd",
-    "isc-dhcp-server", "dhcpd", "kea-dhcp4", "kea-dhcp6", "dhclient", "dhcpcd",
-    "pdns-recursor", "dnsmasq", "ddclient",
-    "snmpd", "chrony", "chronyd", "ntp", "ntpd", "rsyslog", "syslog",
-    "systemd-journald", "systemd-udevd", "udev", "kmod", "irqbalance",
-    "haveged", "rngd", "open-vm-tools", "vmtoolsd", "qemu-guest-agent",
-    "ssh", "sshd", "getty", "serial-getty", "autovt", "console-getty",
+    "vyos-router",
+    "vyos-configd",
+    "vyos-hostkey",
+    "vyos-telegraf",
+    "frr",
+    "zebra",
+    "bgpd",
+    "ospfd",
+    "ospf6d",
+    "ripd",
+    "ripngd",
+    "staticd",
+    "bfdd",
+    "isisd",
+    "fabricd",
+    "vrrpd",
+    "pimd",
+    "pim6d",
+    "eigrpd",
+    "nftables",
+    "conntrackd",
+    "keepalived",
+    "lldpd",
+    "isc-dhcp-server",
+    "dhcpd",
+    "kea-dhcp4",
+    "kea-dhcp6",
+    "dhclient",
+    "dhcpcd",
+    "pdns-recursor",
+    "dnsmasq",
+    "ddclient",
+    "snmpd",
+    "chrony",
+    "chronyd",
+    "ntp",
+    "ntpd",
+    "rsyslog",
+    "syslog",
+    "systemd-journald",
+    "systemd-udevd",
+    "udev",
+    "kmod",
+    "irqbalance",
+    "haveged",
+    "rngd",
+    "open-vm-tools",
+    "vmtoolsd",
+    "qemu-guest-agent",
+    "ssh",
+    "sshd",
+    "getty",
+    "serial-getty",
+    "autovt",
+    "console-getty",
 ];
 
 /// Blacklist of prohibited or high-risk services on a dedicated router.
 pub const ROUTER_BLACKLIST: &[&str] = &[
-    "telnet", "telnetd", "tftp", "tftpd-hpa", "rsh", "rlogin", "rexec",
-    "apache2", "nginx", "httpd", "vyos-http-api", "lighttpd",
-    "mysql", "mariadb", "postgresql", "mongod", "redis", "redis-server",
-    "cups", "cups-browsed", "avahi-daemon", "bluetooth",
-    "smbd", "nmbd", "nfs-server", "rpcbind",
+    "telnet",
+    "telnetd",
+    "tftp",
+    "tftpd-hpa",
+    "rsh",
+    "rlogin",
+    "rexec",
+    "apache2",
+    "nginx",
+    "httpd",
+    "vyos-http-api",
+    "lighttpd",
+    "mysql",
+    "mariadb",
+    "postgresql",
+    "mongod",
+    "redis",
+    "redis-server",
+    "cups",
+    "cups-browsed",
+    "avahi-daemon",
+    "bluetooth",
+    "smbd",
+    "nmbd",
+    "nfs-server",
+    "rpcbind",
 ];
 
 /// Module 14: Audits running systemd units against the curated VyOS whitelist.
@@ -2097,7 +2607,16 @@ pub fn scan_services_whitelist(ctx: &DefenderContext) {
     ctx.progress("[*] Module 14: Auditing Running Systemd Units against ROUTER_ALLOW Whitelist...");
 
     let mut running_services = Vec::new();
-    if let Some(out) = run_cmd_output("systemctl", &["list-units", "--type=service", "--state=running", "--no-pager", "--no-legend"]) {
+    if let Some(out) = run_cmd_output(
+        "systemctl",
+        &[
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--no-pager",
+            "--no-legend",
+        ],
+    ) {
         for line in out.lines() {
             if let Some(unit) = line.split_whitespace().next() {
                 let name = unit.strip_suffix(".service").unwrap_or(unit);
@@ -2116,13 +2635,27 @@ pub fn scan_services_whitelist(ctx: &DefenderContext) {
                 format!("BLACK-LISTED SERVICE RUNNING: '{}'", svc),
                 format!("Service '{}' is on the critical router blacklist.", svc),
             );
-            finding.context.push(("Command Executed", "systemctl list-units --type=service --state=running".into()));
-            finding.context.push(("Relevant Output", format!("{} running [BLACKLISTED]", svc)));
+            finding.context.push((
+                "Command Executed",
+                "systemctl list-units --type=service --state=running".into(),
+            ));
+            finding
+                .context
+                .push(("Relevant Output", format!("{} running [BLACKLISTED]", svc)));
             finding.context.push(("Service Name", svc.clone()));
-            finding.context.push(("Policy", "Critical Blacklist".into()));
-            finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into()));
-            finding.context.push(("Manual CLI Command", format!("systemctl stop {} && systemctl mask {}", svc, svc)));
-            finding.recommendation = "Stop and mask immediately: systemctl stop <svc> && systemctl mask <svc>.".into();
+            finding
+                .context
+                .push(("Policy", "Critical Blacklist".into()));
+            finding.context.push((
+                "Remediation Action",
+                "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into(),
+            ));
+            finding.context.push((
+                "Manual CLI Command",
+                format!("systemctl stop {} && systemctl mask {}", svc, svc),
+            ));
+            finding.recommendation =
+                "Stop and mask immediately: systemctl stop <svc> && systemctl mask <svc>.".into();
             ctx.emit(finding);
         } else if !ROUTER_WHITELIST.contains(&svc.as_str()) {
             rogue_found = true;
@@ -2130,15 +2663,31 @@ pub fn scan_services_whitelist(ctx: &DefenderContext) {
                 Severity::High,
                 "router_services_whitelist",
                 format!("Unapproved service running on router: '{}'", svc),
-                format!("Service '{}' is not recognized in ROUTER_ALLOW whitelist.", svc),
+                format!(
+                    "Service '{}' is not recognized in ROUTER_ALLOW whitelist.",
+                    svc
+                ),
             );
-            finding.context.push(("Command Executed", "systemctl list-units --type=service --state=running".into()));
-            finding.context.push(("Relevant Output", format!("{} running [NOT IN ROUTER_ALLOW]", svc)));
+            finding.context.push((
+                "Command Executed",
+                "systemctl list-units --type=service --state=running".into(),
+            ));
+            finding.context.push((
+                "Relevant Output",
+                format!("{} running [NOT IN ROUTER_ALLOW]", svc),
+            ));
             finding.context.push(("Service Name", svc.clone()));
             finding.context.push(("Policy", "Unapproved Daemon".into()));
-            finding.context.push(("Remediation Action", "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into()));
-            finding.context.push(("Manual CLI Command", format!("systemctl stop {} && systemctl disable {}", svc, svc)));
-            finding.recommendation = "Navigate to Tab [4] and run 'Disable Unnecessary Services'.".into();
+            finding.context.push((
+                "Remediation Action",
+                "Tab [4] Router Operations -> 'Disable Unnecessary Services'".into(),
+            ));
+            finding.context.push((
+                "Manual CLI Command",
+                format!("systemctl stop {} && systemctl disable {}", svc, svc),
+            ));
+            finding.recommendation =
+                "Navigate to Tab [4] and run 'Disable Unnecessary Services'.".into();
             ctx.emit(finding);
         }
     }
@@ -2147,7 +2696,10 @@ pub fn scan_services_whitelist(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Info,
             "router_services_whitelist",
-            format!("Services Whitelist Clean: {} running services verified against ROUTER_ALLOW", running_services.len()),
+            format!(
+                "Services Whitelist Clean: {} running services verified against ROUTER_ALLOW",
+                running_services.len()
+            ),
             "All active services are approved routing daemons.",
         );
         finding.context.push(("Status", "Clean".into()));
@@ -2162,7 +2714,9 @@ pub fn scan_services_whitelist(ctx: &DefenderContext) {
 /// Derives the expected upstream Core Gateway IP (`172.31.{OCTET}.1`) from configured WAN interface addressing.
 pub fn derive_expected_wan_gateway(content: &str) -> Option<String> {
     let iface_scope = find_named_block(content, "interfaces").unwrap_or(content);
-    for token in iface_scope.split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';' | '\'' | '"')) {
+    for token in
+        iface_scope.split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | ';' | '\'' | '"'))
+    {
         let ip = token.split('/').next().unwrap_or("");
         let parts: Vec<&str> = ip.split('.').collect();
         if parts.len() == 4
@@ -2247,7 +2801,9 @@ pub fn parse_protocols_and_routes(content: &str) -> (Vec<String>, Vec<ParsedStat
                 idx += 1;
                 continue;
             }
-            if depth == 0 && (c == '#' || (c == '/' && idx + 1 < chars.len() && chars[idx + 1] == '/')) {
+            if depth == 0
+                && (c == '#' || (c == '/' && idx + 1 < chars.len() && chars[idx + 1] == '/'))
+            {
                 in_comment = true;
                 token.clear();
                 idx += 1;
@@ -2300,7 +2856,8 @@ pub fn parse_protocols_and_routes(content: &str) -> (Vec<String>, Vec<ParsedStat
                 if let Some(brace_rel) = after_prefix.find('{') {
                     let open_brace = pos + 6 + leading_ws + prefix.len() + brace_rel;
                     if let Some(route_body) = extract_braced_block(static_body, open_brace) {
-                        let is_blackhole = route_body.contains("blackhole") || route_body.contains("reject");
+                        let is_blackhole =
+                            route_body.contains("blackhole") || route_body.contains("reject");
                         let nh = route_body.find("next-hop").and_then(|nh_idx| {
                             let ip_tok: String = route_body[nh_idx + 8..]
                                 .trim_start()
@@ -2337,10 +2894,7 @@ pub fn audit_protocols_and_routes(
     let (protocols, routes) = parse_protocols_and_routes(content);
     let expected_wan_gw = derive_expected_wan_gateway(content);
 
-    let rogue_protocols: Vec<String> = protocols
-        .into_iter()
-        .filter(|p| p != "static")
-        .collect();
+    let rogue_protocols: Vec<String> = protocols.into_iter().filter(|p| p != "static").collect();
 
     let mut default_route_nh: Option<String> = None;
     let mut dmz_transit_nh: Option<String> = None;
@@ -2407,12 +2961,16 @@ pub fn audit_protocols_and_routes(
                 || tokens[0].starts_with("172.20.240.")
                 || tokens[0].starts_with("172.25.")
             {
-                kernel_drift.push(format!("Suspicious runtime kernel route: '{}'", line.trim()));
+                kernel_drift.push(format!(
+                    "Suspicious runtime kernel route: '{}'",
+                    line.trim()
+                ));
             }
         }
 
         match &live_default_nh {
-            None => kernel_drift.push("Missing default route in live kernel FIB (`ip -4 route show`)".into()),
+            None => kernel_drift
+                .push("Missing default route in live kernel FIB (`ip -4 route show`)".into()),
             Some(live_gw) => {
                 if let Some(ref exp) = expected_wan_gw
                     && live_gw != exp
@@ -2433,7 +2991,8 @@ pub fn audit_protocols_and_routes(
         }
 
         match &live_dmz_nh {
-            None => kernel_drift.push("Missing 172.20.240.0/24 DMZ transit route in live kernel FIB".into()),
+            None => kernel_drift
+                .push("Missing 172.20.240.0/24 DMZ transit route in live kernel FIB".into()),
             Some(live_nh) => {
                 if live_nh != "172.16.0.1" {
                     kernel_drift.push(format!(
@@ -2474,7 +3033,10 @@ pub fn scan_protocols(ctx: &DefenderContext) {
         && let Some(gw) = derive_expected_wan_gateway(&addr_out)
     {
         let wan_octet = gw.split('.').nth(2).unwrap_or("40");
-        content.push_str(&format!("\ninterfaces {{ ethernet eth0 {{ address 172.31.{}.2/29 }} }}\n", wan_octet));
+        content.push_str(&format!(
+            "\ninterfaces {{ ethernet eth0 {{ address 172.31.{}.2/29 }} }}\n",
+            wan_octet
+        ));
     }
 
     let outcome = audit_protocols_and_routes(&content, live_kernel.as_deref());
@@ -2484,11 +3046,20 @@ pub fn scan_protocols(ctx: &DefenderContext) {
         let mut finding = Finding::new(
             Severity::Critical,
             "router_protocols",
-            format!("Unauthorized Routing Protocol Enabled: 'protocols {}'", proto),
-            format!("VyOS CCDC baseline permits only 'protocols static'; found active '{}' stanza.", proto),
+            format!(
+                "Unauthorized Routing Protocol Enabled: 'protocols {}'",
+                proto
+            ),
+            format!(
+                "VyOS CCDC baseline permits only 'protocols static'; found active '{}' stanza.",
+                proto
+            ),
         );
         finding.context.push(("Protocol", proto.clone()));
-        finding.recommendation = format!("Remove rogue protocol in VyOS: delete protocols {} && commit && save.", proto);
+        finding.recommendation = format!(
+            "Remove rogue protocol in VyOS: delete protocols {} && commit && save.",
+            proto
+        );
         ctx.emit(finding);
     }
 
@@ -2512,13 +3083,26 @@ pub fn scan_protocols(ctx: &DefenderContext) {
             let mut finding = Finding::new(
                 Severity::Critical,
                 "router_protocols",
-                format!("Default Route Gateway Drift: 0.0.0.0/0 -> {} (expected {})", actual_gw, expected_gw),
-                format!("Default route next-hop '{}' does not match Team Core Gateway '{}'.", actual_gw, expected_gw),
+                format!(
+                    "Default Route Gateway Drift: 0.0.0.0/0 -> {} (expected {})",
+                    actual_gw, expected_gw
+                ),
+                format!(
+                    "Default route next-hop '{}' does not match Team Core Gateway '{}'.",
+                    actual_gw, expected_gw
+                ),
             );
             finding.context.push(("Route", "0.0.0.0/0".into()));
-            finding.context.push(("Configured Next-Hop", actual_gw.clone()));
-            finding.context.push(("Expected Next-Hop", expected_gw.clone()));
-            finding.recommendation = format!("Run Tab [4] route restore or set protocols static route 0.0.0.0/0 next-hop {}.", expected_gw);
+            finding
+                .context
+                .push(("Configured Next-Hop", actual_gw.clone()));
+            finding
+                .context
+                .push(("Expected Next-Hop", expected_gw.clone()));
+            finding.recommendation = format!(
+                "Run Tab [4] route restore or set protocols static route 0.0.0.0/0 next-hop {}.",
+                expected_gw
+            );
             ctx.emit(finding);
         }
         (Some(actual_gw), _) => {
@@ -2544,7 +3128,9 @@ pub fn scan_protocols(ctx: &DefenderContext) {
                 "Traffic to scored DMZ servers cannot route across Palo Alto Outside (172.16.0.1).",
             );
             finding.context.push(("Route", "172.20.240.0/24".into()));
-            finding.context.push(("Expected Next-Hop", "172.16.0.1".into()));
+            finding
+                .context
+                .push(("Expected Next-Hop", "172.16.0.1".into()));
             finding.recommendation = "Run Tab [4] route restore or set protocols static route 172.20.240.0/24 next-hop 172.16.0.1.".into();
             ctx.emit(finding);
         }
@@ -2552,12 +3138,22 @@ pub fn scan_protocols(ctx: &DefenderContext) {
             let mut finding = Finding::new(
                 Severity::High,
                 "router_protocols",
-                format!("DMZ Transit Route Drift: 172.20.240.0/24 -> {} (expected 172.16.0.1)", actual_nh),
-                format!("Configured next-hop '{}' does not point to Palo Alto Outside (172.16.0.1).", actual_nh),
+                format!(
+                    "DMZ Transit Route Drift: 172.20.240.0/24 -> {} (expected 172.16.0.1)",
+                    actual_nh
+                ),
+                format!(
+                    "Configured next-hop '{}' does not point to Palo Alto Outside (172.16.0.1).",
+                    actual_nh
+                ),
             );
             finding.context.push(("Route", "172.20.240.0/24".into()));
-            finding.context.push(("Configured Next-Hop", actual_nh.clone()));
-            finding.context.push(("Expected Next-Hop", "172.16.0.1".into()));
+            finding
+                .context
+                .push(("Configured Next-Hop", actual_nh.clone()));
+            finding
+                .context
+                .push(("Expected Next-Hop", "172.16.0.1".into()));
             finding.recommendation = "Run Tab [4] route restore or set protocols static route 172.20.240.0/24 next-hop 172.16.0.1.".into();
             ctx.emit(finding);
         }
@@ -2565,7 +3161,10 @@ pub fn scan_protocols(ctx: &DefenderContext) {
             let mut finding = Finding::new(
                 Severity::Info,
                 "router_protocols",
-                format!("Servers DMZ Transit Route Valid: 172.20.240.0/24 via {}", actual_nh),
+                format!(
+                    "Servers DMZ Transit Route Valid: 172.20.240.0/24 via {}",
+                    actual_nh
+                ),
                 "Firewall next-hop matches Palo Alto Outside baseline (172.16.0.1).",
             );
             finding.context.push(("Route", "172.20.240.0/24".into()));
@@ -2581,21 +3180,36 @@ pub fn scan_protocols(ctx: &DefenderContext) {
             || extra.prefix == "128.0.0.0/1"
             || extra.prefix.starts_with("172.20.240.")
             || extra.prefix.starts_with("172.25.");
-        let sev = if is_hijack { Severity::Critical } else { Severity::High };
+        let sev = if is_hijack {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
         let target_desc = if extra.is_blackhole {
             "blackhole/reject".to_string()
         } else {
-            extra.next_hop.clone().unwrap_or_else(|| "interface/unknown".into())
+            extra
+                .next_hop
+                .clone()
+                .unwrap_or_else(|| "interface/unknown".into())
         };
         let mut finding = Finding::new(
             sev,
             "router_protocols",
-            format!("Unexpected Static Route Drift: {} -> {}", extra.prefix, target_desc),
+            format!(
+                "Unexpected Static Route Drift: {} -> {}",
+                extra.prefix, target_desc
+            ),
             "Static route is outside the CCDC baseline ({0.0.0.0/0, 172.20.240.0/24}) and may hijack or blackhole traffic.",
         );
-        finding.context.push(("Unexpected Prefix", extra.prefix.clone()));
+        finding
+            .context
+            .push(("Unexpected Prefix", extra.prefix.clone()));
         finding.context.push(("Target", target_desc));
-        finding.recommendation = format!("Verify and remove rogue route: delete protocols static route {}.", extra.prefix);
+        finding.recommendation = format!(
+            "Verify and remove rogue route: delete protocols static route {}.",
+            extra.prefix
+        );
         ctx.emit(finding);
     }
 
@@ -2608,7 +3222,9 @@ pub fn scan_protocols(ctx: &DefenderContext) {
             "Runtime kernel routing table (`ip -4 route show`) differs from VyOS baseline.",
         );
         finding.context.push(("Source", "ip -4 route show".into()));
-        finding.recommendation = "Investigate unauthorized `ip route` manipulation and restore routes via Tab [4].".into();
+        finding.recommendation =
+            "Investigate unauthorized `ip route` manipulation and restore routes via Tab [4]."
+                .into();
         ctx.emit(finding);
     }
 

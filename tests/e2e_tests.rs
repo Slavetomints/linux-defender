@@ -15,7 +15,9 @@ use std::process::Command;
 
 use linux_defender::backups::router::ROUTER_PATHS;
 use linux_defender::core::box_type::BoxType;
-use linux_defender::system_hardening::services::{allow_list, is_allowed, is_router_allowed, ROUTER_ALLOW};
+use linux_defender::system_hardening::services::{
+    ROUTER_ALLOW, allow_list, is_allowed, is_router_allowed,
+};
 use linux_defender::system_hardening::user_perms::ESSENTIAL_USERS;
 use linux_defender::tui::app::Tab;
 
@@ -120,7 +122,13 @@ fn test_t1_f2_01_pane_focus_operations_default() {
 #[test]
 fn test_t1_f2_02_pane_focus_toggle_transition() {
     // Tab key toggles between Operations and Log pane
-    let toggle = |current: &str| if current == "Operations" { "Log" } else { "Operations" };
+    let toggle = |current: &str| {
+        if current == "Operations" {
+            "Log"
+        } else {
+            "Operations"
+        }
+    };
     assert_eq!(toggle("Operations"), "Log");
     assert_eq!(toggle("Log"), "Operations");
 }
@@ -173,7 +181,12 @@ fn test_t1_f3_02_non_router_scan_digit_is_three() {
 
 #[test]
 fn test_t1_f3_03_scan_digit_web_mail_splunk_general() {
-    for bt in [BoxType::Web, BoxType::Mail, BoxType::Splunk, BoxType::General] {
+    for bt in [
+        BoxType::Web,
+        BoxType::Mail,
+        BoxType::Splunk,
+        BoxType::General,
+    ] {
         let tabs = Tab::for_box_type(bt);
         assert_eq!(tabs.iter().position(|&t| t == Tab::Scan), Some(2));
     }
@@ -334,7 +347,8 @@ fn test_t1_f6_05_safe_args_masks_vyos_and_root_passwords() {
 
 #[test]
 fn test_t1_f7_01_dnat_default_target_is_private() {
-    let (code, stdout, _) = run_vyos_script(&["--dry-run", "--harden", "--team", "1", "--pass", "testpass"]);
+    let (code, stdout, _) =
+        run_vyos_script(&["--dry-run", "--harden", "--team", "1", "--pass", "testpass"]);
     assert_eq!(code, 0);
     // Verifies successful derivation and execution without error
 }
@@ -762,7 +776,13 @@ fn test_t2_f2_04_log_scroll_clamp_max() {
 
 #[test]
 fn test_t2_f2_05_pane_focus_idempotent_toggle() {
-    let toggle = |s: &str| if s == "Operations" { "Log" } else { "Operations" };
+    let toggle = |s: &str| {
+        if s == "Operations" {
+            "Log"
+        } else {
+            "Operations"
+        }
+    };
     let start = "Operations";
     assert_eq!(toggle(toggle(start)), start);
 }
@@ -808,7 +828,13 @@ fn test_t2_f4_01_collision_rpm_and_config_boot() {
     // When both exist, router marker config.boot takes strict precedence
     let has_rpm = true;
     let has_boot = true;
-    let chosen = if has_boot { "Dpkg" } else if has_rpm { "Rpm" } else { "Unknown" };
+    let chosen = if has_boot {
+        "Dpkg"
+    } else if has_rpm {
+        "Rpm"
+    } else {
+        "Unknown"
+    };
     assert_eq!(chosen, "Dpkg");
 }
 
@@ -817,7 +843,15 @@ fn test_t2_f4_02_complete_absence_unknown_package_manager() {
     let has_boot = false;
     let has_rpm = false;
     let has_dpkg = false;
-    let chosen = if has_boot { "Dpkg" } else if has_rpm { "Rpm" } else if has_dpkg { "Dpkg" } else { "Unknown" };
+    let chosen = if has_boot {
+        "Dpkg"
+    } else if has_rpm {
+        "Rpm"
+    } else if has_dpkg {
+        "Dpkg"
+    } else {
+        "Unknown"
+    };
     assert_eq!(chosen, "Unknown");
 }
 
@@ -838,7 +872,11 @@ fn test_t2_f4_04_missing_dpkg_binary_fallback() {
 #[test]
 fn test_t2_f4_05_corrupted_dpkg_verify_output_handling() {
     // Corrupted lines are skipped gracefully
-    let lines = ["??5?????? c /etc/pam.d/common-auth", "invalid junk line", "missing checksum"];
+    let lines = [
+        "??5?????? c /etc/pam.d/common-auth",
+        "invalid junk line",
+        "missing checksum",
+    ];
     let parsed: Vec<&str> = lines.iter().filter(|l| l.contains('/')).copied().collect();
     assert_eq!(parsed.len(), 1);
 }
@@ -962,7 +1000,13 @@ fn test_t2_f7_04_missing_team_arg_rejected() {
 
 #[test]
 fn test_t2_f7_05_dnat_all_5_scored_ips_distinct() {
-    let ips = ["172.20.240.10", "172.20.240.15", "172.20.240.20", "172.20.240.100", "172.20.240.120"];
+    let ips = [
+        "172.20.240.10",
+        "172.20.240.15",
+        "172.20.240.20",
+        "172.20.240.100",
+        "172.20.240.120",
+    ];
     let set: HashSet<&str> = ips.iter().copied().collect();
     assert_eq!(set.len(), 5);
 }
@@ -979,7 +1023,13 @@ fn test_t2_f8_01_pat_consecutive_runs_idempotent() {
 
 #[test]
 fn test_t2_f8_02_pat_dry_run_safety() {
-    let (code, _, _) = run_vyos_script(&["--dry-run", "--restore-nat", "--team", "1", "--enable-outbound-pat"]);
+    let (code, _, _) = run_vyos_script(&[
+        "--dry-run",
+        "--restore-nat",
+        "--team",
+        "1",
+        "--enable-outbound-pat",
+    ]);
     assert_eq!(code, 0);
 }
 
@@ -1259,7 +1309,8 @@ fn test_t3_02_f4_f9_dpkg_force_service_whitelist() {
 fn test_t3_03_f7_f5_dnat_subnet_from_startup_team() {
     // Startup team number 0 calculates 172.25.20.0/24; team 15 calculates 172.25.35.0/24
     let team = 15u8;
-    let (code, stdout, _) = run_vyos_script(&["--dry-run", "--restore-nat", "--team", &team.to_string()]);
+    let (code, stdout, _) =
+        run_vyos_script(&["--dry-run", "--restore-nat", "--team", &team.to_string()]);
     assert_eq!(code, 0);
     assert!(stdout.contains("172.25.35.0/24"));
     assert!(stdout.contains("172.31.35.2/29"));
@@ -1269,7 +1320,13 @@ fn test_t3_03_f7_f5_dnat_subnet_from_startup_team() {
 fn test_t3_04_f8_f1_pat_toggle_in_tab2_unified_layout() {
     // PAT toggle in Router tab invokes script with or without --enable-outbound-pat
     let (code_disabled, _, _) = run_vyos_script(&["--dry-run", "--restore-nat", "--team", "1"]);
-    let (code_enabled, _, _) = run_vyos_script(&["--dry-run", "--restore-nat", "--team", "1", "--enable-outbound-pat"]);
+    let (code_enabled, _, _) = run_vyos_script(&[
+        "--dry-run",
+        "--restore-nat",
+        "--team",
+        "1",
+        "--enable-outbound-pat",
+    ]);
     assert_eq!(code_disabled, 0);
     assert_eq!(code_enabled, 0);
 }
@@ -1293,10 +1350,21 @@ fn test_t3_05_f9_f6_essential_users_dual_password_rotation() {
 #[test]
 fn test_t3_06_f7_f12_vyos_dnat_palo_alto_private_ip_alignment() {
     // Scored private IPs in VyOS DNAT must match Palo Alto address objects
-    let vyos_private_targets = ["172.20.240.10", "172.20.240.15", "172.20.240.20", "172.20.240.100", "172.20.240.120"];
-    let pa_clean_xml = fs::read_to_string(repo_root().join("tests/fixtures/palo_alto/clean_running_config.xml")).unwrap();
+    let vyos_private_targets = [
+        "172.20.240.10",
+        "172.20.240.15",
+        "172.20.240.20",
+        "172.20.240.100",
+        "172.20.240.120",
+    ];
+    let pa_clean_xml =
+        fs::read_to_string(repo_root().join("tests/fixtures/palo_alto/clean_running_config.xml"))
+            .unwrap();
     for ip in vyos_private_targets {
-        assert!(pa_clean_xml.contains(ip), "Missing target IP in Palo Alto XML: {ip}");
+        assert!(
+            pa_clean_xml.contains(ip),
+            "Missing target IP in Palo Alto XML: {ip}"
+        );
     }
 }
 
@@ -1390,7 +1458,13 @@ fn test_t4_scenario_1_ccdc_router_hardening_day1() {
 fn test_t4_scenario_2_team_practice_and_ip_customization() {
     // Scenario 2: Practice session for Team 0.
     // Verifies: Team 0 WAN 172.31.40.2/29, pool 172.25.40.0/24, PAT enabled temporarily then restored.
-    let (c1, s1, _) = run_vyos_script(&["--dry-run", "--restore-nat", "--team", "0", "--enable-outbound-pat"]);
+    let (c1, s1, _) = run_vyos_script(&[
+        "--dry-run",
+        "--restore-nat",
+        "--team",
+        "0",
+        "--enable-outbound-pat",
+    ]);
     assert_eq!(c1, 0);
     assert!(s1.contains("172.31.40.2/29"));
 

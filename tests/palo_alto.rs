@@ -573,10 +573,10 @@ fn test_cli_args_parsing() {
 #[test]
 fn test_recreated_baseline_known_good_is_clean() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let baseline_path = PathBuf::from(manifest_dir)
-        .join("tests/fixtures/palo_alto/baseline_known_good.xml");
-    let content = std::fs::read_to_string(&baseline_path)
-        .expect("Failed to read baseline_known_good.xml");
+    let baseline_path =
+        PathBuf::from(manifest_dir).join("tests/fixtures/palo_alto/baseline_known_good.xml");
+    let content =
+        std::fs::read_to_string(&baseline_path).expect("Failed to read baseline_known_good.xml");
     let root = XmlNode::parse(&content).expect("Failed to parse baseline_known_good.xml");
 
     let findings = audit_config(&root, None);
@@ -795,7 +795,9 @@ fn test_aud_iface_inventory_and_mgmt_exposure() {
         rendered.contains("# --- Phase 5: Hardening & Exposure Reduction ---"),
         "Management profile remediation must be in Phase 5"
     );
-    assert!(rendered.contains("set network interface ethernet ethernet1/2 layer3 interface-management-profile none"));
+    assert!(rendered.contains(
+        "set network interface ethernet ethernet1/2 layer3 interface-management-profile none"
+    ));
 }
 
 #[test]
@@ -838,8 +840,15 @@ fn test_aud_iface_no_zone_and_extra_non_baseline() {
         .find(|f| f.check_id == "AUD-IFACE-EXTRA" && f.target == "ethernet1/1")
         .expect("Should flag non-baseline ethernet1/1");
     assert_eq!(extra.severity, Severity::Medium);
-    assert!(extra.message.contains("Non-baseline interface 'ethernet1/1'"));
-    assert!(extra.remediation.is_empty(), "Extra interface flagged without fix");
+    assert!(
+        extra
+            .message
+            .contains("Non-baseline interface 'ethernet1/1'")
+    );
+    assert!(
+        extra.remediation.is_empty(),
+        "Extra interface flagged without fix"
+    );
 
     // ethernet1/3 is unzoned (not listed in zone)
     let no_zone = findings
@@ -901,6 +910,10 @@ fn test_aud_zone_mismatch_detection() {
         .expect("Should detect rule referencing undefined zone");
     assert_eq!(mismatch.severity, Severity::High);
     assert_eq!(mismatch.target, "AllowGhostZone:PhantomZone");
-    assert!(mismatch.message.contains("references undefined zone 'PhantomZone'"));
+    assert!(
+        mismatch
+            .message
+            .contains("references undefined zone 'PhantomZone'")
+    );
     assert!(mismatch.remediation.is_empty());
 }

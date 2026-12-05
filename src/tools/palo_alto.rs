@@ -896,8 +896,12 @@ impl PaloAltoFinding {
         };
 
         let drift_reason = match self.check_id {
-            "AUD-DEST-PUB" => "Incoming packets translated to private IP by upstream VyOS will hit DENYINBOUND on firewall",
-            "AUD-RED-NAT" => "Static NAT rule duplicates upstream VyOS DNAT, causing routing and state desync",
+            "AUD-DEST-PUB" => {
+                "Incoming packets translated to private IP by upstream VyOS will hit DENYINBOUND on firewall"
+            }
+            "AUD-RED-NAT" => {
+                "Static NAT rule duplicates upstream VyOS DNAT, causing routing and state desync"
+            }
             "AUD-DIS-RULE" => "Scored service security rule administratively disabled",
             "AUD-MISS-RULE" => "Required scored rule absent from security rulebase",
             "AUD-ROG-ALLOW" => "Allow rule not present in approved CCDC baseline whitelist",
@@ -906,9 +910,15 @@ impl PaloAltoFinding {
             "AUD-AD-EXPOSE" => "AllowAD-AppID exposes non-scored AD services to External zone",
             "AUD-IFACE-SETUP" => "Current interface configuration captured",
             "AUD-IFACE-MGMT" => "Management profile attached to data-plane interface",
-            "AUD-IFACE-NO-ZONE" => "Layer 3 interface has configured IP but is unassigned to any security zone",
-            "AUD-IFACE-EXTRA" => "Non-baseline interface or standard interface configured with unexpected zone/subnet",
-            "AUD-ZONE-MISMATCH" => "Rule references security zone not defined in firewall zone table",
+            "AUD-IFACE-NO-ZONE" => {
+                "Layer 3 interface has configured IP but is unassigned to any security zone"
+            }
+            "AUD-IFACE-EXTRA" => {
+                "Non-baseline interface or standard interface configured with unexpected zone/subnet"
+            }
+            "AUD-ZONE-MISMATCH" => {
+                "Rule references security zone not defined in firewall zone table"
+            }
             "DIFF-MISSING-RULE" => "Baseline rule missing from running configuration",
             "DIFF-EXTRA-RULE" => "Unexpected rule present in running configuration",
             "DIFF-STATE-MISMATCH" => "Rule disabled status differs from baseline",
@@ -1470,7 +1480,12 @@ pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
                     });
                 }
             }
-            if !iface.ip_addresses.is_empty() && !iface.ip_addresses.iter().any(|ip| ip.starts_with("172.16.0.")) {
+            if !iface.ip_addresses.is_empty()
+                && !iface
+                    .ip_addresses
+                    .iter()
+                    .any(|ip| ip.starts_with("172.16.0."))
+            {
                 findings.push(PaloAltoFinding {
                     severity: Severity::Medium,
                     check_id: "AUD-IFACE-EXTRA",
@@ -1506,7 +1521,12 @@ pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
                     });
                 }
             }
-            if !iface.ip_addresses.is_empty() && !iface.ip_addresses.iter().any(|ip| ip.starts_with("172.20.240.")) {
+            if !iface.ip_addresses.is_empty()
+                && !iface
+                    .ip_addresses
+                    .iter()
+                    .any(|ip| ip.starts_with("172.20.240."))
+            {
                 findings.push(PaloAltoFinding {
                     severity: Severity::Medium,
                     check_id: "AUD-IFACE-EXTRA",
@@ -2123,11 +2143,15 @@ pub fn generate_default_config(opts: &DefaultConfigOptions) -> Result<String> {
     }
     push_clean_cmd(
         &mut lines,
-        format!("set network interface ethernet {ext_iface} layer3 interface-management-profile none"),
+        format!(
+            "set network interface ethernet {ext_iface} layer3 interface-management-profile none"
+        ),
     );
     push_clean_cmd(
         &mut lines,
-        format!("set network interface ethernet {int_iface} layer3 interface-management-profile none"),
+        format!(
+            "set network interface ethernet {int_iface} layer3 interface-management-profile none"
+        ),
     );
 
     // Address Objects: RFC1918, LAN, Workstations, Scored Servers, Gateways, DNS
@@ -2442,7 +2466,9 @@ pub fn generate_default_config(opts: &DefaultConfigOptions) -> Result<String> {
                 format!("set rulebase dos rules {rule} destination [ {dest} ]"),
                 format!("set rulebase dos rules {rule} service [ any ]"),
                 format!("set rulebase dos rules {rule} action protect"),
-                format!("set rulebase dos rules {rule} protection aggregate profile CCDC_Protection"),
+                format!(
+                    "set rulebase dos rules {rule} protection aggregate profile CCDC_Protection"
+                ),
             ] {
                 push_clean_cmd(&mut lines, cmd);
             }
@@ -2494,7 +2520,11 @@ mod tests {
         assert_eq!(lines.get(lines.len() - 3), Some(&"commit"));
         assert_eq!(lines.get(lines.len() - 2), Some(&"exit"));
         assert_eq!(lines.last(), Some(&"set cli scripting-mode off"));
-        assert!(lines.iter().all(|l| !l.trim().is_empty() && !l.trim().starts_with('#')));
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        );
         assert!(out.contains("set address EcommPublic ip-netmask 172.25.21.10/32"));
         assert!(out.contains("set address MSSQLPublic ip-netmask 172.25.21.120/32"));
         assert!(out.contains("destination EcommPrivate"));

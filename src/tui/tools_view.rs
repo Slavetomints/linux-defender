@@ -276,10 +276,7 @@ fn render_help(f: &mut Frame, area: Rect, selected: SelectedTool, box_type: BoxT
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    action_desc,
-                    Style::default().fg(Color::White),
-                ),
+                Span::styled(action_desc, Style::default().fg(Color::White)),
             ])]
         }
     };
@@ -313,6 +310,8 @@ fn render_nft_config(f: &mut Frame, area: Rect, config: &str, scroll: usize) {
         .title(" Firewall Ruleset (active) — [PgUp/PgDn] to scroll ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Green));
-    let p = Paragraph::new(lines).block(block).scroll((scroll as u16, 0));
+    let p = Paragraph::new(lines)
+        .block(block)
+        .scroll((scroll as u16, 0));
     f.render_widget(p, area);
 }

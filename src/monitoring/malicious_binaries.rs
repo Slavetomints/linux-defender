@@ -350,8 +350,8 @@ mod tests {
     #[test]
     fn check_rpm_integrity_bypassed_on_router() {
         let (tx, rx) = channel();
-        let mut ctx = DefenderContext::new(PathBuf::from("/dev/null"), false)
-            .with_box_type(BoxType::Router);
+        let mut ctx =
+            DefenderContext::new(PathBuf::from("/dev/null"), false).with_box_type(BoxType::Router);
         ctx.finding_tx = Some(tx);
 
         check_rpm_integrity(&ctx);
@@ -365,8 +365,8 @@ mod tests {
     #[test]
     fn check_package_integrity_forces_dpkg_on_router() {
         let (tx, rx) = channel();
-        let mut ctx = DefenderContext::new(PathBuf::from("/dev/null"), false)
-            .with_box_type(BoxType::Router);
+        let mut ctx =
+            DefenderContext::new(PathBuf::from("/dev/null"), false).with_box_type(BoxType::Router);
         ctx.finding_tx = Some(tx);
 
         check_package_integrity(&ctx, PkgManager::Rpm);
@@ -385,8 +385,14 @@ mod tests {
         let f1 = rx.try_recv().expect("should emit critical finding");
         assert_eq!(f1.severity, Severity::Critical);
         assert_eq!(f1.module, "malicious_binaries");
-        assert_eq!(f1.context.get("package").map(String::as_str), Some("postfix"));
-        assert_eq!(f1.context.get("file").map(String::as_str), Some("/usr/sbin/postfix"));
+        assert_eq!(
+            f1.context.get("package").map(String::as_str),
+            Some("postfix")
+        );
+        assert_eq!(
+            f1.context.get("file").map(String::as_str),
+            Some("/usr/sbin/postfix")
+        );
 
         // Size changed only
         parse_rpm_verify_line(&ctx, "dovecot", "S.......  /usr/sbin/dovecot");
@@ -408,8 +414,14 @@ mod tests {
         let f = rx.try_recv().expect("should emit critical finding");
         assert_eq!(f.severity, Severity::Critical);
         assert_eq!(f.module, "malicious_binaries");
-        assert_eq!(f.context.get("package").map(String::as_str), Some("openssh-server"));
-        assert_eq!(f.context.get("file").map(String::as_str), Some("/usr/sbin/sshd"));
+        assert_eq!(
+            f.context.get("package").map(String::as_str),
+            Some("openssh-server")
+        );
+        assert_eq!(
+            f.context.get("file").map(String::as_str),
+            Some("/usr/sbin/sshd")
+        );
 
         // Clean line with no '5' at index 2
         parse_dpkg_verify_line(&ctx, "openssh-server", "......... /usr/sbin/sshd");

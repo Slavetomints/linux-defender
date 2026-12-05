@@ -293,6 +293,9 @@ weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
         assert_eq!(sanitize_cr("plain line"), "plain line");
         assert_eq!(sanitize_cr("overwritten\rnew line"), "new line");
         assert_eq!(sanitize_cr("foo\rbar\rbaz"), "baz");
-        assert_eq!(sanitize_cr("line with trailing cr\r"), "line with trailing cr");
+        assert_eq!(
+            sanitize_cr("line with trailing cr\r"),
+            "line with trailing cr"
+        );
     }
 }

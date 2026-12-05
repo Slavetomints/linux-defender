@@ -84,27 +84,48 @@ pub use crate::router::scan::RouterSubsystemStatus;
 
 /// Inspect findings and live router configuration for NAT status.
 pub fn get_router_nat_status(findings: &[Finding]) -> (RouterSubsystemStatus, String) {
-    let nat_findings: Vec<&Finding> = findings.iter().filter(|f| f.module == "router_nat").collect();
+    let nat_findings: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.module == "router_nat")
+        .collect();
     if !nat_findings.is_empty() {
-        if let Some(bad) = nat_findings.iter().find(|f| f.severity >= Severity::High && !f.resolved) {
-            (RouterSubsystemStatus::Invalid, format!("Invalid: {}", bad.summary))
+        if let Some(bad) = nat_findings
+            .iter()
+            .find(|f| f.severity >= Severity::High && !f.resolved)
+        {
+            (
+                RouterSubsystemStatus::Invalid,
+                format!("Invalid: {}", bad.summary),
+            )
         } else {
             let valid_count = nat_findings
                 .iter()
                 .filter(|f| f.summary.starts_with("Scored DNAT Active:"))
                 .count();
             if valid_count == 5 {
-                (RouterSubsystemStatus::Valid, "Configured & Valid (5/5 Scored Targets Active)".into())
+                (
+                    RouterSubsystemStatus::Valid,
+                    "Configured & Valid (5/5 Scored Targets Active)".into(),
+                )
             } else if valid_count > 0 {
-                (RouterSubsystemStatus::Invalid, format!("Incomplete: {}/5 Scored Targets Active", valid_count))
+                (
+                    RouterSubsystemStatus::Invalid,
+                    format!("Incomplete: {}/5 Scored Targets Active", valid_count),
+                )
             } else {
-                (RouterSubsystemStatus::Valid, "Configured & Valid (Rules active)".into())
+                (
+                    RouterSubsystemStatus::Valid,
+                    "Configured & Valid (Rules active)".into(),
+                )
             }
         }
     } else if let Some((st, desc)) = crate::router::scan::evaluate_live_nat_status() {
         (st, desc)
     } else {
-        (RouterSubsystemStatus::PendingScan, "Pending scan — run [3]".into())
+        (
+            RouterSubsystemStatus::PendingScan,
+            "Pending scan — run [3]".into(),
+        )
     }
 }
 
@@ -115,8 +136,14 @@ pub fn get_router_routes_status(findings: &[Finding]) -> (RouterSubsystemStatus,
         .filter(|f| f.module == "router_protocols" || f.module == "router_interfaces")
         .collect();
     if !route_findings.is_empty() {
-        if let Some(bad) = route_findings.iter().find(|f| f.severity >= Severity::High && !f.resolved) {
-            (RouterSubsystemStatus::Invalid, format!("Invalid: {}", bad.summary))
+        if let Some(bad) = route_findings
+            .iter()
+            .find(|f| f.severity >= Severity::High && !f.resolved)
+        {
+            (
+                RouterSubsystemStatus::Invalid,
+                format!("Invalid: {}", bad.summary),
+            )
         } else {
             let has_default = route_findings.iter().any(|f| {
                 f.summary.starts_with("Default Route Valid:")
@@ -127,19 +154,34 @@ pub fn get_router_routes_status(findings: &[Finding]) -> (RouterSubsystemStatus,
                     || f.summary.starts_with("Servers DMZ Transit Route Active:")
             });
             if has_default && has_transit {
-                (RouterSubsystemStatus::Valid, "Configured & Valid (WAN Default & DMZ Transit Active)".into())
+                (
+                    RouterSubsystemStatus::Valid,
+                    "Configured & Valid (WAN Default & DMZ Transit Active)".into(),
+                )
             } else if has_default {
-                (RouterSubsystemStatus::Invalid, "Missing DMZ Transit Route (172.20.240.0/24)".into())
+                (
+                    RouterSubsystemStatus::Invalid,
+                    "Missing DMZ Transit Route (172.20.240.0/24)".into(),
+                )
             } else if has_transit {
-                (RouterSubsystemStatus::Invalid, "Missing Default Route (0.0.0.0/0)".into())
+                (
+                    RouterSubsystemStatus::Invalid,
+                    "Missing Default Route (0.0.0.0/0)".into(),
+                )
             } else {
-                (RouterSubsystemStatus::Valid, "Configured & Valid (Transit routes OK)".into())
+                (
+                    RouterSubsystemStatus::Valid,
+                    "Configured & Valid (Transit routes OK)".into(),
+                )
             }
         }
     } else if let Some((st, desc)) = crate::router::scan::evaluate_live_routes_status() {
         (st, desc)
     } else {
-        (RouterSubsystemStatus::PendingScan, "Pending scan — run [3]".into())
+        (
+            RouterSubsystemStatus::PendingScan,
+            "Pending scan — run [3]".into(),
+        )
     }
 }
 
@@ -151,8 +193,7 @@ pub fn get_last_router_backup_timestamp() -> Option<String> {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("ccdc-b@ckup-") {
                 let path = entry.path();
-                if path.join("_config_config.boot.bak").exists()
-                    || path.join("H@shes.txt").exists()
+                if path.join("_config_config.boot.bak").exists() || path.join("H@shes.txt").exists()
                 {
                     let ts = name.strip_prefix("ccdc-b@ckup-").unwrap_or(&name);
                     backups.push(ts.to_string());
@@ -163,7 +204,15 @@ pub fn get_last_router_backup_timestamp() -> Option<String> {
     backups.sort();
     backups.last().map(|ts| {
         if ts.len() >= 15 && ts.contains('T') {
-            format!("{}-{}-{} {}:{}:{} UTC", &ts[0..4], &ts[4..6], &ts[6..8], &ts[9..11], &ts[11..13], &ts[13..15])
+            format!(
+                "{}-{}-{} {}:{}:{} UTC",
+                &ts[0..4],
+                &ts[4..6],
+                &ts[6..8],
+                &ts[9..11],
+                &ts[11..13],
+                &ts[13..15]
+            )
         } else {
             ts.clone()
         }
@@ -222,7 +271,12 @@ fn render_services(
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(nat_sym, Style::default().fg(nat_col)),
-            Span::styled(" NAT Rules     ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " NAT Rules     ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!(" {}", nat_desc), Style::default().fg(nat_col)),
         ])));
 
@@ -234,7 +288,12 @@ fn render_services(
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(rt_sym, Style::default().fg(rt_col)),
-            Span::styled(" Routing       ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Routing       ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!(" {}", rt_desc), Style::default().fg(rt_col)),
         ])));
 
@@ -245,7 +304,12 @@ fn render_services(
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(bk_sym, Style::default().fg(bk_col)),
-            Span::styled(" Last Backup   ", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Last Backup   ",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!(" {}", bk_desc), Style::default().fg(bk_col)),
         ])));
     }
@@ -455,8 +519,7 @@ fn render_sysinfo(f: &mut Frame, area: ratatui::layout::Rect, box_type: BoxType)
     ];
 
     if box_type == BoxType::Router {
-        let last_backup = get_last_router_backup_timestamp()
-            .unwrap_or_else(|| "None taken".into());
+        let last_backup = get_last_router_backup_timestamp().unwrap_or_else(|| "None taken".into());
         lines.push(Line::from(vec![
             Span::styled("backup", Style::default().fg(Color::DarkGray)),
             Span::raw(format!(" {}", last_backup)),
@@ -467,7 +530,9 @@ fn render_sysinfo(f: &mut Frame, area: ratatui::layout::Rect, box_type: BoxType)
         .title(" System ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Blue));
-    let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    let p = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     f.render_widget(p, area);
 }
 

@@ -43,7 +43,9 @@ fn render_findings_pane(f: &mut Frame, area: Rect, app: &App) {
             Line::from(""),
             Line::from(Span::styled(
                 "  No Palo Alto findings loaded.",
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(Span::styled(
@@ -105,8 +107,7 @@ fn render_findings_pane(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default()
             };
-            let module_prefix =
-                format!("{:<10}", crate::core::truncate_chars(finding.module, 10));
+            let module_prefix = format!("{:<10}", crate::core::truncate_chars(finding.module, 10));
 
             let line = Line::from(vec![
                 Span::styled(
@@ -142,7 +143,7 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
             Constraint::Length(3), // Baseline XML path
             Constraint::Length(3), // Team number
             Constraint::Length(7), // Action Buttons
-            Constraint::Min(0),   // Results / Status box
+            Constraint::Min(0),    // Results / Status box
         ])
         .split(area);
 
@@ -238,9 +239,21 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
         }
     };
 
-    let b3_mark = if is_focused && app.palo_control_cursor == 3 { "> " } else { "  " };
-    let b4_mark = if is_focused && app.palo_control_cursor == 4 { "> " } else { "  " };
-    let b5_mark = if is_focused && app.palo_control_cursor == 5 { "> " } else { "  " };
+    let b3_mark = if is_focused && app.palo_control_cursor == 3 {
+        "> "
+    } else {
+        "  "
+    };
+    let b4_mark = if is_focused && app.palo_control_cursor == 4 {
+        "> "
+    } else {
+        "  "
+    };
+    let b5_mark = if is_focused && app.palo_control_cursor == 5 {
+        "> "
+    } else {
+        "  "
+    };
 
     let action_lines = vec![
         Line::from(vec![
@@ -301,20 +314,25 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
 
     if !app.palo_findings.is_empty() {
         status_lines.push(Line::from(vec![
-            Span::styled("  Findings: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  Findings: ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("{} CRITICAL  ", crit),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{} HIGH  ", high),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(format!("{} MED  ", med), Style::default().fg(Color::Cyan)),
             Span::styled(
-                format!("{} MED  ", med),
-                Style::default().fg(Color::Cyan),
+                format!("{} INFO", info),
+                Style::default().fg(Color::DarkGray),
             ),
-            Span::styled(format!("{} INFO", info), Style::default().fg(Color::DarkGray)),
         ]));
     } else {
         status_lines.push(Line::from(Span::styled(
@@ -333,7 +351,9 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
         } else {
             status_lines.push(Line::from(Span::styled(
                 format!("  [OK] {}", msg),
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
             )));
         }
     }
@@ -342,7 +362,9 @@ fn render_controls_pane(f: &mut Frame, area: Rect, app: &App) {
         status_lines.push(Line::from(""));
         status_lines.push(Line::from(Span::styled(
             format!("  Exported Script: {}", path),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         )));
     }
 

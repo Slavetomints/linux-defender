@@ -882,10 +882,22 @@ mod tests {
     #[test]
     fn router_allow_list_excludes_database_engines() {
         let list = allow_list(BoxType::Router);
-        assert!(!list.contains(&"mysql"), "mysql must NOT be in ROUTER_ALLOW");
-        assert!(!list.contains(&"mariadb"), "mariadb must NOT be in ROUTER_ALLOW");
-        assert!(!list.contains(&"postgresql"), "postgresql must NOT be in ROUTER_ALLOW");
-        assert!(!list.contains(&"mongod"), "mongod must NOT be in ROUTER_ALLOW");
+        assert!(
+            !list.contains(&"mysql"),
+            "mysql must NOT be in ROUTER_ALLOW"
+        );
+        assert!(
+            !list.contains(&"mariadb"),
+            "mariadb must NOT be in ROUTER_ALLOW"
+        );
+        assert!(
+            !list.contains(&"postgresql"),
+            "postgresql must NOT be in ROUTER_ALLOW"
+        );
+        assert!(
+            !list.contains(&"mongod"),
+            "mongod must NOT be in ROUTER_ALLOW"
+        );
     }
 
     #[test]

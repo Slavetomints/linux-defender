@@ -29,3 +29,11 @@ Features:
 - `--harden`: Phase 1 hardening: rotates `vyos` password, configures SSH dynamic brute-force rate-limiting restricted to the Workstation network (`172.17.0.0/24`), applies control-plane firewall, preserves scored transit traffic, and uses `commit-confirm 5` rollback protection. Supports `--team <1-20>` to auto-calculate WAN and Core routing subnets.
 - `--console-lockdown`: Phase 2 console-only lockdown: removes SSH entirely, drops inbound TCP/22 on the firewall, and terminates running SSH daemons.
 - `--interactive`: Interactive prompt wizard.
+
+## palo_alto_ccdc_inv_2026.py
+
+Standalone Python 3 PAN-OS 11.0.2 base configuration generator for the single Palo Alto firewall in MWCCDC (also implemented natively in Rust inside the TUI Guided Wizard `[w]` on Tab 8).
+Features:
+- Interactive prompt mode (default) or non-interactive `--defaults --team <0-20> [--out <FILE>]`.
+- Generates comment-free PAN-OS CLI commands wrapped with `set cli scripting-mode on` / `configure` and `commit` / `exit` / `set cli scripting-mode off` for direct SSH/console copy-paste.
+- Configures management `permitted-ip`, `*Private`/`*Public` objects, App-ID inbound/outbound rules (`*Private` destinations for upstream VyOS DNAT), disabled-by-default port fallbacks, `Slime Zone` protection, `CCDC_Protection` aggregate DoS rules, and `CCDC-Threat-Protection`.

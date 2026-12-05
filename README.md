@@ -40,7 +40,10 @@ Tagged pushes (`v*`) build and attach both gnu and static musl binaries to a Git
 
 ## Interactive TUI
 
-Launch with no subcommand. Eight tabs, `1`–`8` to switch:
+Launch with no subcommand. The tab bar adapts dynamically based on detected box type.
+
+### Standard Box Types (Web, Mail, Splunk, General)
+Eight tabs, `1`–`8` to switch:
 
 ```
 ┌─[1] Dashboard──[2] Logs──[3] Scan──[4] Hardening──[5] Backups──[6] Monitor──[7] Tools──[8] Svc Restore─┐
@@ -60,11 +63,61 @@ Launch with no subcommand. Eight tabs, `1`–`8` to switch:
 | **Hardening** | `4` | Apply hardening steps (user perms, disable services, restrict programs, deploy configs) |
 | **Backups** | `5` | Run targeted backups; live output log |
 | **Monitor** | `6` | Run any of 26 monitoring modules on demand |
-| **Tools** | `7` | Download and run companion tools |
+| **Tools** | `7` | Download and run companion tools and interactive wizards |
 | **Svc Restore** | `8` | Reinstall scored services from scratch (Postfix, Dovecot, Splunk, OpenCart, PrestaShop) |
 
-The status bar shows box type, finding count, services-down alert, scan/watchdog state, and context-sensitive keybinds — all color-coded.
+### VyOS Router (`BoxType::Router`)
+On VyOS routers, generic Linux services and package reinstalls are omitted. The tab bar dynamically presents 7 streamlined tabs with **Tab 3 (Scan)** dedicated to non-destructive VyOS audit checks and **Tab 4 (Router)** dedicated to active operational remediations:
 
+```
+┌─[1] Dashboard──[2] Logs──[3] Scan──[4] Router──[5] Backups──[6] Monitor──[7] Tools──────────────────────┐
+│                                                                                                           │
+│  ...                                                                                                      │
+│                                                                                                           │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Router │  0 findings  │  WATCHDOG   [q] quit  [1-7] tabs  [↑↓] select  [Enter] run operation            │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Tab | Key | What it does |
+|---|---|---|
+| **Dashboard** | `1` | Scored SSH status, NAT Rules status, Transit Routing status, last backup timestamp |
+| **Logs** | `2` | Full-width stacked syslog and auth streams |
+| **Scan** | `3` | 14 dedicated VyOS modular scans emitting structured `Finding` alerts to Dashboard and Findings view |
+| **Router** | `4` | VyOS operations: Phase 1 Hardening, Restore NAT Baseline, Dual Password Rotation, Sanitize Hooks/Crons, Linker Cleanup, Purge Containers, Console Lockdown |
+| **Backups** | `5` | Targeted router configuration backups (`/config/config.boot`, scripts, credentials) |
+| **Monitor** | `6` | Forensic inspection tools (process spy, network watch, binary integrity) |
+| **Tools** | `7` | Interactive wizards with stateful list navigation and scrollable active firewall ruleset |
+
+#### Dedicated VyOS Audit Modules (Tab 3)
+When running on `Router`, Tab 3 executes 14 non-destructive, modular audit scanners tailored to VyOS 1.4+ configuration and CCDC topology:
+1. **`router_version`** (*1. System Version & Identity*): Captures `show version`, release train, kernel version, architecture, uptime, and build UUID.
+2. **`router_boot_hooks`** (*2. /config/scripts/ Boot Hooks*): Scans `/config/scripts/` (`vyos-preconfig-bootup.script`, `vyos-postconfig-bootup.script`, `post-upgrade`) for backdoor persistence tokens.
+3. **`router_commit_hooks`** (*3. Commit Hooks (High Risk)*): Audits `/config/scripts/commit/pre-hooks.d/` and `post-hooks.d/`. Stock VyOS has 0 commit hooks; flags any root hooks.
+4. **`router_task_scheduler`** (*4. Task Scheduler & Linux Cron*): Audits VyOS `system task-scheduler` and system crontabs (`/etc/crontab`, `/etc/cron.*`, `/var/spool/cron/crontabs/`).
+5. **`router_users`** (*5. Login Accounts & SSH Keys*): Audits VyOS operator accounts, `/etc/passwd` UID 0 backdoors, plaintext passwords, and all `authorized_keys`.
+6. **`router_interfaces`** (*6. Interfaces, Tunnels & VPNs*): Scans interfaces, detects rogue tunnel/VPN adapters (wireguard, openvpn, vxlan), and verifies static routes.
+7. **`router_containers`** (*7. Containers (Podman)*): Audits VyOS container configurations and queries running Podman/Docker containers.
+8. **`router_services_config`** (*8. Configured System Services*): Audits configured services; flags cleartext legacy protocols (Telnet, HTTP API, TFTP).
+9. **`router_listening_sockets`** (*9. Listening Sockets & Conns*): Audits active listening sockets (`ss -tulpn`) and established outbound reverse shells.
+10. **`router_dyn_linker`** (*10. Linker & Systemd Overrides*): Inspects `/etc/ld.so.preload` for userland rootkits and detects rogue systemd drop-in overrides.
+11. **`router_suid_files`** (*11. SUID & Modified Files*): Scans system paths for non-standard SUID/SGID binaries.
+12. **`router_commit_history`** (*12. Commit History & Revisions*): Parses commit log history (`show system commit`) for audit trails.
+13. **`router_nat`** (*13. NAT Configuration (IP Baseline)*): **IP-Centric NAT Engine**: Matches rules by target server IP (`.10`, `.15`, `.20`, `.100`, `.120`) and ports under ANY rule number. Flags port drift, duplicate/conflicting rules, rogue translations, missing scored targets, and outbound PAT masquerade status.
+14. **`router_services_whitelist`** (*14. Services vs ROUTER_ALLOW*): Compares running systemd services against the curated VyOS whitelist (`ROUTER_WHITELIST`) and blacklist (`ROUTER_BLACKLIST`).
+
+#### Dedicated Router Remediations (Tab 4)
+Tab 4 provides single-key failsafe remediations with rollback protection:
+- **Phase 1: Hardening & Init Config** (`--harden`): Deploys 1:1 NAT, control-plane firewall, cleans persistence hooks, rotates credentials with 5-minute failsafe rollback.
+- **Restore NAT Baseline on Router** (`--restore-nat`): IP-centric cleanup that dynamically deletes any conflicting rule numbers pointing to scored server IPs before deploying standard rules 10–14.
+- **Update VyOS & Linux Root Passwords** (`--rotate-passwords`): Separately updates `vyos` and Linux superuser `root` passwords and sanitizes `authorized_keys`.
+- **Sanitize Boot & Commit Hooks** (`--sanitize-hooks`): Quarantines commit hooks from `(pre|post)-hooks.d/` and resets bootup scripts to clean stock templates.
+- **Sanitize Task Scheduler & Crons** (`--sanitize-cron`): Deletes VyOS `system task-scheduler` and clears `/var/spool/cron/crontabs/*`.
+- **Remove Dynamic Linker Overrides** (`--clean-rootkits`): Deletes `/etc/ld.so.preload` and removes rogue systemd service drop-ins.
+- **Purge Rogue Containers** (`--purge-containers`): Deletes VyOS container config and forcefully removes all Podman containers (`podman rm -f -a`).
+- **Phase 2: Console Lockdown** (`--console-lockdown`): Completely tears down SSH service and drops port 22 (Console-Only Administration).
+- **Confirm Pending Commit** (`--confirm`): Confirms and saves pending `commit-confirm` changes permanently.
+- **Rollback Pending Commit** (`--rollback` / `--cancel-confirm`): Cancels pending `commit-confirm` and immediately reverts to the pre-change baseline (also bound to `n` in the confirmation modal).
 ---
 
 ## CLI reference
@@ -165,6 +218,7 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--splunk` | Backs up Splunk local config and apps |
 | `--users` | Backs up `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/sudoers`, and related files |
 | `--ecomm` | Backs up OpenCart + PrestaShop config |
+| `--router` | Backs up VyOS router configuration (`/config/config.boot`, scripts, credentials, hash manifest) |
 | `--custom <PATH>` | Backs up an arbitrary path with a hash manifest |
 | `--restore` | Restores files from a backup directory using its `H@shes.txt` manifest |
 | `--save-location <DIR>` | Where to write (or read) the backup. Defaults to `/etc/ccdc-b@ckup-<timestamp>` |
@@ -173,11 +227,59 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 # At competition start — snapshot the whole system
 sudo linux-defender backups --all --save-location /root/baseline
 
+# On VyOS router — snapshot configuration and scripts
+sudo linux-defender backups --router --save-location /etc/ccdc-b@ckup-router
+
 # Later — see what Red Team touched
 sudo linux-defender backups --compare-hashes --save-location /root/baseline
 
 # Restore from snapshot
 sudo linux-defender backups --restore --save-location /root/baseline
+```
+
+### `router`
+
+VyOS router hardening, forensic audit, firewall deployment, and NAT restoration grounded in CCDC topology
+
+| Flag | Mode | What it does |
+|---|---|---|
+| `--audit` | read-only | 14-section forensic audit of VyOS configuration, services, NAT, firewall, and tasks |
+| `--diff [BASE]` | read-only | Compares live VyOS state against last captured baseline |
+| `--harden` | prompts / commit-confirm | Phase 1: Cleans and deploys DNAT rules 10-14, transit routing, control-plane firewall, quenches hooks |
+| `--restore-nat` | prompts / commit-confirm | Restores scored DNAT rules 10-14 and static routes using selected restore strategy |
+| `--restore-mode <MODE>` | option | Restore strategy: `baseline` (clean-slate wipe & topology baseline), `detected` (re-apply from Tab 3 scan), or `backup` |
+| `--config-source <PATH>` | option | File path to detected JSON (`/etc/linux-defender/vyos/detected_nat_routes.json`) or backup for restore |
+| `--rotate-passwords` | prompts | Separately updates `vyos` and Linux `root` passwords; sanitizes `authorized_keys` |
+| `--console-lockdown` | prompts | Phase 2: Removes SSH service and drops port 22 (Console-Only Administration) |
+| `--confirm` | commit | Persists pending `commit-confirm` configuration permanently |
+| `--rollback` | rollback | Cancels pending `commit-confirm` and reverts configuration immediately (`--cancel-confirm`) |
+| `--interactive` | wizard | Interactive configuration wizard |
+| `--team <NUM>` | option | CCDC team number (1–20) used to derive WAN subnet `172.31.(20+T).2/29` |
+| `--dnat-target <IP>` | option | Target internal host for port forwarding / DNAT (e.g. `172.20.240.10`) |
+| `--enable-outbound-pat` | option | Deploys source NAT (rule 100) masquerading internal traffic out WAN interface |
+| `--mgmt-subnet <CIDR>` | option | Trusted management subnet (default: `172.17.0.0/24`) |
+| `--commit-timeout <MIN>` | option | Rollback timer for `commit-confirm` in minutes (default: 5) |
+| `--no-confirm` | dangerous | Commits immediately without `commit-confirm` rollback safety |
+| `--force` | dangerous | Bypasses safety checks (e.g. executing console lockdown over SSH) |
+
+```sh
+# Run VyOS forensic audit
+sudo linux-defender router --audit
+
+# Deploy Phase 1 baseline hardening with 10-minute commit-confirm rollback safety
+sudo linux-defender router --harden --team 1 --commit-timeout 10
+
+# Confirm pending configuration after verifying connectivity
+sudo linux-defender router --confirm
+
+# Or immediately cancel and rollback pending configuration if an error was made
+sudo linux-defender router --rollback
+
+# Restore NAT and routes from clean-slate baseline grounded in topology
+sudo linux-defender router --restore-nat --team 1 --restore-mode baseline
+
+# Restore NAT and routes from detected JSON recorded by Tab 3 scan
+sudo linux-defender router --restore-nat --restore-mode detected --config-source /etc/linux-defender/vyos/detected_nat_routes.json
 ```
 
 ### `service-restore`
@@ -272,9 +374,9 @@ src/                                tests/
 ├── core.rs                         ├── anti_persistence.rs
 │   └── core/                       ├── backups.rs
 │       ├── box_type.rs             ├── monitoring.rs
-│       ├── context.rs              ├── system_hardening.rs
-│       ├── error.rs                └── service_restore.rs
-│       ├── scan.rs
+│       ├── context.rs              ├── router.rs
+│       ├── error.rs                ├── system_hardening.rs
+│       ├── scan.rs                 └── service_restore.rs
 │       └── utils.rs
 ├── anti_persistence.rs             (one file per technique)
 │   └── anti_persistence/
@@ -282,12 +384,16 @@ src/                                tests/
 │   └── backups/
 │       ├── all.rs, compare_hashes.rs, custom.rs
 │       ├── ecomm.rs, hash.rs, mail.rs
-│       ├── paths.rs, restore.rs, splunk.rs, users.rs
+│       ├── paths.rs, restore.rs, router.rs
+│       └── splunk.rs, users.rs
 ├── monitoring.rs
 │   └── monitoring/
 │       ├── access_log.rs, auth_log_watch.rs, error_log.rs
 │       ├── network_watch.rs, php_modules.rs, pspy.rs
 │       └── (20+ other modules)
+├── router.rs
+│   └── router/
+│       └── scan.rs
 ├── system_hardening.rs
 │   └── system_hardening/
 │       ├── configs.rs, programs.rs, services.rs, user_perms.rs
@@ -299,6 +405,8 @@ src/                                tests/
 └── tui/
     ├── app.rs          (main TUI loop, all tab rendering)
     ├── dashboard.rs
+    ├── tools_view.rs
+    ├── wizards.rs
     └── logs/
 ```
 

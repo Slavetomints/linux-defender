@@ -472,7 +472,7 @@ pub struct ProtocolDriftOutcome {
     pub rogue_protocols: Vec<String>,
     /// Discrepancies detected in live kernel routing table (`ip -4 route show`) vs baseline.
     pub kernel_drift: Vec<String>,
-    /// Validated routes cached for Tab [4] detected-state restore.
+    /// Validated routes cached for Tab-4 detected-state restore.
     pub detected_routes: Vec<DetectedRoute>,
 }
 
@@ -1113,10 +1113,8 @@ pub fn scan_task_scheduler(ctx: &DefenderContext) {
                     for line in c.lines() {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                            active_crons.push((
-                                entry.path().display().to_string(),
-                                trimmed.to_string(),
-                            ));
+                            active_crons
+                                .push((entry.path().display().to_string(), trimmed.to_string()));
                         }
                     }
                 }

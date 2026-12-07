@@ -30,11 +30,15 @@ const PHASE_NAMES: &[&str] = &[
 
 /// One toggleable flag in the options step.
 struct Opt {
+    /// Short flag name shown in the list.
     label: &'static str,
+    /// One-line description shown next to the label.
     desc: &'static str,
+    /// Exact CLI flag passed to paranoia.
     flag: &'static str,
 }
 
+/// All flags the user can toggle in the options step.
 const OPTS: &[Opt] = &[
     Opt {
         label: "--no-apt",
@@ -66,15 +70,21 @@ const OPTS: &[Opt] = &[
 /// Wizard progress step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// Step 1: display install status.
     CheckInstall,
+    /// Step 2: toggle flags and choose start phase.
     Options,
+    /// Step 3: review the command before executing.
     Summary,
+    /// Step 4: running paranoia and streaming output.
     Executing,
 }
 
 /// Paranoia hardening wizard state.
 pub struct ParanoiaWizard {
+    /// Current wizard step.
     step: Step,
+    /// True if the paranoia binary is present at `PARANOIA_BIN`.
     installed: bool,
     /// Enabled state for each entry in `OPTS`.
     enabled: [bool; 5],
@@ -82,8 +92,11 @@ pub struct ParanoiaWizard {
     cursor: usize,
     /// 0-indexed into `PHASE_NAMES`; 0 means start at phase 1 (run everything).
     from_phase: usize,
+    /// Shared log lines streamed from the background execution thread.
     exec_log: Option<Arc<Mutex<Vec<String>>>>,
+    /// Set to `true` by the background thread when execution finishes.
     exec_done: Arc<Mutex<bool>>,
+    /// Scroll offset for the execution log.
     log_scroll: usize,
 }
 
@@ -118,6 +131,7 @@ impl ParanoiaWizard {
         }
     }
 
+    /// Render step 1: installation status.
     fn render_check(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -188,6 +202,7 @@ impl ParanoiaWizard {
         );
     }
 
+    /// Render step 2: flag toggles and start-phase selector.
     fn render_options(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -254,6 +269,7 @@ impl ParanoiaWizard {
         );
     }
 
+    /// Render step 3: review command and warnings before execution.
     fn render_summary(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -308,6 +324,7 @@ impl ParanoiaWizard {
         );
     }
 
+    /// Render step 4: live execution log.
     fn render_executing(&self, f: &mut Frame, area: Rect) {
         if let Some(ref log) = self.exec_log {
             let done = *self.exec_done.lock().unwrap();
@@ -371,6 +388,7 @@ impl ParanoiaWizard {
         WizardAction::Continue
     }
 
+    /// Build the paranoia command line from the current option state.
     fn build_command(&self) -> Vec<String> {
         let mut args = vec![PARANOIA_BIN.to_string()];
         for (i, opt) in OPTS.iter().enumerate() {
@@ -384,6 +402,7 @@ impl ParanoiaWizard {
         args
     }
 
+    /// Spawn a background thread that runs paranoia and streams its output to `exec_log`.
     fn start_execution(&mut self) {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::clone(&self.exec_done);
@@ -433,5 +452,11 @@ impl ParanoiaWizard {
         });
 
         self.exec_log = Some(log);
+    }
+}
+
+impl Default for ParanoiaWizard {
+    fn default() -> Self {
+        Self::new()
     }
 }

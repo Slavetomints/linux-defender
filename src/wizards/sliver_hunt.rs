@@ -18,32 +18,44 @@ const SLIVER_BIN: &str = "/usr/local/bin/sliver-hunt";
 /// Run mode: scan only vs scan and kill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// YARA + heuristic detection only; no changes to the system.
     ScanOnly,
+    /// Detect and remediate: kill processes, strip persistence, delete binaries.
     Kill,
 }
 
 /// Wizard progress step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// Step 1: display install status.
     CheckInstall,
+    /// Step 2: choose run mode and toggle options.
     ModeSelect,
+    /// Step 3: review the command before executing.
     Summary,
+    /// Step 4: running sliver-hunt and streaming output.
     Executing,
 }
 
 /// Sliver hunt wizard state.
 pub struct SliverHuntWizard {
+    /// Current wizard step.
     step: Step,
+    /// True if the sliver-hunt binary is present at `SLIVER_BIN`.
     installed: bool,
+    /// Selected run mode.
     mode: Mode,
     /// Cursor in the mode + options list (0=ScanOnly, 1=Kill, 2=include_suspect, 3=no_block).
     cursor: usize,
-    /// --include-suspect: also remediate heuristic-only hits (requires Kill mode).
+    /// `--include-suspect`: also remediate heuristic-only hits (requires Kill mode).
     include_suspect: bool,
-    /// --no-block: skip iptables blocks of C2 peers.
+    /// `--no-block`: skip iptables rules blocking C2 peer IPs.
     no_block: bool,
+    /// Shared log lines streamed from the background execution thread.
     exec_log: Option<Arc<Mutex<Vec<String>>>>,
+    /// Set to `true` by the background thread when execution finishes.
     exec_done: Arc<Mutex<bool>>,
+    /// Scroll offset for the execution log.
     log_scroll: usize,
 }
 
@@ -74,6 +86,7 @@ impl SliverHuntWizard {
         }
     }
 
+    /// Render step 1: installation status.
     fn render_check(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -142,6 +155,7 @@ impl SliverHuntWizard {
         );
     }
 
+    /// Render step 2: mode radio and option checkboxes.
     fn render_mode(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -149,8 +163,14 @@ impl SliverHuntWizard {
             .split(area);
 
         let mode_rows: &[(&str, &str)] = &[
-            ("Scan only", "YARA + heuristic detection, no changes (safe first pass)"),
-            ("Scan + kill", "Detect and remediate: kills processes, strips persistence, deletes binaries"),
+            (
+                "Scan only",
+                "YARA + heuristic detection, no changes (safe first pass)",
+            ),
+            (
+                "Scan + kill",
+                "Detect and remediate: kills processes, strips persistence, deletes binaries",
+            ),
         ];
 
         let opt_rows: &[(&str, &str, bool)] = &[
@@ -177,10 +197,7 @@ impl SliverHuntWizard {
 
         for (i, (label, desc)) in mode_rows.iter().enumerate() {
             let is_cur = self.cursor == i;
-            let selected = matches!(
-                (i, self.mode),
-                (0, Mode::ScanOnly) | (1, Mode::Kill)
-            );
+            let selected = matches!((i, self.mode), (0, Mode::ScanOnly) | (1, Mode::Kill));
             let style = if is_cur {
                 Style::default()
                     .fg(Color::Yellow)
@@ -246,6 +263,7 @@ impl SliverHuntWizard {
         );
     }
 
+    /// Render step 3: review command and warnings before execution.
     fn render_summary(&self, f: &mut Frame, area: Rect) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -300,6 +318,7 @@ impl SliverHuntWizard {
         );
     }
 
+    /// Render step 4: live execution log.
     fn render_executing(&self, f: &mut Frame, area: Rect) {
         if let Some(ref log) = self.exec_log {
             let done = *self.exec_done.lock().unwrap();
@@ -360,6 +379,7 @@ impl SliverHuntWizard {
         WizardAction::Continue
     }
 
+    /// Build the sliver-hunt command line from the current option state.
     fn build_command(&self) -> Vec<String> {
         let mut args = vec![SLIVER_BIN.to_string()];
         if self.mode == Mode::Kill {
@@ -375,6 +395,7 @@ impl SliverHuntWizard {
         args
     }
 
+    /// Spawn a background thread that runs sliver-hunt and streams its output to `exec_log`.
     fn start_execution(&mut self) {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::clone(&self.exec_done);
@@ -423,5 +444,11 @@ impl SliverHuntWizard {
         });
 
         self.exec_log = Some(log);
+    }
+}
+
+impl Default for SliverHuntWizard {
+    fn default() -> Self {
+        Self::new()
     }
 }

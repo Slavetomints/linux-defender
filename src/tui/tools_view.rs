@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use crate::tools::catalog::{ALL_TOOLS, ALL_WIZARDS};
-use crate::tools::downloader::{is_installed, stored_sha256};
+use crate::tools::downloader::stored_sha256;
 
 /// Which item the cursor is on in the Tools tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ fn render_tool_list(
 
     for (idx, tool) in ALL_TOOLS.iter().enumerate() {
         let is_sel = selected == SelectedTool::Binary(idx);
-        let installed = is_installed(tool.name);
+        let installed = tool.install_path().exists();
         let status_sym = if installed { "✓" } else { "✗" };
         let status_color = if installed { Color::Green } else { Color::Red };
 

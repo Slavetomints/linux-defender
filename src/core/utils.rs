@@ -218,8 +218,16 @@ pub fn strip_ansi(s: &str) -> String {
                 }
                 Some(&']') => {
                     chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2 == '\x07' || c2 == '\x1b' {
+                    // OSC ends with BEL or ST (`ESC \\`); consume the `\\` of
+                    // ST too, or it leaks into the output.
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\x07' {
+                            break;
+                        }
+                        if c2 == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
                             break;
                         }
                     }
@@ -258,6 +266,13 @@ weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
         // Replacement characters from a lossy decode of binary garbage.
         let lossy = String::from_utf8_lossy(&[0xff; 100]).into_owned();
         assert_eq!(truncate_chars(&lossy, 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn osc_with_string_terminator_is_fully_stripped() {
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\\done"), "done");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
     }
 
     #[test]

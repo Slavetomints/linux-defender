@@ -667,7 +667,7 @@ const RUBY_KEYWORDS: &[&str] = &[
     "popen(",
     "spawn(",
     "params[:",
-    "request.GET[",
+    "request.get[", // haystack is lowercased
     "params.fetch(",
 ];
 
@@ -701,7 +701,9 @@ pub(crate) struct LangConfig {
 /// All languages the webshell scanner understands.
 const LANGUAGES: &[LangConfig] = &[
     LangConfig {
-        extensions: &["php", "php3", "php4", "php5", "phtml"],
+        extensions: &[
+            "php", "php3", "php4", "php5", "php7", "php8", "phtml", "pht", "phar",
+        ],
         signatures: PHP_SHELLS,
         keywords: PHP_KEYWORDS,
         exec_keywords: PHP_EXEC_KEYWORDS,
@@ -761,6 +763,9 @@ pub struct SuspiciousFile {
     pub matched_shell_name: Option<&'static str>,
     /// Language label (PHP, ASP, Python, etc.).
     pub lang_label: &'static str,
+    /// The file both runs commands and reads request input: the shape of a
+    /// webshell, as opposed to app code that does one or the other.
+    pub exec_and_input: bool,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -811,10 +816,15 @@ pub fn run(ctx: &DefenderContext) -> Result {
             .map(|n| format!("{} — ", n))
             .unwrap_or_default();
 
+        // A keyword-only hit is High only when the file both executes and
+        // reads request input; one `$_POST[` or one `exec(` is ordinary app
+        // code and was flooding non-packaged shops with High findings.
         let severity = if shell.matched_shell_name.is_some() {
             Severity::Critical
-        } else {
+        } else if shell.exec_and_input {
             Severity::High
+        } else {
+            Severity::Medium
         };
 
         let mtime_label = shell
@@ -890,7 +900,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 shell.keywords.join(", ")
             );
 
-            ctx.log_evidence_file(&shell.location);
+            if severity <= Severity::High {
+                ctx.log_evidence_file(&shell.location);
+            }
 
             let verdict = if shell.matched_shell_name.is_some() {
                 Verdict::Remove
@@ -905,12 +917,16 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 )
             } else {
                 format!(
-                    "This {} file contains {} command-execution primitive(s): {}. \
-                     It is not package-owned (or was modified since install). \
-                     Verify before deleting.",
+                    "This {} file matched {} (score {}){}. It is not package-owned (or was \
+                     modified since install). Verify before deleting.",
                     shell.lang_label,
+                    shell.keywords.join(", "),
                     shell.score,
-                    shell.keywords.join(", ")
+                    if shell.exec_and_input {
+                        ": it both runs commands and reads request input"
+                    } else {
+                        ""
+                    }
                 )
             };
 
@@ -1012,6 +1028,7 @@ pub(crate) fn score_content(
         keywords,
         matched_shell_name: matched_name,
         lang_label: lang.label,
+        exec_and_input: has_exec && has_input,
     })
 }
 

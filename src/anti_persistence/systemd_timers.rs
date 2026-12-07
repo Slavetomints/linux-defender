@@ -303,9 +303,22 @@ fn check_service_exec(
         ctx.log_evidence_line(&service_path.display().to_string(), trimmed);
         ctx.log_evidence_file(service_path);
 
-        // Stop and disable the timer unit
-        ctx.run_remediation(&["systemctl", "stop", unit_name]);
-        ctx.run_remediation(&["systemctl", "disable", unit_name]);
+        // Stop and disable the timer in the manager that runs it: the system
+        // instance, one user's instance, or (global user units) every user's.
+        match unit_scope(timer_path) {
+            UnitScope::System => {
+                ctx.run_remediation(&["systemctl", "stop", unit_name]);
+                ctx.run_remediation(&["systemctl", "disable", unit_name]);
+            }
+            UnitScope::User(user) => {
+                let machine = format!("{user}@");
+                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit_name]);
+                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "disable", unit_name]);
+            }
+            UnitScope::GlobalUser => {
+                ctx.run_remediation(&["systemctl", "--global", "disable", unit_name]);
+            }
+        }
 
         // Remove both files -- unless the timer points at a scored service's
         // unit, in which case only the timer goes; the service file is left
@@ -324,7 +337,15 @@ fn check_service_exec(
             ctx.remove_path_logged(service_path)
         };
         let tmr_removed = ctx.remove_path_logged(timer_path);
-        ctx.run_remediation(&["systemctl", "daemon-reload"]);
+        match unit_scope(timer_path) {
+            UnitScope::User(user) => {
+                let machine = format!("{user}@");
+                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "daemon-reload"]);
+            }
+            _ => {
+                ctx.run_remediation(&["systemctl", "daemon-reload"]);
+            }
+        }
 
         let flag_summary = if reasons.is_empty() {
             format!(
@@ -376,6 +397,36 @@ fn check_service_exec(
         // Only process the first suspicious ExecStart per service file.
         break;
     }
+}
+
+/// Which systemd manager a unit file belongs to.
+#[derive(Debug, PartialEq, Eq)]
+enum UnitScope {
+    /// The system instance (`systemctl`).
+    System,
+    /// One account's user instance (`systemctl --user -M <user>@`).
+    User(String),
+    /// Shared user units under /etc or /usr (`systemctl --global`).
+    GlobalUser,
+}
+
+/// Decide the manager for a unit at `path`.
+fn unit_scope(path: &Path) -> UnitScope {
+    let p = path.to_string_lossy();
+    if p.starts_with("/etc/systemd/user/") || p.contains("/lib/systemd/user/") {
+        return UnitScope::GlobalUser;
+    }
+    if p.contains("/.config/systemd/user/") {
+        let home = p.split("/.config/systemd/user/").next().unwrap_or("");
+        if let Ok(accounts) = collect_accounts()
+            && let Some(a) = accounts
+                .iter()
+                .find(|a| a.home.to_string_lossy().trim_end_matches('/') == home)
+        {
+            return UnitScope::User(a.name.clone());
+        }
+    }
+    UnitScope::System
 }
 
 // ── Detection helpers ─────────────────────────────────────────────────────────
@@ -709,5 +760,25 @@ mod tests {
             Some("innocent.service".into())
         );
         assert_eq!(timer_target("[Timer]\nOnBootSec=5\n"), None);
+    }
+
+    #[test]
+    fn unit_scope_by_location() {
+        assert_eq!(
+            unit_scope(Path::new("/etc/systemd/system/x.timer")),
+            UnitScope::System
+        );
+        assert_eq!(
+            unit_scope(Path::new("/etc/systemd/user/x.timer")),
+            UnitScope::GlobalUser
+        );
+        assert_eq!(
+            unit_scope(Path::new("/usr/lib/systemd/user/x.timer")),
+            UnitScope::GlobalUser
+        );
+        assert_eq!(
+            unit_scope(Path::new("/root/.config/systemd/user/x.timer")),
+            UnitScope::User("root".into())
+        );
     }
 }

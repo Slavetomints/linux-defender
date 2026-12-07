@@ -74,7 +74,7 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("git_hooks", "Malicious git hooks"),
     ("webserver_config", "Webserver config audit"),
     ("php_modules", "PHP extension audit"),
-    ("apt_sources", "APT source integrity"),
+    ("apt_sources", "Package source integrity (apt/dnf)"),
     ("bind_mounts", "Bind/overlay mount detection"),
 ];
 
@@ -323,7 +323,7 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     ),
     (
         "apt_sources",
-        "APT source integrity",
+        "Package source integrity (apt/dnf)",
         false,
         ScanInterval::Frequent,
     ),
@@ -2557,19 +2557,27 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 KeyCode::Char('d') => {
                     if app.tab == Tab::Tools {
                         use crate::tui::tools_view::SelectedTool;
-                        if let SelectedTool::Binary(_) = SelectedTool::from_cursor(app.tools_cursor)
+                        if let SelectedTool::Binary(i) = SelectedTool::from_cursor(app.tools_cursor)
+                            && let Some(tool) = crate::tools::catalog::ALL_TOOLS.get(i)
                         {
-                            use crate::tools::catalog::NFTBUILD;
-                            app.download_status = Some("nftbuild: downloading…".into());
-                            let tool = NFTBUILD.clone();
+                            // Download the tool under the cursor, not always nftbuild.
+                            let tool = (*tool).clone();
+                            app.download_status = Some(format!("{}: downloading…", tool.name));
                             let (dl_tx, dl_rx) = mpsc::channel::<String>();
                             app.download_result_rx = dl_rx;
                             std::thread::spawn(move || {
                                 let msg = match crate::tools::downloader::download(&tool) {
-                                    Ok(result) => {
-                                        format!("nftbuild: downloaded to {}", result.path.display())
-                                    }
-                                    Err(e) => format!("nftbuild: download failed — {}", e),
+                                    Ok(result) => format!(
+                                        "{}: downloaded to {}{}",
+                                        tool.name,
+                                        result.path.display(),
+                                        if result.hash_new {
+                                            " (first download: hash recorded, not verified)"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    Err(e) => format!("{}: download failed — {}", tool.name, e),
                                 };
                                 let _ = dl_tx.send(msg);
                             });
@@ -2580,6 +2588,18 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     if app.tab == Tab::Tools {
                         use crate::tui::tools_view::SelectedTool;
                         match SelectedTool::from_cursor(app.tools_cursor) {
+                            // Only nftbuild has a run action; the others are
+                            // run from a shell.
+                            SelectedTool::Binary(i)
+                                if crate::tools::catalog::ALL_TOOLS
+                                    .get(i)
+                                    .is_some_and(|t| t.name != "nftbuild") =>
+                            {
+                                app.action_feedback = Some(format!(
+                                    "Run {} from a terminal; only nftbuild is applied from here",
+                                    crate::tools::catalog::ALL_TOOLS[i].name
+                                ));
+                            }
                             SelectedTool::Binary(_) => {
                                 // nftbuild applies rules immediately and can cut
                                 // scored services off: require a second press.

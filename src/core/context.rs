@@ -496,7 +496,16 @@ impl DefenderContext {
                 let _ = self.log(&msg);
             }
             Ok(bytes) => {
-                let size_line = format!("  size: {} bytes", bytes.len());
+                // The read is capped at 1 MiB; report the real size and hash
+                // the whole file, or the evidence describes a different file.
+                let full_size = std::fs::metadata(path)
+                    .map(|m| m.len())
+                    .unwrap_or(bytes.len() as u64);
+                let size_line = if full_size > bytes.len() as u64 {
+                    format!("  size: {} bytes (first {} read)", full_size, bytes.len())
+                } else {
+                    format!("  size: {} bytes", bytes.len())
+                };
                 self.log_msg(&size_line);
                 let _ = self.log(&size_line);
 
@@ -517,7 +526,12 @@ impl DefenderContext {
                         let _ = self.log(&l);
                     }
                 } else {
-                    let hash = Self::sha256_hex(&bytes);
+                    let hash = if full_size > bytes.len() as u64 {
+                        crate::backups::hash::hash_file(path)
+                            .unwrap_or_else(|_| Self::sha256_hex(&bytes))
+                    } else {
+                        Self::sha256_hex(&bytes)
+                    };
                     let hash_line = format!("  sha256: {}", hash);
                     self.log_msg(&hash_line);
                     let _ = self.log(&hash_line);
@@ -640,7 +654,8 @@ impl DefenderContext {
 
     /// Remove a specific line from a text file, logging before and after.
     ///
-    /// Matches lines that contain `line_content` (substring match, trimmed).
+    /// Matches lines equal to `line_content` after trimming (not substrings),
+    /// taking a whole `{ ... }` block when the line opens one.
     /// Returns `true` if the line was found and the file was rewritten cleanly.
     pub fn remove_line_from_file_logged(&self, path: &Path, line_content: &str) -> bool {
         if line_content.trim().is_empty() {

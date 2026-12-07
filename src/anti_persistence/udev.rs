@@ -46,8 +46,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
         for (line, command) in executing_rules(contents) {
             // Every program a rule runs is judged, not just the first.
             let mut reasons = suspicious_matches(&command);
-            if references_untrusted_dir(&command) {
+            if crate::core::scan::references_volatile_dir(&command) {
                 reasons.push("runs from a world-writable directory");
+            } else if references_untrusted_dir(&command) {
+                reasons.push("runs from a home directory");
             }
             executing.push(Rule {
                 file: path.clone(),

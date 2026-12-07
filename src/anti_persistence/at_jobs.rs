@@ -187,7 +187,9 @@ fn remove_spool_file_for_job(ctx: &DefenderContext, job_id: &str) -> bool {
     let Ok(id_num) = job_id.parse::<u32>() else {
         return false;
     };
-    let prefix = format!("a{:05x}", id_num);
+    // Spool names are <queue letter><5 hex digits job id>..., and the queue
+    // can be any letter (`at -q b`), not just `a`.
+    let id_hex = format!("{:05x}", id_num);
 
     for dir in AT_SPOOL_DIRS {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -199,17 +201,18 @@ fn remove_spool_file_for_job(ctx: &DefenderContext, job_id: &str) -> bool {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if name.starts_with(&prefix) {
+            let matches = name.len() > 6
+                && name.is_ascii()
+                && name.as_bytes()[0].is_ascii_alphabetic()
+                && name[1..6].eq_ignore_ascii_case(&id_hex);
+            if matches {
                 let _ = Command::new("chattr")
                     .args(["-i", &path.to_string_lossy()])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-                if std::fs::remove_file(&path).is_ok() {
-                    ctx.log_msg(&format!(
-                        "[+] Directly removed spool file: {}",
-                        path.display()
-                    ));
+                // Quarantined, not deleted: it is the job's evidence.
+                if ctx.remove_path_logged(&path) {
                     return true;
                 }
             }

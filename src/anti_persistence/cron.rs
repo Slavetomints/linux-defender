@@ -100,7 +100,28 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 ctx.log_evidence_line(&format!("crontab:{}", user), job);
             }
 
-            // Phase 2: clear any immutable flag, then rewrite crontab with only the benign jobs
+            // Phase 2: save the original, clear any immutable flag, then
+            // rewrite the crontab with only the benign jobs. The copy keeps
+            // the "move, never delete" promise: a wrong call is one
+            // `crontab -u <user> <copy>` away from undone.
+            match crate::core::context::quarantine_copy(&crontab_path) {
+                Ok(saved) => {
+                    let msg = format!("  original crontab saved to {}", saved.display());
+                    ctx.log_msg(&msg);
+                    let _ = ctx.log(&msg);
+                }
+                Err(e) => {
+                    // No spool file (or unreadable): keep a text copy instead.
+                    let backup = crate::core::log_path(&format!("crontab-{user}.bak"));
+                    let text = render_crontab(&lines);
+                    let saved = std::fs::write(&backup, &text).is_ok();
+                    ctx.log_msg(&format!(
+                        "  could not copy spool file ({e}); text backup {}: {}",
+                        if saved { "written to" } else { "FAILED for" },
+                        backup.display()
+                    ));
+                }
+            }
             try_clear_immutable(&crontab_path);
             // Keep every original line (comments, MAILTO=, PATH=) except the
             // jobs being removed.
@@ -130,14 +151,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
                         Severity::High,
                         "cron",
                         format!(
-                            "Cron backdoor REMOVED for {}: {} ({})",
+                            "Cron backdoor {} for {}: {}",
+                            if rewrite_ok && !still_present {
+                                "REMOVED"
+                            } else {
+                                "FOUND (removal failed)"
+                            },
                             user,
                             crate::core::truncate_chars(job, 60),
-                            if rewrite_ok && !still_present {
-                                "removed"
-                            } else {
-                                "NOT removed"
-                            },
                         ),
                         format!(
                             "user: {}\njob: {}\npatterns: {}\nremoved: {}",
@@ -153,13 +174,27 @@ pub fn run(ctx: &DefenderContext) -> Result {
                     .with_context("removed", (rewrite_ok && !still_present).to_string())
                     .with_context("crontab mtime", mtime_label.clone())
                     .with_verdict(
-                        Verdict::Remove,
-                        format!(
-                            "Suspicious cron job for {} matched patterns [{}]. \
-                             Crontab was rewritten to remove it. Evidence and proof logged.",
-                            user,
-                            patterns.join(", ")
-                        ),
+                        if rewrite_ok && !still_present {
+                            Verdict::Remove
+                        } else {
+                            Verdict::Investigate
+                        },
+                        if rewrite_ok && !still_present {
+                            format!(
+                                "Suspicious cron job for {} matched patterns [{}]. The crontab \
+                                 was rewritten without it (original saved). Evidence and proof logged.",
+                                user,
+                                patterns.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "Suspicious cron job for {} matched patterns [{}] but could not be \
+                                 removed. Remove it with `crontab -e -u {}`.",
+                                user,
+                                patterns.join(", "),
+                                user
+                            )
+                        },
                     ),
                 );
             }

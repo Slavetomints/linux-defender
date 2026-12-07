@@ -61,15 +61,33 @@ pub fn owning_package(path_str: &str, pm: PkgManager) -> Option<String> {
             }
         }
         PkgManager::Dpkg => {
-            let out = Command::new("dpkg")
-                .args(["-S", path_str])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
+            // On merged-/usr systems a file packaged as /bin/x is reached as
+            // /usr/bin/x (canonicalize gives the latter), and dpkg only knows
+            // the packaged path. Try the other spelling too.
+            let mut candidates = vec![path_str.to_string()];
+            for (a, b) in [
+                ("/usr/bin/", "/bin/"),
+                ("/usr/sbin/", "/sbin/"),
+                ("/usr/lib/", "/lib/"),
+                ("/usr/lib64/", "/lib64/"),
+            ] {
+                if let Some(rest) = path_str.strip_prefix(a) {
+                    candidates.push(format!("{b}{rest}"));
+                } else if let Some(rest) = path_str.strip_prefix(b) {
+                    candidates.push(format!("{a}{rest}"));
+                }
             }
-            parse_dpkg_search(&String::from_utf8_lossy(&out.stdout))
+            candidates.into_iter().find_map(|p| {
+                let out = Command::new("dpkg")
+                    .args(["-S", &p])
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                parse_dpkg_search(&String::from_utf8_lossy(&out.stdout))
+            })
         }
         PkgManager::Unknown => None,
     }

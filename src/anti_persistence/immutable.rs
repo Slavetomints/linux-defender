@@ -87,13 +87,16 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     // Sweep home directories for hidden immutable files (attacker-planted backdoors).
     if let Ok(contents) = std::fs::read_to_string("/etc/passwd") {
+        // Many service accounts share a home (/, /usr/sbin, /var/lib); sweep
+        // each directory once.
+        let mut seen = std::collections::HashSet::new();
         for line in contents.lines() {
             let fields: Vec<&str> = line.split(':').collect();
             if fields.len() < 6 {
                 continue;
             }
             let home = fields[5];
-            if home.is_empty() || home == "/" {
+            if home.is_empty() || home == "/" || !seen.insert(home.to_string()) {
                 continue;
             }
             sweep_hidden(ctx, home);

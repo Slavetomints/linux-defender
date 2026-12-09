@@ -19,11 +19,13 @@ pub mod initramfs;
 pub mod kernel_modules;
 pub mod ld_preload;
 pub mod ld_so_conf;
+pub mod login_hooks;
 pub mod logrotate;
 pub mod mail_intercept;
 pub mod pam;
 pub mod polkit;
 pub mod prompt_command;
+pub mod python_startup;
 pub mod rc_local;
 pub mod shell_aliases;
 pub mod ssh_config;
@@ -69,6 +71,12 @@ pub struct CliArgs {
     /// Check ld.so.conf for library search paths an attacker can write to
     #[arg(long)]
     pub ld_so_conf: bool,
+    /// Check ssh rc, update-motd.d, environment.d, fish and X session login hooks
+    #[arg(long)]
+    pub login_hooks: bool,
+    /// Find unpackaged Python startup hooks (.pth, sitecustomize, usercustomize)
+    #[arg(long)]
+    pub python_startup: bool,
     /// Check /etc/rc.local for malicious commands
     #[arg(long)]
     pub rc_local: bool,
@@ -152,12 +160,14 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         ("kernel_modules", args.kernel_modules, kernel_modules::run),
         ("ld_preload", args.ld_preload, ld_preload::run),
         ("ld_so_conf", args.ld_so_conf, ld_so_conf::run),
+        ("login_hooks", args.login_hooks, login_hooks::run),
         ("logrotate", args.logrotate, logrotate::run),
         ("mail_intercept", args.mail_intercept, mail_intercept::run),
         ("pam", args.pam, pam::run),
         ("webshells", args.webshells, webshells::run),
         ("polkit", args.polkit, polkit::run),
         ("prompt_command", args.prompt_command, prompt_command::run),
+        ("python_startup", args.python_startup, python_startup::run),
         ("rc_local", args.rc_local, rc_local::run),
         ("shell_aliases", args.shell_aliases, shell_aliases::run),
         ("ssh_config", args.ssh_config, ssh_config::run),
@@ -216,12 +226,14 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "kernel_modules" => kernel_modules::run(ctx),
         "ld_preload" => ld_preload::run(ctx),
         "ld_so_conf" => ld_so_conf::run(ctx),
+        "login_hooks" => login_hooks::run(ctx),
         "logrotate" => logrotate::run(ctx),
         "mail_intercept" => mail_intercept::run(ctx),
         "pam" => pam::run(ctx),
         "webshells" => webshells::run(ctx),
         "polkit" => polkit::run(ctx),
         "prompt_command" => prompt_command::run(ctx),
+        "python_startup" => python_startup::run(ctx),
         "rc_local" => rc_local::run(ctx),
         "shell_aliases" => shell_aliases::run(ctx),
         "ssh_config" => ssh_config::run(ctx),

@@ -20,6 +20,7 @@ const NO_ROOT_STEPS: &[&str] = &[
     "--package-integrity",
     "--reset-shell-profiles",
     "--change-passwords",
+    "--purge-schedulers",
 ];
 
 /// Flags that require root; tested separately with `#[ignore]`.

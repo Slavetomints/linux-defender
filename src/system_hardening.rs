@@ -14,6 +14,7 @@ pub mod mounts;
 pub mod packages;
 pub mod passwords;
 pub mod programs;
+pub mod schedulers;
 pub mod services;
 pub mod sessions;
 pub mod shell_profiles;
@@ -50,6 +51,10 @@ pub struct CliArgs {
     /// Change root's and the invoking user's passwords after a keystroke-capture check (CLI only)
     #[arg(long)]
     pub change_passwords: bool,
+
+    /// Archive every scheduled job, then stop cron/at/anacron, mask timers and delete jobs, asking first
+    #[arg(long)]
+    pub purge_schedulers: bool,
 
     /// Reset account shell startup files to /etc/skel and /etc/environment to PATH, asking first
     #[arg(long)]
@@ -94,6 +99,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.change_passwords {
         passwords::run(ctx)?;
+    }
+    if args.purge_schedulers {
+        schedulers::run(ctx)?;
     }
     if args.reset_shell_profiles {
         shell_profiles::run(ctx)?;

@@ -159,6 +159,7 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--services` | yes | Enumerates enabled systemd units, disables anything not on the box-type allow-list |
 | `--programs` | no | `chmod 750` on compilers (`gcc`, `g++`, `clang`), network tools (`nmap`, `nc`, `curl`, `wget`), package managers |
 | `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/99-defender-hardening.conf`, locks cron to root only |
+| `--kill-sessions` | yes | Finds other login sessions in `/proc` (terminals, ttyless sshd sessions, user tmux/screen servers, outbound `ssh` tunnels) and asks before killing each; the TUI only reports them |
 | `--install-tools` | — | Downloads the team's `nftbuild` firewall script |
 
 ### `backups`

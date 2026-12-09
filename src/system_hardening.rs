@@ -11,6 +11,7 @@ pub mod configs;
 pub mod install_tools;
 pub mod programs;
 pub mod services;
+pub mod sessions;
 pub mod user_perms;
 
 #[derive(Args, Debug)]
@@ -33,6 +34,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub configs: bool,
 
+    /// List other login sessions (including ttyless ssh and tmux) and offer to kill each
+    #[arg(long)]
+    pub kill_sessions: bool,
+
     /// Download the hardening toolchain used by the team
     #[arg(long)]
     pub install_tools: bool,
@@ -51,6 +56,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.configs {
         configs::run(ctx)?;
+    }
+    if args.kill_sessions {
+        sessions::run(ctx)?;
     }
     if args.install_tools {
         println!("[+] Installing hardening tools");

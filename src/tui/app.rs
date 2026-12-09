@@ -140,6 +140,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::OnDemand,
     ),
     (
+        "ld_so_conf",
+        "Loader search path (ld.so.conf)",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
         "immutable",
         "Immutable file flags",
         true,

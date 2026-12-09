@@ -17,6 +17,7 @@ const NO_ROOT_STEPS: &[&str] = &[
     "--mounts",
     "--kill-sessions",
     "--block-lpe-modules",
+    "--package-integrity",
 ];
 
 /// Flags that require root; tested separately with `#[ignore]`.

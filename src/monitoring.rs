@@ -23,6 +23,7 @@ pub mod error_log;
 pub mod fail2ban;
 pub mod git_hooks;
 pub mod hidden_elf;
+pub mod hidden_pids;
 pub mod malicious_binaries;
 pub mod network_watch;
 pub mod outbound_connections;
@@ -106,6 +107,10 @@ pub struct CliArgs {
     /// Cross-check /proc PID list and listening ports against ps/ss for rootkit evidence
     #[arg(long)]
     pub rootkit_cross_check: bool,
+
+    /// Find live PIDs (kill 0) that the /proc listing hides
+    #[arg(long)]
+    pub hidden_pids: bool,
 
     /// Verify critical package file checksums and audit PHP extensions for unpackaged .so files
     #[arg(long)]
@@ -210,6 +215,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     if args.all || args.rootkit_cross_check {
         run_module("rootkit_cross_check", ctx)?;
     }
+    if args.all || args.hidden_pids {
+        run_module("hidden_pids", ctx)?;
+    }
     if args.all || args.malicious_binaries {
         run_module("malicious_binaries", ctx)?;
     }
@@ -270,6 +278,7 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "attacker_tools" => attacker_tools::run(ctx),
         "c2_detection" => c2_detection::run(ctx),
         "rootkit_cross_check" => rootkit_cross_check::run(ctx),
+        "hidden_pids" => hidden_pids::run(ctx),
         "malicious_binaries" => malicious_binaries::run(ctx),
         "proc_maps" => proc_maps::run(ctx),
         "binary_integrity" => binary_integrity::run(ctx),

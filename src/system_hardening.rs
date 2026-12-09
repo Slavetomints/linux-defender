@@ -11,6 +11,7 @@ pub mod configs;
 pub mod install_tools;
 pub mod lpe_modules;
 pub mod mounts;
+pub mod packages;
 pub mod programs;
 pub mod services;
 pub mod sessions;
@@ -35,6 +36,14 @@ pub struct CliArgs {
     /// Deploy hardened service configs
     #[arg(long)]
     pub configs: bool,
+
+    /// Verify login, privilege and boot packages; offer to reinstall tampered ones
+    #[arg(long)]
+    pub package_integrity: bool,
+
+    /// Compare critical packages byte for byte with signed copies from the mirror (dpkg)
+    #[arg(long)]
+    pub verify_signed_packages: bool,
 
     /// Block kernel modules with known privilege escalations until reboot, asking first
     #[arg(long)]
@@ -66,6 +75,12 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.configs {
         configs::run(ctx)?;
+    }
+    if args.package_integrity {
+        packages::run(ctx)?;
+    }
+    if args.verify_signed_packages {
+        packages::run_signed(ctx)?;
     }
     if args.block_lpe_modules {
         lpe_modules::run(ctx)?;

@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use crate::core::{DefenderContext, Finding, Result, Severity};
+use crate::core::{Action, BoxType, DefenderContext, Finding, Result, Severity, Verdict};
 
 /// Hardened sshd_config key-value pairs to enforce.
 const SSH_SETTINGS: &[(&str, &str)] = &[
@@ -17,22 +17,119 @@ const SSH_SETTINGS: &[(&str, &str)] = &[
     ("AllowAgentForwarding", "no"),
 ];
 
-/// Kernel hardening parameters written as a sysctl drop-in.
-const SYSCTL_CONF: &str = "net.ipv4.tcp_syncookies = 1\n\
-net.ipv4.conf.all.rp_filter = 1\n\
-net.ipv4.conf.default.rp_filter = 1\n\
-kernel.dmesg_restrict = 1\n\
-fs.protected_hardlinks = 1\n\
-fs.protected_symlinks = 1\n\
-kernel.yama.ptrace_scope = 1\n\
-net.ipv4.conf.all.accept_redirects = 0\n\
-net.ipv6.conf.all.accept_redirects = 0\n";
+/// Kernel hardening parameters written as a sysctl drop-in, one
+/// `key = value` per line. A leading `-` marks a key some kernels lack:
+/// `sysctl` ignores a failure to set it, and the read-back skips it when
+/// absent.
+///
+/// IP forwarding is deliberately absent: routers, Docker and VPN hosts need
+/// it, and turning it off takes their scored services down. It is reported
+/// instead, see [`forwarding_finding`].
+const SYSCTL_CONF: &str = "\
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+kernel.randomize_va_space = 2
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.sysrq = 0
+kernel.yama.ptrace_scope = 2
+-dev.tty.legacy_tiocsti = 0
+kernel.unprivileged_bpf_disabled = 1
+net.core.bpf_jit_harden = 2
+fs.suid_dumpable = 0
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+-net.mptcp.enabled = 0
+-net.ipv4.tcp_migrate_req = 0
+-kernel.kexec_load_disabled = 1
+-kernel.perf_event_paranoid = 3
+-kernel.io_uring_disabled = 2
+-kernel.apparmor_restrict_unprivileged_userns = 1
+";
+
+/// Path for the sysctl hardening drop-in file. `sysctl --system` applies
+/// files in name order and the last value wins, so the name must sort after
+/// distribution files such as Ubuntu's `99-protect-links.conf`.
+const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/zz-defender-hardening.conf";
+
+/// Name earlier versions wrote; it lost to `99-protect-links.conf` and is
+/// removed so two copies of the settings do not drift apart.
+const OLD_SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-defender-hardening.conf";
+
+/// Disables core dumps, which can write a process's secrets to disk;
+/// `fs.suid_dumpable` only covers setuid programs.
+const NO_CORE_PATH: &str = "/etc/security/limits.d/99-defender-nocore.conf";
+
+/// One sysctl key the drop-in sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysctlKey<'a> {
+    /// Dotted key, e.g. `kernel.kptr_restrict`.
+    pub key: &'a str,
+    /// Value written.
+    pub want: &'a str,
+    /// Whether the key may be missing on this kernel.
+    pub optional: bool,
+}
+
+/// Parse `key = value` lines, with the optional `-` prefix.
+pub fn sysctl_keys(conf: &str) -> Vec<SysctlKey<'_>> {
+    conf.lines()
+        .filter_map(|line| {
+            let (optional, line) = match line.trim().strip_prefix('-') {
+                Some(l) => (true, l),
+                None => (false, line.trim()),
+            };
+            let (key, want) = line.split_once('=')?;
+            Some(SysctlKey {
+                key: key.trim(),
+                want: want.trim(),
+                optional,
+            })
+        })
+        .filter(|k| !k.key.is_empty() && !k.key.starts_with('#'))
+        .collect()
+}
+
+/// Keys whose live value is not the one written, with that value (`None`
+/// when unreadable). `read` returns a key's live value. Optional keys that
+/// cannot be read are skipped: the kernel does not have them.
+pub fn sysctl_mismatches<'a>(
+    keys: &[SysctlKey<'a>],
+    read: impl Fn(&str) -> Option<String>,
+) -> Vec<(SysctlKey<'a>, Option<String>)> {
+    keys.iter()
+        .filter_map(|k| match read(k.key) {
+            Some(v) if v.split_whitespace().eq(k.want.split_whitespace()) => None,
+            Some(v) => Some((k.clone(), Some(v.trim().to_string()))),
+            None if k.optional => None,
+            None => Some((k.clone(), None)),
+        })
+        .collect()
+}
+
+/// Live value of a dotted sysctl key from `/proc/sys`.
+fn read_sysctl(key: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/sys/{}", key.replace('.', "/"))).ok()
+}
 
 /// Path to the main SSH daemon configuration file.
 const SSHD_CONFIG_PATH: &str = "/etc/ssh/sshd_config";
-
-/// Path for the sysctl hardening drop-in file.
-const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-defender-hardening.conf";
 
 /// Apply or update a single `key value` directive in an sshd_config-format string.
 ///
@@ -237,18 +334,29 @@ fn harden_sshd(ctx: &DefenderContext) {
     );
 }
 
-/// Write the sysctl hardening drop-in and apply it immediately.
+/// Write the sysctl hardening drop-in, apply it, and read every key back:
+/// a later file or a running service may set a different value.
 fn harden_sysctl(ctx: &DefenderContext) {
     ctx.log_msg("[+] Writing sysctl hardening configuration...");
 
-    let path = Path::new(SYSCTL_CONF_PATH);
-    if let Err(e) = std::fs::write(path, SYSCTL_CONF) {
+    if let Err(e) = std::fs::write(SYSCTL_CONF_PATH, SYSCTL_CONF) {
         ctx.log_msg(&format!("[!] Failed to write {}: {}", SYSCTL_CONF_PATH, e));
         return;
     }
     ctx.log_msg(&format!("[+] Wrote {}", SYSCTL_CONF_PATH));
+    if Path::new(OLD_SYSCTL_CONF_PATH).exists() {
+        ctx.remove_path_logged(Path::new(OLD_SYSCTL_CONF_PATH));
+    }
+    if let Err(e) = std::fs::write(NO_CORE_PATH, "* hard core 0\n") {
+        ctx.log_msg(&format!(
+            "[!] Failed to write {}: {} — core dumps stay enabled",
+            NO_CORE_PATH, e
+        ));
+    }
 
-    let applied = ctx.run_remediation(&["sysctl", "-p", SYSCTL_CONF_PATH]);
+    let applied = ctx.run_remediation(&["sysctl", "--system"]);
+    let keys = sysctl_keys(SYSCTL_CONF);
+    let mismatches = sysctl_mismatches(&keys, read_sysctl);
 
     ctx.emit(
         Finding::new(
@@ -256,18 +364,74 @@ fn harden_sysctl(ctx: &DefenderContext) {
             "configs",
             format!("Deployed sysctl hardening to {}", SYSCTL_CONF_PATH),
             format!(
-                "Wrote kernel hardening parameters (syncookies, rp_filter, ptrace_scope, etc.). \
-                 Applied immediately: {}",
+                "Wrote {} kernel hardening parameters (syncookies, rp_filter, kptr_restrict, \
+                 ptrace_scope, unprivileged BPF, protected links, etc.). Applied: {}. \
+                 Live values differing: {}",
+                keys.len(),
                 if applied {
                     "yes"
                 } else {
-                    "no — run `sysctl -p` manually"
-                }
+                    "no — run `sysctl --system` manually"
+                },
+                mismatches.len()
             ),
         )
         .with_context("path", SYSCTL_CONF_PATH)
         .with_context("applied", if applied { "true" } else { "false" }),
     );
+
+    for (k, live) in &mismatches {
+        let now = live.as_deref().unwrap_or("unreadable");
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "configs",
+                format!("sysctl {} is {} not {}", k.key, now, k.want),
+                format!("key: {}\nwanted: {}\nlive: {}", k.key, k.want, now),
+            )
+            .with_context("key", k.key)
+            .with_verdict(
+                Verdict::Investigate,
+                format!(
+                    "Another sysctl file, or something running, set {} after this tool. \
+                     Find it with `grep -r {} /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d \
+                     /etc/sysctl.conf`.",
+                    k.key, k.key
+                ),
+            )
+            .with_action(Action::Manual(format!("sysctl -w {}={}", k.key, k.want))),
+        );
+    }
+
+    if let Some(f) = forwarding_finding(ctx.box_type(), read_sysctl("net.ipv4.ip_forward")) {
+        ctx.emit(f);
+    }
+}
+
+/// A finding when IPv4 forwarding is on outside a router. Forwarding lets
+/// the box route traffic between networks; Docker and VPNs turn it on too,
+/// so it is reported rather than switched off.
+fn forwarding_finding(box_type: BoxType, live: Option<String>) -> Option<Finding> {
+    if box_type == BoxType::Router || live?.trim() != "1" {
+        return None;
+    }
+    Some(
+        Finding::new(
+            Severity::Medium,
+            "configs",
+            "IPv4 forwarding is on",
+            "net.ipv4.ip_forward = 1",
+        )
+        .with_context("key", "net.ipv4.ip_forward")
+        .with_verdict(
+            Verdict::Investigate,
+            "This box routes packets between interfaces. Docker, libvirt and VPNs \
+             need that; if none runs here, an attacker may be pivoting through it.",
+        )
+        .with_action(Action::Manual(
+            "sysctl -w net.ipv4.ip_forward=0".to_string(),
+        )),
+    )
 }
 
 /// Restrict cron access so only root can schedule jobs.
@@ -464,6 +628,63 @@ AllowAgentForwarding yes\n";
         assert!(SYSCTL_CONF.contains("accept_redirects"));
         assert!(SYSCTL_CONF.contains("protected_hardlinks"));
         assert!(SYSCTL_CONF.contains("protected_symlinks"));
+        assert!(SYSCTL_CONF.contains("fs.protected_fifos = 2"));
+        assert!(
+            !SYSCTL_CONF.contains("ip_forward"),
+            "would take routers and Docker down"
+        );
+    }
+
+    #[test]
+    fn the_drop_in_sorts_after_distribution_files() {
+        let name = SYSCTL_CONF_PATH.rsplit('/').next().unwrap();
+        for distro in ["99-protect-links.conf", "99-sysctl.conf", "50-default.conf"] {
+            assert!(name > distro, "{name} must sort after {distro}");
+        }
+    }
+
+    #[test]
+    fn every_conf_line_parses_and_optional_keys_are_marked() {
+        let keys = sysctl_keys(SYSCTL_CONF);
+        assert_eq!(keys.len(), SYSCTL_CONF.lines().count());
+        let tiocsti = keys
+            .iter()
+            .find(|k| k.key == "dev.tty.legacy_tiocsti")
+            .unwrap();
+        assert!(tiocsti.optional);
+        assert_eq!(tiocsti.want, "0");
+        assert!(
+            !keys
+                .iter()
+                .find(|k| k.key == "kernel.sysrq")
+                .unwrap()
+                .optional
+        );
+    }
+
+    #[test]
+    fn mismatches_report_overrides_and_missing_required_keys_only() {
+        let keys = sysctl_keys("a.b = 1\n-c.d = 0\ne.f = 2\ng.h = 1 2\n");
+        let live = |k: &str| match k {
+            "a.b" => Some("1\n".to_string()),
+            "e.f" => Some("1\n".to_string()),
+            "g.h" => Some("1\t2\n".to_string()),
+            _ => None,
+        };
+        let m = sysctl_mismatches(&keys, live);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].0.key, "e.f");
+        assert_eq!(m[0].1.as_deref(), Some("1"));
+        let required_missing = sysctl_mismatches(&sysctl_keys("x.y = 1"), |_| None);
+        assert_eq!(required_missing[0].1, None);
+    }
+
+    #[test]
+    fn forwarding_is_reported_except_on_routers() {
+        assert!(forwarding_finding(BoxType::Web, Some("1\n".into())).is_some());
+        assert!(forwarding_finding(BoxType::Web, Some("0\n".into())).is_none());
+        assert!(forwarding_finding(BoxType::Router, Some("1\n".into())).is_none());
+        assert!(forwarding_finding(BoxType::General, None).is_none());
     }
 
     #[test]

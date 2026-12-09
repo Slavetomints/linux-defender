@@ -158,7 +158,7 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--user-permissions` | yes | Locks unused accounts, fixes `/etc/passwd` / `/etc/shadow` / `/etc/sudoers` permissions, deploys `umask 027` |
 | `--services` | yes | Enumerates enabled systemd units, disables anything not on the box-type allow-list |
 | `--programs` | no | `chmod 750` on compilers (`gcc`, `g++`, `clang`), network tools (`nmap`, `nc`, `curl`, `wget`), package managers |
-| `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/99-defender-hardening.conf`, locks cron to root only |
+| `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/zz-defender-hardening.conf` (35 kernel and network keys, read back after applying; IP forwarding is reported, not changed) and disables core dumps, locks cron to root only |
 | `--mounts` | yes | Remounts `/tmp`, `/var/tmp` and `/dev/shm` `noexec,nosuid,nodev` and `/proc` `hidepid=2`, then adds fstab lines for the ones fstab does not define; asks before each change, and the TUI only reports |
 | `--kill-sessions` | yes | Finds other login sessions in `/proc` (terminals, ttyless sshd sessions, user tmux/screen servers, outbound `ssh` tunnels) and asks before killing each; the TUI only reports them |
 | `--install-tools` | — | Downloads the team's `nftbuild` firewall script |

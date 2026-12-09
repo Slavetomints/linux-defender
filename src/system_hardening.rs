@@ -10,6 +10,7 @@ use crate::core::{DefenderContext, Result};
 pub mod configs;
 pub mod install_tools;
 pub mod lpe_modules;
+pub mod memory_only;
 pub mod mounts;
 pub mod package_cleanup;
 pub mod packages;
@@ -19,6 +20,7 @@ pub mod schedulers;
 pub mod services;
 pub mod sessions;
 pub mod shell_profiles;
+pub mod temp_cleanup;
 pub mod user_perms;
 
 #[derive(Args, Debug)]
@@ -72,6 +74,14 @@ pub struct CliArgs {
     /// Install pending security updates for kernel, auth and service packages, asking first (apt)
     #[arg(long)]
     pub security_upgrade: bool,
+
+    /// Kill processes running from memfd, deleted or unpackaged temp/home binaries, asking for each
+    #[arg(long)]
+    pub stop_memory_only: bool,
+
+    /// Quarantine the contents of /tmp, /var/tmp, /dev/shm, /var/crash and /root/.cache, asking first
+    #[arg(long)]
+    pub clean_temp: bool,
 
     /// Block kernel modules with known privilege escalations until reboot, asking first
     #[arg(long)]
@@ -127,6 +137,12 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.security_upgrade {
         package_cleanup::run_upgrade(ctx)?;
+    }
+    if args.stop_memory_only {
+        memory_only::run(ctx)?;
+    }
+    if args.clean_temp {
+        temp_cleanup::run(ctx)?;
     }
     if args.block_lpe_modules {
         lpe_modules::run(ctx)?;

@@ -404,6 +404,8 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("reset_shell_profiles", "Reset Shell Startup Files"),
     ("purge_schedulers", "Archive & Stop Schedulers"),
     ("block_lpe_modules", "Block Kernel LPE Modules"),
+    ("stop_memory_only", "Memory-Only Processes"),
+    ("clean_temp", "Clean Temp Directories"),
     ("mounts", "Harden Temp & /proc Mounts"),
     ("kill_sessions", "Other Login Sessions"),
 ];
@@ -1465,6 +1467,8 @@ impl App {
                 change_passwords: false,
                 purge_schedulers: step_id == "purge_schedulers",
                 block_lpe_modules: step_id == "block_lpe_modules",
+                stop_memory_only: step_id == "stop_memory_only",
+                clean_temp: step_id == "clean_temp",
                 mounts: step_id == "mounts",
                 kill_sessions: step_id == "kill_sessions",
                 install_tools: false,

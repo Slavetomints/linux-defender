@@ -194,7 +194,7 @@ pub fn group<'a>(hits: &[(&'a Proc, Kind)]) -> Vec<Session<'a>> {
 }
 
 /// Every readable process in `/proc`.
-fn snapshot() -> Vec<Proc> {
+pub(crate) fn snapshot() -> Vec<Proc> {
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()

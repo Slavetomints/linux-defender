@@ -56,10 +56,10 @@ Launch with no subcommand. Eight tabs, `1`–`8` to switch:
 |---|---|---|
 | **Dashboard** | `1` | Live service status for all scored ports, sessions, auth events |
 | **Logs** | `2` | Tail live log streams across multiple panes |
-| **Scan** | `3` | Run any combination of the 47 scan modules; browse findings with detail view |
+| **Scan** | `3` | Run any combination of the 54 scan modules; browse findings with detail view |
 | **Hardening** | `4` | Apply hardening steps (user perms, disable services, restrict programs, deploy configs) |
 | **Backups** | `5` | Run targeted backups; live output log |
-| **Monitor** | `6` | Run any of 26 monitoring modules on demand |
+| **Monitor** | `6` | Run any of 28 monitoring modules on demand |
 | **Tools** | `7` | Download and run companion tools |
 | **Svc Restore** | `8` | Reinstall scored services from scratch (Postfix, Dovecot, Splunk, OpenCart, PrestaShop) |
 

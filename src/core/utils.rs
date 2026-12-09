@@ -117,6 +117,44 @@ pub fn prompt_yes(question: &str) -> Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
+/// Read one line from the controlling terminal with echo off, for secrets.
+///
+/// Uses `/dev/tty` rather than stdin so nothing redirected can supply or
+/// capture the answer. Returns `None` when there is no terminal or on EOF.
+/// Echo is restored before returning.
+pub fn prompt_hidden(prompt: &str) -> Option<String> {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let fd = tty.as_raw_fd();
+    let _ = write!(tty, "{prompt}");
+    let _ = tty.flush();
+    // SAFETY: termios is plain data; tcgetattr fills it or fails.
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let have = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
+    if have {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: fd is the open tty; quiet is a valid termios copy.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::BufReader::new(&tty).read_line(&mut line);
+    if have {
+        // SAFETY: restores the attributes read above on the same fd.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
+    }
+    let _ = writeln!(tty);
+    read.ok()
+        .filter(|n| *n > 0)
+        .map(|_| line.trim_end_matches(['\n', '\r']).to_string())
+}
+
 /// Ask the operator for a free-form string value.
 pub fn prompt_string(question: &str) -> Result<String> {
     print!("{}\n> ", question);

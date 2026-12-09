@@ -19,6 +19,7 @@ const NO_ROOT_STEPS: &[&str] = &[
     "--block-lpe-modules",
     "--package-integrity",
     "--reset-shell-profiles",
+    "--change-passwords",
 ];
 
 /// Flags that require root; tested separately with `#[ignore]`.

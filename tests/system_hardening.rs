@@ -11,7 +11,13 @@ use tempfile::TempDir;
 use common::run_cli;
 
 /// Flags that run real work but do not require root to exit cleanly.
-const NO_ROOT_STEPS: &[&str] = &["--programs", "--configs", "--mounts", "--kill-sessions"];
+const NO_ROOT_STEPS: &[&str] = &[
+    "--programs",
+    "--configs",
+    "--mounts",
+    "--kill-sessions",
+    "--block-lpe-modules",
+];
 
 /// Flags that require root; tested separately with `#[ignore]`.
 const ROOT_STEPS: &[&str] = &["--user-permissions", "--services"];

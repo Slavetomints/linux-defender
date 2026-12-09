@@ -396,6 +396,7 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("services", "Disable Unnecessary Services"),
     ("programs", "Restrict Dangerous Programs"),
     ("configs", "Deploy Hardened Configs"),
+    ("block_lpe_modules", "Block Kernel LPE Modules"),
     ("mounts", "Harden Temp & /proc Mounts"),
     ("kill_sessions", "Other Login Sessions"),
 ];
@@ -1448,6 +1449,7 @@ impl App {
                 services: step_id == "services",
                 programs: step_id == "programs",
                 configs: step_id == "configs",
+                block_lpe_modules: step_id == "block_lpe_modules",
                 mounts: step_id == "mounts",
                 kill_sessions: step_id == "kill_sessions",
                 install_tools: false,

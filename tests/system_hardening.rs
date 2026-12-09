@@ -24,6 +24,8 @@ const NO_ROOT_STEPS: &[&str] = &[
     "--purge-remote-tools",
     "--remove-snap",
     "--security-upgrade",
+    "--stop-memory-only",
+    "--clean-temp",
 ];
 
 /// Flags that require root; tested separately with `#[ignore]`.

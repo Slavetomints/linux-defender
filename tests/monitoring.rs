@@ -18,6 +18,7 @@ const MONITORS: &[&str] = &[
     "--pspy",
     "--network",
     "--hidden-pids",
+    "--keyloggers",
 ];
 
 #[test]

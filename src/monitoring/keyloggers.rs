@@ -1,0 +1,240 @@
+//! Keystroke and terminal capture.
+//!
+//! Two live signs that someone is reading what is typed on this box:
+//!
+//! - A process attached with `ptrace` to another (`TracerPid` in its status).
+//!   A tracer reads the tracee's memory and system calls, so one attached to a
+//!   shell, `sshd` or `sudo` sees passwords as they are typed. Debuggers this
+//!   tool's own ancestors run (an operator's `strace` session around it) are
+//!   left out.
+//! - A running terminal or keystroke recorder (`logkeys`, `ttysnoop`, ...).
+//!   `script` is on the list too: it is ordinary, but it records a whole
+//!   terminal session, typed passwords included.
+//!
+//! Read-only. Findings carry the `kill` to run.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::core::scan::read_text_file;
+use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict};
+
+/// Process names (`comm`) of terminal and keystroke recorders.
+const SNIFFERS: &[&str] = &[
+    "logkeys",
+    "lkl",
+    "keylogger",
+    "ttysnoop",
+    "ttyrec",
+    "script",
+    "sniffkeys",
+    "pykeylogger",
+];
+
+/// A live process, as much of it as this check needs.
+#[derive(Debug, Clone)]
+pub struct Proc {
+    /// Process id.
+    pub pid: u32,
+    /// Short name from `/proc/<pid>/comm`.
+    pub comm: String,
+    /// Executable path, or empty when unreadable.
+    pub exe: String,
+    /// The process tracing this one, 0 for none.
+    pub tracer: u32,
+    /// Parent process id.
+    pub ppid: u32,
+}
+
+/// Report foreign `ptrace` tracers and known keystroke recorders.
+pub fn run(ctx: &DefenderContext) -> Result {
+    let procs: Vec<Proc> = pids().into_iter().filter_map(read_proc).collect();
+    let ancestors = ancestors_of(std::process::id(), &procs);
+
+    let mut flagged = 0;
+    for p in foreign_traces(&procs, &ancestors) {
+        let tracer = procs.iter().find(|t| t.pid == p.tracer);
+        flagged += 1;
+        report_trace(ctx, p, tracer);
+    }
+    for p in sniffers(&procs, &ancestors) {
+        flagged += 1;
+        report_sniffer(ctx, p);
+    }
+
+    ctx.log_msg(&format!(
+        "[✓] Keystroke capture check: {} process(es) inspected, {flagged} finding(s)",
+        procs.len()
+    ));
+    Ok(())
+}
+
+/// Numeric entries of `/proc`.
+fn pids() -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// Read one process from `/proc`, or `None` if it exited meanwhile.
+fn read_proc(pid: u32) -> Option<Proc> {
+    let status = read_text_file(Path::new(&format!("/proc/{pid}/status")))?;
+    let comm = read_text_file(Path::new(&format!("/proc/{pid}/comm")))
+        .map(|c| c.trim().to_string())
+        .unwrap_or_default();
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    Some(Proc {
+        pid,
+        comm,
+        exe,
+        tracer: status_field(&status, "TracerPid:").unwrap_or(0),
+        ppid: status_field(&status, "PPid:").unwrap_or(0),
+    })
+}
+
+/// A numeric field from `/proc/<pid>/status` text.
+pub fn status_field(status: &str, key: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// `pid` and every process above it, following `PPid`.
+pub fn ancestors_of(pid: u32, procs: &[Proc]) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut cur = pid;
+    while cur != 0 && seen.insert(cur) {
+        cur = procs.iter().find(|p| p.pid == cur).map_or(0, |p| p.ppid);
+    }
+    seen
+}
+
+/// Traced processes whose tracer is not one of `ancestors`.
+pub fn foreign_traces<'a>(procs: &'a [Proc], ancestors: &HashSet<u32>) -> Vec<&'a Proc> {
+    procs
+        .iter()
+        .filter(|p| p.tracer != 0 && !ancestors.contains(&p.tracer))
+        .collect()
+}
+
+/// Known recorders that are not one of `ancestors`.
+pub fn sniffers<'a>(procs: &'a [Proc], ancestors: &HashSet<u32>) -> Vec<&'a Proc> {
+    procs
+        .iter()
+        .filter(|p| SNIFFERS.contains(&p.comm.as_str()) && !ancestors.contains(&p.pid))
+        .collect()
+}
+
+/// Emit a finding for a traced process.
+fn report_trace(ctx: &DefenderContext, traced: &Proc, tracer: Option<&Proc>) {
+    let (tcomm, texe) = tracer.map_or(("?", "?"), |t| (t.comm.as_str(), t.exe.as_str()));
+    ctx.emit(
+        Finding::new(
+            Severity::High,
+            "keyloggers",
+            format!(
+                "{} (pid {}) is traced by {tcomm} (pid {})",
+                traced.comm, traced.pid, traced.tracer
+            ),
+            format!(
+                "traced: {} pid {} ({})\ntracer: {tcomm} pid {} ({texe})",
+                traced.comm, traced.pid, traced.exe, traced.tracer
+            ),
+        )
+        .with_context("tracer exe", texe.to_string())
+        .with_verdict(
+            Verdict::Investigate,
+            "A tracer reads the traced process's memory and syscalls, including passwords \
+             typed into it. If no one here is debugging it, kill the tracer.",
+        )
+        .with_action(Action::Manual(format!("kill -9 {}", traced.tracer))),
+    );
+}
+
+/// Emit a finding for a keystroke recorder.
+fn report_sniffer(ctx: &DefenderContext, p: &Proc) {
+    ctx.emit(
+        Finding::new(
+            Severity::High,
+            "keyloggers",
+            format!(
+                "Terminal/keystroke recorder running: {} (pid {})",
+                p.comm, p.pid
+            ),
+            format!("pid: {}\ncomm: {}\nexe: {}", p.pid, p.comm, p.exe),
+        )
+        .with_context("exe", p.exe.clone())
+        .with_verdict(
+            Verdict::Investigate,
+            "This program records what is typed in a terminal. Kill it unless an \
+             operator started it on purpose, and do not type passwords until it is gone.",
+        )
+        .with_action(Action::Manual(format!("kill -9 {}", p.pid))),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, ppid: u32, comm: &str, tracer: u32) -> Proc {
+        Proc {
+            pid,
+            comm: comm.to_string(),
+            exe: String::new(),
+            tracer,
+            ppid,
+        }
+    }
+
+    #[test]
+    fn status_fields_parse() {
+        let status = "Name:\tbash\nPPid:\t10\nTracerPid:\t0\n";
+        assert_eq!(status_field(status, "PPid:"), Some(10));
+        assert_eq!(status_field(status, "TracerPid:"), Some(0));
+        assert_eq!(status_field(status, "Uid:"), None);
+    }
+
+    #[test]
+    fn ancestors_follow_ppid_to_init() {
+        let procs = vec![
+            proc(1, 0, "init", 0),
+            proc(10, 1, "sshd", 0),
+            proc(20, 10, "bash", 0),
+        ];
+        assert_eq!(ancestors_of(20, &procs), HashSet::from([20, 10, 1]));
+    }
+
+    #[test]
+    fn a_ppid_cycle_terminates() {
+        let procs = vec![proc(5, 6, "a", 0), proc(6, 5, "b", 0)];
+        assert_eq!(ancestors_of(5, &procs).len(), 2);
+    }
+
+    #[test]
+    fn our_own_debugger_is_not_foreign() {
+        let procs = vec![
+            proc(100, 1, "strace", 0),
+            proc(101, 100, "linux-defender", 100),
+            proc(200, 1, "sshd", 300),
+        ];
+        let ours = ancestors_of(101, &procs);
+        let found = foreign_traces(&procs, &ours);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, 200);
+    }
+
+    #[test]
+    fn recorders_are_found_by_name() {
+        let procs = vec![proc(50, 1, "logkeys", 0), proc(51, 1, "bash", 0)];
+        let found = sniffers(&procs, &HashSet::new());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].comm, "logkeys");
+    }
+}

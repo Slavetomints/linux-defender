@@ -71,6 +71,7 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("c2_detection", "C2/implant detection"),
     ("rootkit_cross_check", "Rootkit PID/port cross-check"),
     ("hidden_pids", "PIDs hidden from /proc"),
+    ("keyloggers", "ptrace tracers and key loggers"),
     ("proc_maps", "RWX anonymous memory maps"),
     ("binary_integrity", "Binary integrity baseline"),
     ("git_hooks", "Malicious git hooks"),
@@ -189,6 +190,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::Frequent,
     ),
     ("pam", "PAM configuration", true, ScanInterval::OnDemand),
+    (
+        "pam_modules",
+        "PAM module integrity",
+        true,
+        ScanInterval::Frequent,
+    ),
     ("grub", "GRUB bootloader", true, ScanInterval::OnDemand),
     (
         "initramfs",
@@ -332,6 +339,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         "PIDs hidden from /proc",
         false,
         ScanInterval::Frequent,
+    ),
+    (
+        "keyloggers",
+        "ptrace tracers and key loggers",
+        false,
+        ScanInterval::Continuous,
     ),
     (
         "proc_maps",

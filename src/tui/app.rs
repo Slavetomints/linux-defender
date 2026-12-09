@@ -146,6 +146,18 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::Frequent,
     ),
     (
+        "login_hooks",
+        "Login hooks (ssh rc, motd, env)",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
+        "python_startup",
+        "Python startup hooks",
+        true,
+        ScanInterval::OnDemand,
+    ),
+    (
         "immutable",
         "Immutable file flags",
         true,

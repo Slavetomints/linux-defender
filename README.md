@@ -87,6 +87,8 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--webshells` | prompts | Scores files under `/var/www/html` against webshell primitives |
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |
 | `--ld-so-conf` | read-only | Loader search directories a non-root user can write to, and unpackaged `ld.so.conf.d` files |
+| `--login-hooks` | read-only | ssh `rc` files, unpackaged `update-motd.d` scripts (run as root), loader variables in `environment.d` / `~/.ssh/environment`, dangerous lines in fish and X session files |
+| `--python-startup` | read-only | Unpackaged `.pth` files that run code, and `sitecustomize` / `usercustomize` modules |
 | `--rc-local` | prompts | Reports boot commands in `rc.local`, offers to blank them |
 | `--xdg-autostart` | prompts | Lists autostart `.desktop` entries, offers to remove flagged ones |
 | `--immutable` | prompts | Detects immutable/append-only flags on sensitive files |

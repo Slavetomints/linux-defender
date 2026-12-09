@@ -70,6 +70,7 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("attacker_tools", "Attacker tool detection"),
     ("c2_detection", "C2/implant detection"),
     ("rootkit_cross_check", "Rootkit PID/port cross-check"),
+    ("hidden_pids", "PIDs hidden from /proc"),
     ("proc_maps", "RWX anonymous memory maps"),
     ("binary_integrity", "Binary integrity baseline"),
     ("git_hooks", "Malicious git hooks"),
@@ -325,6 +326,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         "Rootkit PID/port cross-check",
         false,
         ScanInterval::Continuous,
+    ),
+    (
+        "hidden_pids",
+        "PIDs hidden from /proc",
+        false,
+        ScanInterval::Frequent,
     ),
     (
         "proc_maps",

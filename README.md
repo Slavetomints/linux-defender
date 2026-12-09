@@ -102,7 +102,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--udev` | read-only | Finds admin-managed udev rules that execute a program |
 | `--logrotate` | read-only | Finds logrotate script blocks (run as root on a timer) |
 | `--grub` | read-only | Checks kernel parameters and `/etc/grub.d` scripts |
-| `--kernel-modules` | read-only | Loaded modules with no file on disk, plus boot-load config |
+| `--kernel-modules` | read-only | Loaded modules with no file on disk or no owning package, modules hidden from `lsmod`, kernel taint flags, eBPF program count, plus boot-load config |
 | `--initramfs` | read-only | Custom initramfs hooks, and images newer than their kernel |
 | `--capabilities` | read-only | Files carrying dangerous Linux capabilities (slow: sweeps `/`) |
 | `--suid` | read-only | Lists SUID binaries (slow: sweeps `/`) |
@@ -139,6 +139,7 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--attacker-tools` | Attacker tools in temp dirs, hidden executables, double-extension files |
 | `--c2-detection` | C2 implants and beacons: memfd execution, deleted-temp exe, C2 ports, Go implants |
 | `--rootkit-cross-check` | Cross-checks `/proc` PID list and listening ports against `ps`/`ss` |
+| `--hidden-pids` | Live PIDs (`kill(pid, 0)`) missing from the `/proc` listing, which `ps` cannot see either |
 | `--proc-maps` | Anonymous `rwxp` mappings in `/proc/*/maps` (shellcode injection) |
 | `--binary-integrity` | SHA-256 hashes of system binaries against a stored baseline |
 | `--webserver-config` | nginx, Apache, and PHP config for webshell enablers |

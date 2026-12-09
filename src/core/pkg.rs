@@ -75,6 +75,55 @@ pub fn owning_package(path_str: &str, pm: PkgManager) -> Option<String> {
     }
 }
 
+/// The subset of `paths` that no package owns.
+///
+/// dpkg answers every path in one `dpkg -S` call, which matters when checking
+/// a hundred kernel modules: one call per path reloads the whole database each
+/// time. rpm is fast per path and its batch output cannot be matched back to
+/// paths reliably, so it is queried one path at a time. `Unknown` returns
+/// nothing, matching [`is_package_owned`]'s "assume owned".
+pub fn unowned_paths(paths: &[String], pm: PkgManager) -> Vec<String> {
+    match pm {
+        PkgManager::Unknown => Vec::new(),
+        PkgManager::Rpm => paths
+            .iter()
+            .filter(|p| owning_package(p, pm).is_none())
+            .cloned()
+            .collect(),
+        PkgManager::Dpkg => {
+            if paths.is_empty() {
+                return Vec::new();
+            }
+            // dpkg exits 1 when any path is unowned; the owned ones are still printed.
+            let Ok(out) = Command::new("dpkg")
+                .arg("-S")
+                .args(paths)
+                .stderr(Stdio::null())
+                .output()
+            else {
+                return Vec::new();
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let owned = dpkg_owned_paths(&stdout);
+            paths
+                .iter()
+                .filter(|p| !owned.contains(p.as_str()))
+                .cloned()
+                .collect()
+        }
+    }
+}
+
+/// Paths named in `dpkg -S` output as owned (`pkg[, pkg2]: /path`), skipping
+/// diversion lines.
+fn dpkg_owned_paths(stdout: &str) -> std::collections::HashSet<&str> {
+    stdout
+        .lines()
+        .filter(|l| !l.starts_with("diversion "))
+        .filter_map(|l| l.split_once(": ").map(|(_, path)| path.trim()))
+        .collect()
+}
+
 /// Parse `dpkg -S` output (`pkg[, pkg2]: /path`), skipping diversion lines.
 fn parse_dpkg_search(stdout: &str) -> Option<String> {
     stdout
@@ -187,6 +236,22 @@ mod tests {
             parse_dpkg_search("diversion by foo from: /x\ndiversion by foo to: /y\nbar: /x\n"),
             Some("bar".into())
         );
+    }
+
+    #[test]
+    fn dpkg_batch_output_yields_owned_paths() {
+        let out = "linux-modules-6.8.0-45-generic: /lib/modules/6.8.0-45-generic/kernel/fs/overlay/overlay.ko.zst\n\
+                   diversion by foo from: /lib/x\n\
+                   libc6:amd64, libc6-dev:amd64: /usr/lib/y\n";
+        let owned = dpkg_owned_paths(out);
+        assert!(owned.contains("/lib/modules/6.8.0-45-generic/kernel/fs/overlay/overlay.ko.zst"));
+        assert!(owned.contains("/usr/lib/y"));
+        assert!(!owned.contains("/lib/x"));
+    }
+
+    #[test]
+    fn unknown_package_manager_reports_nothing_unowned() {
+        assert!(unowned_paths(&["/x".to_string()], PkgManager::Unknown).is_empty());
     }
 
     #[test]

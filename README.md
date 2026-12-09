@@ -83,6 +83,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--systemd-timers` | prompts | Scans systemd timer units for suspicious intervals or malicious `ExecStart` |
 | `--users` | prompts | Reviews every account in `/etc/passwd`, `userdel`s ones you flag |
 | `--ssh-keys` | prompts | Finds `authorized_keys` per account, removes on confirmation |
+| `--apt-hooks` | prompts | Unpackaged apt hooks (`Pre-Invoke`, `Post-Invoke`, `DPkg::Tools::Options`), offers to quarantine; reports unpackaged signing keys |
 | `--at-jobs` | prompts | Reviews `atq` jobs, `atrm`s flagged ones |
 | `--webshells` | prompts | Scores files under `/var/www/html` against webshell primitives |
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |

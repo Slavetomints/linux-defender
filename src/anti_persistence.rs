@@ -9,6 +9,7 @@ use clap::Args;
 
 use crate::core::{DefenderContext, DefenderError, Result};
 
+pub mod apt_hooks;
 pub mod at_jobs;
 pub mod capabilities;
 pub mod cron;
@@ -107,6 +108,9 @@ pub struct CliArgs {
     /// Check initramfs for injected scripts
     #[arg(long)]
     pub initramfs: bool,
+    /// Find unpackaged apt hooks (Pre-Invoke, Post-Invoke, ...) and signing keys
+    #[arg(long)]
+    pub apt_hooks: bool,
     /// Review pending at(1) jobs
     #[arg(long)]
     pub at_jobs: bool,
@@ -151,6 +155,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     // chattr +i does not silently defeat those removals.
     let modules: &[Module] = &[
         ("immutable", args.immutable, immutable::run),
+        ("apt_hooks", args.apt_hooks, apt_hooks::run),
         ("at_jobs", args.at_jobs, at_jobs::run),
         ("capabilities", args.capabilities, capabilities::run),
         ("cron", args.cron, cron::run),
@@ -216,6 +221,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
 /// Run a single named anti-persistence module by id. Used by the TUI scan tab.
 pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
     match name {
+        "apt_hooks" => apt_hooks::run(ctx),
         "at_jobs" => at_jobs::run(ctx),
         "capabilities" => capabilities::run(ctx),
         "cron" => cron::run(ctx),

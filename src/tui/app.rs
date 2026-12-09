@@ -158,6 +158,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::OnDemand,
     ),
     (
+        "apt_hooks",
+        "apt hooks and signing keys",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
         "immutable",
         "Immutable file flags",
         true,

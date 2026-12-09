@@ -27,6 +27,7 @@ const FAST_CHECKS: &[&str] = &[
     "--login-hooks",
     "--logrotate",
     "--pam",
+    "--pam-modules",
     "--python-startup",
     "--rc-local",
     "--startup-scripts",

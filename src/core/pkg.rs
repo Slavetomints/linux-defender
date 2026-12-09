@@ -94,10 +94,14 @@ pub fn unowned_paths(paths: &[String], pm: PkgManager) -> Vec<String> {
             if paths.is_empty() {
                 return Vec::new();
             }
+            // On a merged-/usr system dpkg may record `/lib/x` for a file found at
+            // `/usr/lib/x` (or the reverse), so both spellings are asked about.
+            let mut query: Vec<String> = paths.to_vec();
+            query.extend(paths.iter().filter_map(|p| usr_merge_alias(p)));
             // dpkg exits 1 when any path is unowned; the owned ones are still printed.
             let Ok(out) = Command::new("dpkg")
                 .arg("-S")
-                .args(paths)
+                .args(&query)
                 .stderr(Stdio::null())
                 .output()
             else {
@@ -107,10 +111,30 @@ pub fn unowned_paths(paths: &[String], pm: PkgManager) -> Vec<String> {
             let owned = dpkg_owned_paths(&stdout);
             paths
                 .iter()
-                .filter(|p| !owned.contains(p.as_str()))
+                .filter(|p| {
+                    !owned.contains(p.as_str())
+                        && usr_merge_alias(p).is_none_or(|a| !owned.contains(a.as_str()))
+                })
                 .cloned()
                 .collect()
         }
+    }
+}
+
+/// The other spelling of `path` on a merged-/usr system: `/usr/lib/x` for
+/// `/lib/x` and the reverse, likewise for `bin`, `sbin` and `lib64`.
+pub fn usr_merge_alias(path: &str) -> Option<String> {
+    const MERGED: &[&str] = &["/bin/", "/sbin/", "/lib/", "/lib64/"];
+    if let Some(rest) = path.strip_prefix("/usr") {
+        MERGED
+            .iter()
+            .any(|d| rest.starts_with(d))
+            .then(|| rest.to_string())
+    } else {
+        MERGED
+            .iter()
+            .any(|d| path.starts_with(d))
+            .then(|| format!("/usr{path}"))
     }
 }
 
@@ -247,6 +271,20 @@ mod tests {
         assert!(owned.contains("/lib/modules/6.8.0-45-generic/kernel/fs/overlay/overlay.ko.zst"));
         assert!(owned.contains("/usr/lib/y"));
         assert!(!owned.contains("/lib/x"));
+    }
+
+    #[test]
+    fn merged_usr_aliases_go_both_ways() {
+        assert_eq!(
+            usr_merge_alias("/usr/lib/x86_64-linux-gnu/security/pam_unix.so").as_deref(),
+            Some("/lib/x86_64-linux-gnu/security/pam_unix.so")
+        );
+        assert_eq!(
+            usr_merge_alias("/sbin/init").as_deref(),
+            Some("/usr/sbin/init")
+        );
+        assert_eq!(usr_merge_alias("/usr/share/doc"), None);
+        assert_eq!(usr_merge_alias("/etc/passwd"), None);
     }
 
     #[test]

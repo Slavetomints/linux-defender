@@ -98,6 +98,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--shell-aliases` | read-only | Detects malicious shell aliases in global and per-user dotfiles |
 | `--polkit` | read-only | Audits polkit rules and pkla files for unconditional privilege grants |
 | `--pam` | read-only | Finds PAM directives shaped like an auth backdoor |
+| `--pam-modules` | read-only | Unpackaged files in PAM module directories, modules `pam.d` names that are missing, locally diverted modules, `pam_tty_audit` |
 | `--startup-scripts` | read-only | Scans system and per-user shell dotfiles for dangerous lines |
 | `--udev` | read-only | Finds admin-managed udev rules that execute a program |
 | `--logrotate` | read-only | Finds logrotate script blocks (run as root on a timer) |
@@ -140,6 +141,7 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--c2-detection` | C2 implants and beacons: memfd execution, deleted-temp exe, C2 ports, Go implants |
 | `--rootkit-cross-check` | Cross-checks `/proc` PID list and listening ports against `ps`/`ss` |
 | `--hidden-pids` | Live PIDs (`kill(pid, 0)`) missing from the `/proc` listing, which `ps` cannot see either |
+| `--keyloggers` | Processes traced by a `ptrace` tracer other than this tool, and running keystroke/terminal recorders |
 | `--proc-maps` | Anonymous `rwxp` mappings in `/proc/*/maps` (shellcode injection) |
 | `--binary-integrity` | SHA-256 hashes of system binaries against a stored baseline |
 | `--webserver-config` | nginx, Apache, and PHP config for webshell enablers |

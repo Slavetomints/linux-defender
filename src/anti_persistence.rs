@@ -24,6 +24,7 @@ pub mod login_hooks;
 pub mod logrotate;
 pub mod mail_intercept;
 pub mod pam;
+pub mod pam_modules;
 pub mod polkit;
 pub mod prompt_command;
 pub mod python_startup;
@@ -93,6 +94,9 @@ pub struct CliArgs {
     /// Review PAM configuration for backdoor modules
     #[arg(long)]
     pub pam: bool,
+    /// Check PAM module files are packaged, referenced modules exist, none are diverted, and no tty audit
+    #[arg(long)]
+    pub pam_modules: bool,
     /// List loaded kernel modules and boot-load config
     #[arg(long)]
     pub kernel_modules: bool,
@@ -169,6 +173,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         ("logrotate", args.logrotate, logrotate::run),
         ("mail_intercept", args.mail_intercept, mail_intercept::run),
         ("pam", args.pam, pam::run),
+        ("pam_modules", args.pam_modules, pam_modules::run),
         ("webshells", args.webshells, webshells::run),
         ("polkit", args.polkit, polkit::run),
         ("prompt_command", args.prompt_command, prompt_command::run),
@@ -236,6 +241,7 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "logrotate" => logrotate::run(ctx),
         "mail_intercept" => mail_intercept::run(ctx),
         "pam" => pam::run(ctx),
+        "pam_modules" => pam_modules::run(ctx),
         "webshells" => webshells::run(ctx),
         "polkit" => polkit::run(ctx),
         "prompt_command" => prompt_command::run(ctx),

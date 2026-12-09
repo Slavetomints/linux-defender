@@ -21,6 +21,9 @@ const NO_ROOT_STEPS: &[&str] = &[
     "--reset-shell-profiles",
     "--change-passwords",
     "--purge-schedulers",
+    "--purge-remote-tools",
+    "--remove-snap",
+    "--security-upgrade",
 ];
 
 /// Flags that require root; tested separately with `#[ignore]`.

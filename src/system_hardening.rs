@@ -11,6 +11,7 @@ pub mod configs;
 pub mod install_tools;
 pub mod lpe_modules;
 pub mod mounts;
+pub mod package_cleanup;
 pub mod packages;
 pub mod passwords;
 pub mod programs;
@@ -60,6 +61,18 @@ pub struct CliArgs {
     #[arg(long)]
     pub reset_shell_profiles: bool,
 
+    /// Purge unscored remote-access packages (telnet, FTP, VNC, netcat...), asking for each (apt)
+    #[arg(long)]
+    pub purge_remote_tools: bool,
+
+    /// Remove every snap and purge, hold and pin snapd, asking first (apt)
+    #[arg(long)]
+    pub remove_snap: bool,
+
+    /// Install pending security updates for kernel, auth and service packages, asking first (apt)
+    #[arg(long)]
+    pub security_upgrade: bool,
+
     /// Block kernel modules with known privilege escalations until reboot, asking first
     #[arg(long)]
     pub block_lpe_modules: bool,
@@ -105,6 +118,15 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.reset_shell_profiles {
         shell_profiles::run(ctx)?;
+    }
+    if args.purge_remote_tools {
+        package_cleanup::run_purge(ctx)?;
+    }
+    if args.remove_snap {
+        package_cleanup::run_snap(ctx)?;
+    }
+    if args.security_upgrade {
+        package_cleanup::run_upgrade(ctx)?;
     }
     if args.block_lpe_modules {
         lpe_modules::run(ctx)?;

@@ -15,6 +15,7 @@ pub mod packages;
 pub mod programs;
 pub mod services;
 pub mod sessions;
+pub mod shell_profiles;
 pub mod user_perms;
 
 #[derive(Args, Debug)]
@@ -44,6 +45,10 @@ pub struct CliArgs {
     /// Compare critical packages byte for byte with signed copies from the mirror (dpkg)
     #[arg(long)]
     pub verify_signed_packages: bool,
+
+    /// Reset account shell startup files to /etc/skel and /etc/environment to PATH, asking first
+    #[arg(long)]
+    pub reset_shell_profiles: bool,
 
     /// Block kernel modules with known privilege escalations until reboot, asking first
     #[arg(long)]
@@ -81,6 +86,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.verify_signed_packages {
         packages::run_signed(ctx)?;
+    }
+    if args.reset_shell_profiles {
+        shell_profiles::run(ctx)?;
     }
     if args.block_lpe_modules {
         lpe_modules::run(ctx)?;

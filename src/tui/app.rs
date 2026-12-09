@@ -396,6 +396,7 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("services", "Disable Unnecessary Services"),
     ("programs", "Restrict Dangerous Programs"),
     ("configs", "Deploy Hardened Configs"),
+    ("kill_sessions", "Other Login Sessions"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1446,6 +1447,7 @@ impl App {
                 services: step_id == "services",
                 programs: step_id == "programs",
                 configs: step_id == "configs",
+                kill_sessions: step_id == "kill_sessions",
                 install_tools: false,
             };
 

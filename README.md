@@ -86,6 +86,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--at-jobs` | prompts | Reviews `atq` jobs, `atrm`s flagged ones |
 | `--webshells` | prompts | Scores files under `/var/www/html` against webshell primitives |
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |
+| `--ld-so-conf` | read-only | Loader search directories a non-root user can write to, and unpackaged `ld.so.conf.d` files |
 | `--rc-local` | prompts | Reports boot commands in `rc.local`, offers to blank them |
 | `--xdg-autostart` | prompts | Lists autostart `.desktop` entries, offers to remove flagged ones |
 | `--immutable` | prompts | Detects immutable/append-only flags on sensitive files |

@@ -22,6 +22,7 @@ const FAST_CHECKS: &[&str] = &[
     "--initramfs",
     "--kernel-modules",
     "--ld-preload",
+    "--ld-so-conf",
     "--logrotate",
     "--pam",
     "--rc-local",

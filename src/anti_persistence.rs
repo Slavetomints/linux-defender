@@ -18,6 +18,7 @@ pub mod immutable;
 pub mod initramfs;
 pub mod kernel_modules;
 pub mod ld_preload;
+pub mod ld_so_conf;
 pub mod logrotate;
 pub mod mail_intercept;
 pub mod pam;
@@ -65,6 +66,9 @@ pub struct CliArgs {
     /// Check LD_PRELOAD / ld.so.preload for injected libraries
     #[arg(long)]
     pub ld_preload: bool,
+    /// Check ld.so.conf for library search paths an attacker can write to
+    #[arg(long)]
+    pub ld_so_conf: bool,
     /// Check /etc/rc.local for malicious commands
     #[arg(long)]
     pub rc_local: bool,
@@ -147,6 +151,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         ("initramfs", args.initramfs, initramfs::run),
         ("kernel_modules", args.kernel_modules, kernel_modules::run),
         ("ld_preload", args.ld_preload, ld_preload::run),
+        ("ld_so_conf", args.ld_so_conf, ld_so_conf::run),
         ("logrotate", args.logrotate, logrotate::run),
         ("mail_intercept", args.mail_intercept, mail_intercept::run),
         ("pam", args.pam, pam::run),
@@ -210,6 +215,7 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "initramfs" => initramfs::run(ctx),
         "kernel_modules" => kernel_modules::run(ctx),
         "ld_preload" => ld_preload::run(ctx),
+        "ld_so_conf" => ld_so_conf::run(ctx),
         "logrotate" => logrotate::run(ctx),
         "mail_intercept" => mail_intercept::run(ctx),
         "pam" => pam::run(ctx),

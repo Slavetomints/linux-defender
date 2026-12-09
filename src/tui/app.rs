@@ -1455,6 +1455,7 @@ impl App {
                 package_integrity: step_id == "package_integrity",
                 verify_signed_packages: step_id == "verify_signed_packages",
                 reset_shell_profiles: step_id == "reset_shell_profiles",
+                change_passwords: false,
                 block_lpe_modules: step_id == "block_lpe_modules",
                 mounts: step_id == "mounts",
                 kill_sessions: step_id == "kill_sessions",

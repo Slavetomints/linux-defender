@@ -12,6 +12,7 @@ pub mod install_tools;
 pub mod lpe_modules;
 pub mod mounts;
 pub mod packages;
+pub mod passwords;
 pub mod programs;
 pub mod services;
 pub mod sessions;
@@ -45,6 +46,10 @@ pub struct CliArgs {
     /// Compare critical packages byte for byte with signed copies from the mirror (dpkg)
     #[arg(long)]
     pub verify_signed_packages: bool,
+
+    /// Change root's and the invoking user's passwords after a keystroke-capture check (CLI only)
+    #[arg(long)]
+    pub change_passwords: bool,
 
     /// Reset account shell startup files to /etc/skel and /etc/environment to PATH, asking first
     #[arg(long)]
@@ -86,6 +91,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.verify_signed_packages {
         packages::run_signed(ctx)?;
+    }
+    if args.change_passwords {
+        passwords::run(ctx)?;
     }
     if args.reset_shell_profiles {
         shell_profiles::run(ctx)?;

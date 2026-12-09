@@ -69,6 +69,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
+/// How many processes look like keystroke capture right now: foreign
+/// tracers plus known recorders. For callers about to read a secret.
+pub fn capture_suspects() -> usize {
+    let procs: Vec<Proc> = pids().into_iter().filter_map(read_proc).collect();
+    let ancestors = ancestors_of(std::process::id(), &procs);
+    foreign_traces(&procs, &ancestors).len() + sniffers(&procs, &ancestors).len()
+}
+
 /// Numeric entries of `/proc`.
 fn pids() -> Vec<u32> {
     std::fs::read_dir("/proc")

@@ -157,7 +157,7 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 |---|---|---|
 | `--user-permissions` | yes | Locks unused accounts, fixes `/etc/passwd` / `/etc/shadow` / `/etc/sudoers` permissions, deploys `umask 027` |
 | `--services` | yes | Enumerates enabled systemd units, disables anything not on the box-type allow-list |
-| `--programs` | no | `chmod 750` on compilers (`gcc`, `g++`, `clang`), network tools (`nmap`, `nc`, `curl`, `wget`), package managers |
+| `--programs` | no | `chmod 750` on compilers (`gcc`, `g++`, `clang`, `cc`, `make`) and recon, tunnelling and remote-access tools (`nmap`, `nc`/`ncat`, `socat`, `telnet`, `tmate`, `rsh`, VNC, AnyDesk, TeamViewer), pinned with `dpkg-statoverride` on Debian/Ubuntu so upgrades keep it; `curl`, `wget` and package managers are left alone |
 | `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/zz-defender-hardening.conf` (35 kernel and network keys, read back after applying; IP forwarding is reported, not changed) and disables core dumps, locks cron to root only |
 | `--block-lpe-modules` | yes | Blocks kernel modules with known local privilege escalations (`algif_aead`, `esp4`/`esp6`, `rxrpc`, `rds`, `act_pedit`, `ah6`, `tun`, `pppoe`, `ksmbd`, `sctp`) and nested KVM through `/run/modprobe.d` until reboot, verified with `modprobe -n -v`; leaves VPN and PPP modules alone on a router box. Asks before blocking and before each unload |
 | `--mounts` | yes | Remounts `/tmp`, `/var/tmp` and `/dev/shm` `noexec,nosuid,nodev` and `/proc` `hidepid=2`, then adds fstab lines for the ones fstab does not define; asks before each change, and the TUI only reports |

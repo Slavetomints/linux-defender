@@ -9,6 +9,7 @@ use crate::core::{DefenderContext, Result};
 
 pub mod configs;
 pub mod install_tools;
+pub mod lpe_modules;
 pub mod mounts;
 pub mod programs;
 pub mod services;
@@ -34,6 +35,10 @@ pub struct CliArgs {
     /// Deploy hardened service configs
     #[arg(long)]
     pub configs: bool,
+
+    /// Block kernel modules with known privilege escalations until reboot, asking first
+    #[arg(long)]
+    pub block_lpe_modules: bool,
 
     /// Mount /tmp, /var/tmp and /dev/shm noexec,nosuid,nodev and /proc hidepid=2, asking first
     #[arg(long)]
@@ -61,6 +66,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.configs {
         configs::run(ctx)?;
+    }
+    if args.block_lpe_modules {
+        lpe_modules::run(ctx)?;
     }
     if args.mounts {
         mounts::run(ctx)?;

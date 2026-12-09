@@ -9,6 +9,7 @@ use crate::core::{DefenderContext, Result};
 
 pub mod configs;
 pub mod install_tools;
+pub mod mounts;
 pub mod programs;
 pub mod services;
 pub mod sessions;
@@ -34,6 +35,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub configs: bool,
 
+    /// Mount /tmp, /var/tmp and /dev/shm noexec,nosuid,nodev and /proc hidepid=2, asking first
+    #[arg(long)]
+    pub mounts: bool,
+
     /// List other login sessions (including ttyless ssh and tmux) and offer to kill each
     #[arg(long)]
     pub kill_sessions: bool,
@@ -56,6 +61,9 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.configs {
         configs::run(ctx)?;
+    }
+    if args.mounts {
+        mounts::run(ctx)?;
     }
     if args.kill_sessions {
         sessions::run(ctx)?;

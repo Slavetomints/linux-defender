@@ -19,23 +19,10 @@ use crate::core::{DefenderContext, Finding, Result, Severity};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-/// Candidate PHP ini files / directories to scan, tried with glob-style
-/// pattern expansion via manual directory listing.
-const PHP_ETC_DIRS: &[&str] = &[
-    "/etc/php",
-    "/etc/php5",
-    "/etc/php7",
-    "/etc/php8",
-    "/etc/php7.0",
-    "/etc/php7.1",
-    "/etc/php7.2",
-    "/etc/php7.3",
-    "/etc/php7.4",
-    "/etc/php8.0",
-    "/etc/php8.1",
-    "/etc/php8.2",
-    "/etc/php8.3",
-];
+/// PHP config trees outside the `/etc/php*` family (which is listed from
+/// `/etc` so new versions are found too): Remi's SCL builds, and source or
+/// container builds that keep `conf.d` under `/usr/local/etc/php`.
+const PHP_EXTRA_INI_DIRS: &[&str] = &["/etc/opt/remi", "/usr/local/etc/php"];
 
 /// Flat ini files to check directly.
 const PHP_INI_DIRECT: &[&str] = &["/etc/php.ini", "/usr/local/etc/php.ini"];
@@ -125,21 +112,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
 // ── 1. PHP ini auditing ───────────────────────────────────────────────────────
 
-/// Every PHP ini file: the flat ones plus every `*.ini` anywhere under the
-/// `/etc/php*` trees (Debian keeps them at `/etc/php/<ver>/<sapi>/`, one
-/// level deeper than the old lookup searched).
-fn collect_ini_paths() -> Vec<PathBuf> {
+/// Every PHP ini file: the flat ones plus every `*.ini` anywhere under each
+/// `/etc/php*` directory (`/etc/php/<ver>/<sapi>/` on Debian, `/etc/php.d`
+/// on RHEL, `/etc/php8.4` and later included) and [`PHP_EXTRA_INI_DIRS`].
+///
+/// Shared with `webserver_config`, so the persistence settings it judges
+/// (`auto_prepend_file`, `allow_url_include`, ...) are read from the same
+/// files whatever distro or build installed PHP.
+pub(crate) fn collect_ini_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = PHP_INI_DIRECT
         .iter()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .collect();
-    for base in PHP_ETC_DIRS
+    let etc_php_dirs: Vec<PathBuf> = std::fs::read_dir("/etc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("php"))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.is_symlink())
+        .collect();
+    for base in etc_php_dirs
         .iter()
-        .chain(["/etc/php.d", "/etc/opt/remi"].iter())
+        .map(PathBuf::as_path)
+        .chain(PHP_EXTRA_INI_DIRS.iter().map(Path::new))
     {
         paths.extend(
-            walkdir(Path::new(base))
+            walkdir(base)
                 .into_iter()
                 .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ini")),
         );

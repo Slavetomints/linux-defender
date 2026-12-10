@@ -4,9 +4,10 @@
 //! files an attacker dropped or modified.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Which package manager the box uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,13 +255,127 @@ fn dpkg_owner_map(stdout: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// dpkg's per-package control files (`<pkg>.md5sums`, `<pkg>.conffiles`).
+const DPKG_INFO: &str = "/var/lib/dpkg/info";
+
+/// A dpkg control file of `pkg`: `<pkg>.<ext>`, else the multi-arch
+/// `<pkg>:<arch>.<ext>`.
+fn dpkg_info_file(pkg: &str, ext: &str) -> Option<std::path::PathBuf> {
+    let exact = Path::new(DPKG_INFO).join(format!("{pkg}.{ext}"));
+    if exact.exists() {
+        return Some(exact);
+    }
+    let (prefix, suffix) = (format!("{pkg}:"), format!(".{ext}"));
+    std::fs::read_dir(DPKG_INFO)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with(&prefix) && n.ends_with(&suffix))
+        .map(|n| Path::new(DPKG_INFO).join(n))
+}
+
+/// Whether dpkg holds a checksum for `path`: the package ships `md5sums`,
+/// or `path` is one of its conffiles (hashed in the status file instead).
+/// Without either, `dpkg --verify` has nothing to compare and silently
+/// passes every file, so a package built without checksums proves nothing.
+pub fn dpkg_checksum_vouches(md5sums: &str, conffiles: &str, path: &str) -> bool {
+    !md5sums.trim().is_empty()
+        || conffiles
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .any(|c| c == path)
+}
+
+/// Packages installed from a local file rather than a configured
+/// repository, per `apt list --installed` (`[installed,local]`: no source
+/// serves the installed version). `None` when the answer cannot be trusted:
+/// no packages listed, or most of them "local", which means the package
+/// lists are missing (an image with `/var/lib/apt/lists` emptied), not that
+/// most packages came from files.
+pub fn parse_apt_list_local(output: &str) -> Option<HashSet<String>> {
+    let mut total = 0usize;
+    let mut local = HashSet::new();
+    for line in output.lines() {
+        let Some((name, rest)) = line.split_once('/') else {
+            continue;
+        };
+        if !rest.contains("[installed") {
+            continue;
+        }
+        total += 1;
+        if rest.contains("local]") {
+            local.insert(name.to_string());
+        }
+    }
+    (total > 0 && local.len() * 2 <= total).then_some(local)
+}
+
+/// Packages with no signature at all, from `rpm -qa` lines of
+/// `NAME SIG|SIG|...`. Distro RPMs are signed; one built on the spot is
+/// not. `gpg-pubkey` entries (the imported keys themselves) are skipped.
+/// `None` under the same majority rule as [`parse_apt_list_local`].
+pub fn parse_rpm_unsigned(output: &str) -> Option<HashSet<String>> {
+    let mut total = 0usize;
+    let mut unsigned = HashSet::new();
+    for line in output.lines() {
+        let Some((name, sigs)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        if name == "gpg-pubkey" {
+            continue;
+        }
+        total += 1;
+        if sigs.split('|').all(|s| s.trim() == "(none)") {
+            unsigned.insert(name.to_string());
+        }
+    }
+    (total > 0 && unsigned.len() * 2 <= total).then_some(unsigned)
+}
+
+/// Packages that did not come from a configured, signed source; computed
+/// once per run. `None` when the package manager cannot tell.
+fn untrusted_packages(pm: PkgManager) -> Option<&'static HashSet<String>> {
+    static UNTRUSTED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    UNTRUSTED
+        .get_or_init(|| {
+            let run = |bin: &str, args: &[&str]| {
+                Command::new(bin)
+                    .args(args)
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            };
+            match pm {
+                PkgManager::Dpkg => {
+                    run("apt", &["list", "--installed"]).and_then(|o| parse_apt_list_local(&o))
+                }
+                PkgManager::Rpm => run(
+                    "rpm",
+                    &[
+                        "-qa",
+                        "--qf",
+                        "%{NAME} %{RSAHEADER:pgpsig}|%{DSAHEADER:pgpsig}|%{SIGPGP:pgpsig}|%{SIGGPG:pgpsig}\\n",
+                    ],
+                )
+                .and_then(|o| parse_rpm_unsigned(&o)),
+                PkgManager::Unknown => None,
+            }
+        })
+        .as_ref()
+}
+
 /// Answers "is this file exactly what its package installed?", caching both
 /// ownership lookups and per-package verify output so scanning a big vendor
 /// tree only runs `dpkg --verify` / `rpm -V` once per package.
 ///
 /// This is the check every detector should use when it trusts a file because
 /// it is packaged. Ownership alone (`is_package_owned`) is not enough: a
-/// trojaned `pam_unix.so` is still owned by `libpam-modules`.
+/// trojaned `pam_unix.so` is still owned by `libpam-modules`. It also
+/// fails closed for packages that cannot vouch for their files: ones
+/// installed from a local `.deb` or an unsigned `.rpm`, and dpkg packages
+/// that ship no checksums.
 pub struct PkgVerifier {
     /// Package manager this verifier targets.
     pm: PkgManager,
@@ -268,6 +383,8 @@ pub struct PkgVerifier {
     cache: RefCell<HashMap<String, Option<String>>>,
     /// Owning package per canonical path (`None` when unowned).
     owners: RefCell<HashMap<String, Option<String>>>,
+    /// Per-package `md5sums` text and conffile list (dpkg only).
+    checksums: RefCell<HashMap<String, (String, String)>>,
 }
 
 impl PkgVerifier {
@@ -282,6 +399,7 @@ impl PkgVerifier {
             pm,
             cache: RefCell::new(HashMap::new()),
             owners: RefCell::new(HashMap::new()),
+            checksums: RefCell::new(HashMap::new()),
         }
     }
 
@@ -340,9 +458,12 @@ impl PkgVerifier {
         owner
     }
 
-    /// True only when `path` is owned by a package AND its checksum still
-    /// matches the package database. Unknown package manager, unowned files,
-    /// and modified files all return false.
+    /// True only when `path` is owned by a package that came from a
+    /// configured source, the package database holds a checksum for it, AND
+    /// that checksum still matches. Otherwise false: unknown package manager,
+    /// unowned or modified files, files of a package installed from a local
+    /// `.deb`/unsigned `.rpm` (an attacker's own package owns and matches
+    /// its own files), and files of a dpkg package that ships no checksums.
     pub fn is_pristine(&self, path: &Path) -> bool {
         if self.pm == PkgManager::Unknown {
             return false;
@@ -353,6 +474,12 @@ impl PkgVerifier {
         let Some(pkg) = self.owner_of(&path_str) else {
             return false;
         };
+        if untrusted_packages(self.pm).is_some_and(|u| u.contains(&pkg)) {
+            return false;
+        }
+        if self.pm == PkgManager::Dpkg && !self.dpkg_vouches(&pkg, &path_str) {
+            return false;
+        }
         let mut cache = self.cache.borrow_mut();
         let output = cache
             .entry(pkg.clone())
@@ -361,6 +488,21 @@ impl PkgVerifier {
         output
             .as_deref()
             .is_some_and(|out| !verify_output_flags_path(out, &path_str))
+    }
+
+    /// [`dpkg_checksum_vouches`] for `path` of `pkg`, reading its control
+    /// files once per package.
+    fn dpkg_vouches(&self, pkg: &str, path: &str) -> bool {
+        let mut checksums = self.checksums.borrow_mut();
+        let (md5sums, conffiles) = checksums.entry(pkg.to_string()).or_insert_with(|| {
+            let read = |ext| {
+                dpkg_info_file(pkg, ext)
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .unwrap_or_default()
+            };
+            (read("md5sums"), read("conffiles"))
+        });
+        dpkg_checksum_vouches(md5sums, conffiles, path)
     }
 
     /// Run the package manager's verify command for one package. `None` when
@@ -522,5 +664,49 @@ mod tests {
     fn unknown_manager_is_never_pristine() {
         let v = PkgVerifier::with_manager(PkgManager::Unknown);
         assert!(!v.is_pristine(Path::new("/bin/sh")));
+    }
+
+    #[test]
+    fn a_package_without_checksums_vouches_only_for_its_conffiles() {
+        let md5 = "d41d8cd98f00b204e9800998ecf8427e  usr/bin/tool\n";
+        let conf = "/etc/tool.conf\n/etc/old.conf remove-on-upgrade\n";
+        assert!(dpkg_checksum_vouches(md5, "", "/usr/bin/tool"));
+        // `dpkg -i` of a .deb built without md5sums: nothing to compare.
+        assert!(!dpkg_checksum_vouches("", "", "/usr/bin/tool"));
+        assert!(!dpkg_checksum_vouches("  \n", conf, "/usr/bin/tool"));
+        // Conffiles are hashed in the status file, md5sums or not.
+        assert!(dpkg_checksum_vouches("", conf, "/etc/tool.conf"));
+        assert!(dpkg_checksum_vouches("", conf, "/etc/old.conf"));
+    }
+
+    #[test]
+    fn locally_installed_debs_are_picked_out_of_apt_list() {
+        let out = "Listing... Done\n\
+                   bash/noble,now 5.2.21-2ubuntu4 amd64 [installed]\n\
+                   libc6/noble-updates,now 2.39-0ubuntu8.3 amd64 [installed,automatic]\n\
+                   openssl/noble-updates 3.0.13-0ubuntu3.5 amd64 [installed,upgradable to: 3.0.13-0ubuntu3.6]\n\
+                   evil-helper/now 1.0 all [installed,local]\n";
+        let local = parse_apt_list_local(out).unwrap();
+        assert_eq!(local.len(), 1);
+        assert!(local.contains("evil-helper"));
+        // Every package "local" means the package lists are gone, not that
+        // the whole box was built from .deb files: provenance is unknown.
+        let wiped = "a/now 1 all [installed,local]\nb/now 1 all [installed,local]\nc/now 1 all [installed]\n";
+        assert!(parse_apt_list_local(wiped).is_none());
+        assert!(parse_apt_list_local("Listing... Done\n").is_none());
+    }
+
+    #[test]
+    fn unsigned_rpms_are_picked_out_and_pubkeys_skipped() {
+        let out = "bash RSA/SHA256, Mon 01 Jan 2026, Key ID 199e2f91fd431d51|(none)|(none)|(none)\n\
+                   openssh-server RSA/SHA256, Mon 01 Jan 2026, Key ID 199e2f91fd431d51|(none)|(none)|(none)\n\
+                   glibc (none)|DSA/SHA1, Key ID 199e2f91fd431d51|(none)|(none)\n\
+                   gpg-pubkey (none)|(none)|(none)|(none)\n\
+                   evil-helper (none)|(none)|(none)|(none)\n";
+        let unsigned = parse_rpm_unsigned(out).unwrap();
+        assert_eq!(
+            unsigned.into_iter().collect::<Vec<_>>(),
+            vec!["evil-helper"]
+        );
     }
 }

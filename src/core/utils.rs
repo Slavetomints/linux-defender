@@ -323,11 +323,17 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
-/// True when the program name `name` is one of `patterns`, allowing only a
-/// version suffix (`python3.11`, `php8.2`, `php-fpm8.2`, `php8.1-fpm`).
+/// True when the program name `name` is one of `patterns`, or a variant of
+/// one: a version (`python3`, `php8.2`, `php8.2-fpm`, `foo-2`) or any suffix
+/// after a `.` (`python3.11`, `nc.openbsd`, `nc.traditional`,
+/// `sh.distrib`). Debian runs netcat as `nc.openbsd` through the
+/// alternatives symlink, so `/proc/<pid>/exe` never says `nc`.
 ///
-/// A bare prefix test let `sh` match `sha256sum`, `shuf` and `shutdown`, and
-/// `go` match anything starting with "go".
+/// A word after `-` or `_` is a different program (`make-ssl-cert` is not
+/// `make`), so hyphenated variants that matter are listed as patterns of
+/// their own (`php-fpm`, `php-cgi`, `httpd-prefork`). So is anything glued
+/// on: a bare prefix test let `sh` match `sha256sum`, `shuf` and
+/// `shutdown`, `go` match `gocryptfs`, and `ssh` match `sshd`.
 ///
 /// # Examples
 ///
@@ -336,22 +342,28 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
 ///
 /// assert!(program_name_matches("python3.11", &["python3"]));
 /// assert!(program_name_matches("php8.2-fpm", &["php"]));
+/// assert!(program_name_matches("/usr/bin/nc.openbsd", &["nc"]));
+/// assert!(program_name_matches("php-fpm8.2", &["php-fpm"]));
+/// assert!(!program_name_matches("make-ssl-cert", &["make"]));
 /// assert!(!program_name_matches("sha256sum", &["sh"]));
 /// assert!(!program_name_matches("gocryptfs", &["go"]));
+/// assert!(!program_name_matches("sshd", &["ssh"]));
 /// ```
 pub fn program_name_matches(name: &str, patterns: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
     let base = base.trim_end_matches(" (deleted)");
+    let is_digit = |c: char| c.is_ascii_digit();
     patterns.iter().any(|p| {
         let Some(rest) = base.strip_prefix(&p.to_ascii_lowercase()) else {
             return false;
         };
-        if rest.is_empty() {
-            return true;
-        }
-        let rest = rest.strip_prefix(['-', '.', '_']).unwrap_or(rest);
-        rest.starts_with(|c: char| c.is_ascii_digit()) || rest == "fpm" || rest.starts_with("fpm")
+        rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with(is_digit)
+            || rest
+                .strip_prefix(['-', '_'])
+                .is_some_and(|r| r.starts_with(is_digit))
     })
 }
 

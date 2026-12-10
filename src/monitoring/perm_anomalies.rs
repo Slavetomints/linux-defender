@@ -31,9 +31,10 @@ const SUID_ALLOWED_PREFIXES: &[&str] = &[
     "/usr/local/sbin/",
 ];
 
-/// Directories under /etc that hold executable hooks and init scripts by
-/// design. "Config files are never executable" is false for these.
-const ETC_EXEC_DIRS: &[&str] = &[
+/// Executable directories under /etc that a dedicated module already audits
+/// (`startup_scripts`, `cron_system`, `rc_local`), so they are not reported
+/// here a second time.
+const ETC_COVERED_DIRS: &[&str] = &[
     "/etc/init.d/",
     "/etc/rc.d/",
     "/etc/rc0.d/",
@@ -48,6 +49,16 @@ const ETC_EXEC_DIRS: &[&str] = &[
     "/etc/cron.daily/",
     "/etc/cron.weekly/",
     "/etc/cron.monthly/",
+    "/etc/profile.d/",
+];
+
+/// Directories under /etc whose executables something runs automatically,
+/// usually as root: `pam_motd` at every login, NetworkManager and ifupdown on
+/// every link change, dhclient on every lease, the kernel postinst on every
+/// kernel install, systemd generators at every boot. Executables are expected
+/// here, so package files are fine, but one no package installed, or one that
+/// was modified, is reported higher than elsewhere in /etc.
+const ETC_HOOK_DIRS: &[&str] = &[
     "/etc/grub.d/",
     "/etc/update-motd.d/",
     "/etc/NetworkManager/dispatcher.d/",
@@ -60,7 +71,6 @@ const ETC_EXEC_DIRS: &[&str] = &[
     "/etc/pm/",
     "/etc/sysconfig/network-scripts/",
     "/etc/ssl/misc/",
-    "/etc/profile.d/",
     "/etc/libvirt/hooks/",
     "/etc/apt/apt.conf.d/",
     "/etc/console-setup/",
@@ -220,7 +230,29 @@ fn check_orphaned_files(ctx: &DefenderContext) {
     }
 }
 
-/// Flag executable files found directly inside `/etc`.
+/// Where an executable under /etc sits, for [`check_etc_executables`].
+#[derive(Debug, PartialEq, Eq)]
+enum EtcExecPlace {
+    /// Audited by a dedicated module; skipped here.
+    Covered,
+    /// A directory whose executables run automatically.
+    Hook,
+    /// Anywhere else in /etc, where config files are not executable.
+    Other,
+}
+
+/// Classify `path` against [`ETC_COVERED_DIRS`] and [`ETC_HOOK_DIRS`].
+fn etc_exec_place(path: &str) -> EtcExecPlace {
+    if ETC_COVERED_DIRS.iter().any(|d| path.starts_with(d)) {
+        EtcExecPlace::Covered
+    } else if ETC_HOOK_DIRS.iter().any(|d| path.starts_with(d)) {
+        EtcExecPlace::Hook
+    } else {
+        EtcExecPlace::Other
+    }
+}
+
+/// Flag executable files under `/etc` that are not unmodified package files.
 fn check_etc_executables(ctx: &DefenderContext) {
     let verifier = crate::core::pkg::PkgVerifier::new();
     for entry in WalkDir::new("/etc")
@@ -235,35 +267,51 @@ fn check_etc_executables(ctx: &DefenderContext) {
 
         let Ok(meta) = path.metadata() else { continue };
         let mode = meta.mode() & 0o7777;
-
-        let in_hook_dir = ETC_EXEC_DIRS
-            .iter()
-            .any(|d| path.to_string_lossy().starts_with(d));
-        if mode & 0o111 != 0 && !in_hook_dir && !vendor_pristine(&verifier, path) {
-            ctx.emit(
-                Finding::new(
-                    Severity::Medium,
-                    "perm_anomalies",
-                    format!("Executable file in /etc: {}", path.display()),
-                    format!(
-                        "path: {}\nmode: {:04o}\nExecutable outside the usual hook directories.",
-                        path.display(),
-                        mode
-                    ),
-                )
-                .with_path(path.to_path_buf())
-                .with_context("mode", format!("{:04o}", mode))
-                .with_verdict(
-                    Verdict::Investigate,
-                    format!(
-                        "{} is executable, not in a hook/init directory, and not an \
-                         unmodified package file. Review it and remove it if it is not a \
-                         legitimate local script.",
-                        path.display(),
-                    ),
-                ),
-            );
+        if mode & 0o111 == 0 {
+            continue;
         }
+        let place = etc_exec_place(&path.to_string_lossy());
+        if place == EtcExecPlace::Covered || vendor_pristine(&verifier, path) {
+            continue;
+        }
+
+        let (severity, summary, detail, verdict) = if place == EtcExecPlace::Hook {
+            (
+                Severity::High,
+                format!("Unpackaged or modified hook script: {}", path.display()),
+                "Executable in a directory whose scripts run automatically, usually as root.",
+                format!(
+                    "{} runs automatically (at login, on a network change, a DHCP lease, a \
+                     kernel install or at boot, depending on the directory), and no package \
+                     installed it in this form. Read it; if nobody on the team wrote it, \
+                     quarantine it.",
+                    path.display(),
+                ),
+            )
+        } else {
+            (
+                Severity::Medium,
+                format!("Executable file in /etc: {}", path.display()),
+                "Executable outside the usual hook directories.",
+                format!(
+                    "{} is executable, not in a hook/init directory, and not an \
+                     unmodified package file. Review it and remove it if it is not a \
+                     legitimate local script.",
+                    path.display(),
+                ),
+            )
+        };
+        ctx.emit(
+            Finding::new(
+                severity,
+                "perm_anomalies",
+                summary,
+                format!("path: {}\nmode: {:04o}\n{detail}", path.display(), mode),
+            )
+            .with_path(path.to_path_buf())
+            .with_context("mode", format!("{:04o}", mode))
+            .with_verdict(Verdict::Investigate, verdict),
+        );
     }
 }
 
@@ -589,11 +637,19 @@ mod tests {
 
     #[test]
     fn etc_hook_dirs_cover_init_and_cron() {
-        let hook = |p: &str| ETC_EXEC_DIRS.iter().any(|d| p.starts_with(d));
-        assert!(hook("/etc/init.d/nginx"));
-        assert!(hook("/etc/cron.daily/logrotate"));
-        assert!(hook("/etc/grub.d/10_linux"));
-        assert!(!hook("/etc/.hidden_backdoor"));
+        use EtcExecPlace::*;
+        // Audited by cron_system / startup_scripts / rc_local.
+        assert_eq!(etc_exec_place("/etc/init.d/nginx"), Covered);
+        assert_eq!(etc_exec_place("/etc/cron.daily/logrotate"), Covered);
+        assert_eq!(etc_exec_place("/etc/profile.d/x.sh"), Covered);
+        // Nothing else looks here: reported, and higher than elsewhere.
+        assert_eq!(etc_exec_place("/etc/update-motd.d/99-x"), Hook);
+        assert_eq!(etc_exec_place("/etc/NetworkManager/dispatcher.d/x"), Hook);
+        assert_eq!(etc_exec_place("/etc/network/if-up.d/x"), Hook);
+        assert_eq!(etc_exec_place("/etc/kernel/postinst.d/x"), Hook);
+        assert_eq!(etc_exec_place("/etc/systemd/system-generators/x"), Hook);
+        assert_eq!(etc_exec_place("/etc/grub.d/10_linux"), Hook);
+        assert_eq!(etc_exec_place("/etc/.hidden_backdoor"), Other);
         assert!(
             SUID_ALLOWED_PREFIXES
                 .iter()

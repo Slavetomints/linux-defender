@@ -538,22 +538,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
-    // PHP ini files.
-    let php_paths = [
-        PathBuf::from("/etc/php.ini"),
-        PathBuf::from("/etc/php"),
-        PathBuf::from("/etc/php.d"),
-    ];
-    for php_path in &php_paths {
-        if php_path.is_file() {
-            check_php_ini(ctx, php_path);
-        } else if php_path.is_dir() {
-            for ini in walk_all_files(php_path) {
-                if ini.extension().and_then(|e| e.to_str()) == Some("ini") {
-                    check_php_ini(ctx, &ini);
-                }
-            }
-        }
+    // PHP ini files: the same set php_modules audits for extensions, so Remi,
+    // versioned `/etc/phpX.Y` and `/usr/local/etc/php` builds are covered.
+    for ini in crate::monitoring::php_modules::collect_ini_paths() {
+        check_php_ini(ctx, &ini);
     }
 
     Ok(())

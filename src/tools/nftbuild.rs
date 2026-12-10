@@ -140,9 +140,13 @@ pub const DEPENDENCY_PORTS: &[u16] = &[53, 88, 123, 389, 464, 636, 1433, 3268, 3
 
 /// Processes whose connections are never carried over, whatever the port:
 /// shells, interpreters and network tools are what a reverse shell runs as.
+/// PHP's FastCGI workers are listed by name (`php-fpm8.2` is not a version
+/// of `php`): a webshell runs inside them, so their connections prove
+/// nothing. A web app's real database belongs in the dependencies file.
 const NEVER_ALLOW_PROCS: &[&str] = &[
     "sh", "bash", "dash", "zsh", "ksh", "busybox", "python", "python3", "perl", "ruby", "php",
-    "nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "openssl", "ssh",
+    "php-fpm", "php-cgi", "nc", "ncat", "netcat", "socat", "curl", "wget", "telnet", "openssl",
+    "ssh",
 ];
 
 /// Operator-maintained list of peers the box needs (`ip:port` per line,
@@ -363,6 +367,12 @@ mod tests {
         );
         assert!(!may_carry_over(1433, None), "unknown owner");
         assert!(may_carry_over(1433, Some("dotnet")));
+        // A webshell runs inside the PHP workers: none of their connections
+        // become rules, whatever the distro names the binary.
+        for php in ["php-fpm", "php-fpm8.2", "php8.2-fpm", "php-cgi", "php"] {
+            assert!(!may_carry_over(3306, Some(php)), "{php}");
+            assert!(!may_carry_over(53, Some(php)), "{php}");
+        }
         assert_eq!(
             parse_dependencies_file("# db\n172.20.240.120:1433\n[fd00::1]:88 # ad\n\nbad\n"),
             vec![

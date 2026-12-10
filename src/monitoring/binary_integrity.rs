@@ -62,13 +62,74 @@ fn sha256_hex(data: &[u8]) -> String {
 
 // ── Baseline I/O ─────────────────────────────────────────────────────────────
 
+/// First line of a baseline written with the current scan coverage. Older
+/// baselines have no header.
+const BASELINE_HEADER: &str = "# linux-defender binary baseline v2";
+
+/// Directories added to [`SCAN_DIRS`] after version 1 of the baseline.
+const ADDED_IN_V2_DIRS: &[&str] = &["/usr/lib64/", "/usr/libexec/", "/lib64/"];
+
+/// Coverage version of a baseline: 2 when its first line is the
+/// `# linux-defender binary baseline v2` header, else 1.
+pub fn baseline_version(content: &str) -> u32 {
+    if content.lines().next().map(str::trim) == Some(BASELINE_HEADER) {
+        2
+    } else {
+        1
+    }
+}
+
+/// True when `path` is a shared object (`libc.so.6`, `pam_unix.so`).
+fn is_shared_object(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".so") || name.contains(".so.")
+}
+
+/// True when a version 1 baseline could not have recorded `path`: v1 hashed
+/// executables only, in fewer directories, so shared objects and the
+/// directories added since are newly covered rather than new.
+pub fn newly_covered_since_v1(path: &str) -> bool {
+    is_shared_object(path) || ADDED_IN_V2_DIRS.iter().any(|d| path.starts_with(d))
+}
+
+/// Whether a newly covered file can join a version 1 baseline unjudged: it
+/// existed when that baseline was written. ctime is used because `touch`
+/// can backdate mtime but nothing short of root-level clock or filesystem
+/// tampering moves ctime back.
+pub fn predates_baseline(file_ctime: i64, baseline_mtime: i64) -> bool {
+    file_ctime <= baseline_mtime
+}
+
+/// Baseline file text: [`BASELINE_HEADER`], then `hash  path` lines sorted.
+fn render_baseline(hashes: &HashMap<String, String>) -> String {
+    let mut lines: Vec<String> = hashes
+        .iter()
+        .map(|(path, hash)| format!("{}  {}", hash, path))
+        .collect();
+    lines.sort();
+    format!("{BASELINE_HEADER}\n{}\n", lines.join("\n"))
+}
+
+/// Replace the baseline atomically (temp file in the same directory, then
+/// rename), so an interrupted write never leaves a truncated baseline that
+/// would report every binary as new.
+fn write_baseline(hashes: &HashMap<String, String>) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(BASELINE_DIR)?;
+    tmp.write_all(render_baseline(hashes).as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(BASELINE_PATH).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Parse a baseline file into a `HashMap<path → sha256hex>`.
-/// Each line is `<sha256hex>  <absolute_path>` (two spaces, sha256sum format).
+/// Each line is `<sha256hex>  <absolute_path>` (two spaces, sha256sum format);
+/// `#` lines are comments.
 pub fn parse_baseline(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for line in content.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         // Two spaces separate hash and path.
@@ -170,15 +231,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
         let hashes = scan_all();
         let n = hashes.len();
-
-        let mut lines: Vec<String> = hashes
-            .iter()
-            .map(|(path, hash)| format!("{}  {}", hash, path))
-            .collect();
-        lines.sort();
-
-        let content = lines.join("\n") + "\n";
-        std::fs::write(baseline_path, content)?;
+        write_baseline(&hashes)?;
 
         let msg = format!("[+] binary_integrity: baseline created with {} entries", n);
         ctx.log_msg(&msg);
@@ -201,7 +254,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     // Check mode — baseline exists.
     let baseline_content = std::fs::read_to_string(baseline_path)?;
-    let baseline = parse_baseline(&baseline_content);
+    let mut baseline = parse_baseline(&baseline_content);
+    let version = baseline_version(&baseline_content);
+    let baseline_mtime = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(baseline_path)
+            .map(|m| m.mtime())
+            .unwrap_or(0)
+    };
 
     let current = scan_all();
 
@@ -268,23 +328,104 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
-    // Detect new executables not in the baseline.
-    for path in current.keys() {
-        if !baseline.contains_key(path) {
-            ctx.emit(
-                Finding::new(
-                    Severity::Medium,
-                    "binary_integrity",
-                    format!("new binary appeared: {}", path),
-                    format!("Executable {} was not present when the baseline was taken.", path),
-                )
-                .with_path(PathBuf::from(path))
-                .with_verdict(Verdict::Investigate, "Verify this binary was installed by a known package manager update and is not a backdoor left by an attacker."),
-            );
+    // Detect new executables not in the baseline. A version 1 baseline never
+    // covered shared objects or the newer directories: files there that
+    // already existed when it was taken join it instead of being reported.
+    let verifier = crate::core::pkg::PkgVerifier::new();
+    let mut absorbed: Vec<&String> = Vec::new();
+    let mut new_paths: Vec<&String> = current
+        .keys()
+        .filter(|p| !baseline.contains_key(*p))
+        .collect();
+    new_paths.sort();
+    for path in new_paths {
+        if version < 2 && newly_covered_since_v1(path) {
+            use std::os::unix::fs::MetadataExt;
+            let ctime = std::fs::symlink_metadata(path)
+                .map(|m| m.ctime())
+                .unwrap_or(i64::MAX);
+            if predates_baseline(ctime, baseline_mtime) {
+                absorbed.push(path);
+                continue;
+            }
         }
+        let packaged = verifier.is_pristine(Path::new(path));
+        let (severity, verdict) = if packaged {
+            (
+                Severity::Info,
+                "An unmodified package file, most likely from an update or install since the \
+                 baseline. Confirm the install was the team's.",
+            )
+        } else {
+            (
+                Severity::Medium,
+                "No package installed this file in this form. Verify it was installed by a \
+                 known package manager update and is not a backdoor left by an attacker.",
+            )
+        };
+        ctx.emit(
+            Finding::new(
+                severity,
+                "binary_integrity",
+                format!("new binary appeared: {}", path),
+                format!(
+                    "Executable {} was not present when the baseline was taken.\npackage file: {}",
+                    path, packaged
+                ),
+            )
+            .with_path(PathBuf::from(path))
+            .with_verdict(Verdict::Investigate, verdict),
+        );
+    }
+
+    if version < 2 {
+        upgrade_baseline(ctx, &mut baseline, &current, &absorbed);
     }
 
     Ok(())
+}
+
+/// Rewrite a version 1 baseline as version 2, adding the newly covered files
+/// that predate it. Needs root; without it the files are simply not reported
+/// this run, and the next root run upgrades the baseline.
+fn upgrade_baseline(
+    ctx: &DefenderContext,
+    baseline: &mut HashMap<String, String>,
+    current: &HashMap<String, String>,
+    absorbed: &[&String],
+) {
+    let n = absorbed.len();
+    if !nix::unistd::Uid::effective().is_root() {
+        ctx.log_msg(&format!(
+            "[!] binary_integrity: baseline predates shared-object coverage; {n} existing \
+             file(s) skipped. Rerun as root to upgrade it."
+        ));
+        return;
+    }
+    for path in absorbed {
+        if let Some(hash) = current.get(*path) {
+            baseline.insert((*path).clone(), hash.clone());
+        }
+    }
+    match write_baseline(baseline) {
+        Ok(()) => ctx.emit(
+            Finding::new(
+                Severity::Info,
+                "binary_integrity",
+                format!("Binary baseline upgraded: {n} newly covered file(s) added"),
+                format!(
+                    "The baseline predated coverage of shared objects and {}. Files there \
+                     that existed before the baseline was written were added to it; newer \
+                     ones were reported above.",
+                    ADDED_IN_V2_DIRS.join(", ")
+                ),
+            )
+            .with_verdict(Verdict::Info, "Baseline upgraded."),
+        ),
+        Err(e) => ctx.log_msg(&format!(
+            "[-] binary_integrity: could not upgrade {BASELINE_PATH}: {e}"
+        )),
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -492,5 +633,46 @@ mod tests {
         assert!(SCAN_DIRS.contains(&"/usr/bin"));
         assert!(SCAN_DIRS.contains(&"/usr/sbin"));
         assert!(SCAN_DIRS.contains(&"/bin"));
+    }
+
+    #[test]
+    fn baselines_carry_their_coverage_version() {
+        let mut hashes = HashMap::new();
+        hashes.insert("/usr/bin/ls".to_string(), "aa".to_string());
+        hashes.insert("/usr/lib/x/libc.so.6".to_string(), "bb".to_string());
+        let text = render_baseline(&hashes);
+        assert_eq!(text.lines().next(), Some(BASELINE_HEADER));
+        assert_eq!(baseline_version(&text), 2);
+        assert_eq!(parse_baseline(&text), hashes);
+        // Baselines written before the header existed are version 1.
+        assert_eq!(baseline_version("aa  /usr/bin/ls\n"), 1);
+        assert_eq!(baseline_version(""), 1);
+    }
+
+    #[test]
+    fn shared_objects_and_new_dirs_are_newly_covered_not_new() {
+        for path in [
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/x86_64-linux-gnu/security/pam_unix.so",
+            "/usr/libexec/sssd/krb5_child",
+            "/usr/lib64/libssl.so.3",
+            "/lib64/ld-linux-x86-64.so.2",
+        ] {
+            assert!(newly_covered_since_v1(path), "{path}");
+        }
+        for path in [
+            "/usr/bin/ls",
+            "/usr/lib/systemd/systemd",
+            "/usr/local/bin/x",
+        ] {
+            assert!(!newly_covered_since_v1(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_files_older_than_the_baseline_are_absorbed() {
+        assert!(predates_baseline(100, 200));
+        assert!(predates_baseline(200, 200));
+        assert!(!predates_baseline(300, 200));
     }
 }

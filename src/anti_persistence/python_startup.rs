@@ -11,10 +11,20 @@
 //! crontab entry to give it away. Packaged hooks exist (setuptools ships an
 //! executable `.pth`), so only files no package owns are reported.
 //!
+//! Virtualenvs under `/opt`, `/srv` and `/var/www` (found by their
+//! `pyvenv.cfg`) are searched too, since that is where scored Python apps
+//! run. No system package owns a venv's files, so there, and for anything pip
+//! installed system-wide, a file counts as owned when a `*.dist-info/RECORD`
+//! lists it with a matching SHA-256. A RECORD entry with a different hash is
+//! reported: pip installed that file and something changed it since. Like
+//! dpkg's md5sums, a RECORD can itself be rewritten by an attacker with write
+//! access; it filters noise, it does not prove a file clean.
+//!
 //! This is read-only: the operator decides what a hook is before it goes.
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::core::pkg::{PkgManager, detect_package_manager, is_package_owned};
@@ -30,6 +40,31 @@ const USER_LIB_ROOT: &str = ".local/lib";
 const MAX_DEPTH: usize = 2;
 /// Modules the interpreter imports by name at startup.
 const CUSTOMIZE_MODULES: &[&str] = &["sitecustomize.py", "usercustomize.py"];
+/// Where application virtualenvs live.
+const VENV_ROOTS: &[&str] = &["/opt", "/srv", "/var/www"];
+/// How deep below a root a `pyvenv.cfg` is looked for:
+/// `/var/www/html/app/.venv/pyvenv.cfg` is depth 4.
+const VENV_SEARCH_DEPTH: usize = 5;
+/// Directories never descended into while looking for venvs: large, and no
+/// venv lives inside them.
+const VENV_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "site-packages",
+    "dist-packages",
+    "__pycache__",
+];
+
+/// What pip's install records say about a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipRecord {
+    /// Listed with this exact SHA-256: pip put it there unchanged.
+    Matches,
+    /// Listed, but the file's hash differs: changed after install.
+    Differs,
+    /// Not listed in any RECORD.
+    Absent,
+}
 
 /// One startup hook a package did not install.
 #[derive(Debug)]
@@ -52,15 +87,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
         roots.extend(accounts.iter().map(|a| a.home.join(USER_LIB_ROOT)));
     }
 
-    let candidates: Vec<PathBuf> = roots.iter().flat_map(|r| hook_candidates(r)).collect();
+    let venvs: Vec<PathBuf> = VENV_ROOTS
+        .iter()
+        .flat_map(|r| find_venvs(Path::new(r)))
+        .collect();
+    ctx.debug(&format!("{} virtualenv(s) found", venvs.len()));
+
+    // (file, whether it is inside a venv)
+    let mut candidates: Vec<(PathBuf, bool)> = roots
+        .iter()
+        .flat_map(|r| hook_candidates(r))
+        .map(|p| (p, false))
+        .collect();
+    for venv in &venvs {
+        candidates.extend(
+            venv_lib_roots(venv)
+                .iter()
+                .flat_map(|r| hook_candidates(r))
+                .map(|p| (p, true)),
+        );
+    }
     ctx.debug(&format!(
         "{} Python startup file(s) found",
         candidates.len()
     ));
 
     let mut flagged = 0u32;
-    for path in candidates {
-        if let Some(hook) = inspect(&path, pm) {
+    for (path, in_venv) in candidates {
+        if let Some(hook) = inspect(&path, pm, in_venv) {
             flagged += 1;
             report(ctx, &hook);
         }
@@ -103,15 +157,125 @@ fn is_hook_name(path: &Path) -> bool {
     name.ends_with(".pth") || CUSTOMIZE_MODULES.contains(&name)
 }
 
-/// Judge one candidate. `None` when a package owns it or it runs nothing.
-fn inspect(path: &Path, pm: PkgManager) -> Option<Hook> {
+/// Virtualenv roots below `root`: directories holding a `pyvenv.cfg`.
+/// Symlinks are not followed.
+fn find_venvs(root: &Path) -> Vec<PathBuf> {
+    WalkDir::new(root)
+        .max_depth(VENV_SEARCH_DEPTH)
+        .into_iter()
+        .filter_entry(|e| {
+            !(e.file_type().is_dir()
+                && VENV_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name() == "pyvenv.cfg")
+        .filter_map(|e| e.path().parent().map(Path::to_path_buf))
+        .collect()
+}
+
+/// A venv's library roots holding `python*` directories. `lib64` is often a
+/// symlink to `lib`; it is then skipped so no file is reported twice.
+fn venv_lib_roots(venv: &Path) -> Vec<PathBuf> {
+    let lib = venv.join("lib");
+    let lib64 = venv.join("lib64");
+    let mut roots = vec![lib.clone()];
+    let is_link = std::fs::symlink_metadata(&lib64).is_ok_and(|m| m.file_type().is_symlink());
+    if lib64.is_dir() && !is_link {
+        roots.push(lib64);
+    }
+    roots
+}
+
+/// Judge one candidate. `None` when a package or pip installed it unchanged,
+/// or it runs nothing.
+fn inspect(path: &Path, pm: PkgManager, in_venv: bool) -> Option<Hook> {
     // An unknown package manager counts as owned, as everywhere in the crate.
-    if is_package_owned(&path.to_string_lossy(), pm) {
+    // No system package installs into a venv, so the check is skipped there.
+    if !in_venv && is_package_owned(&path.to_string_lossy(), pm) {
+        return None;
+    }
+    let record = pip_record(path);
+    if record == PipRecord::Matches {
         return None;
     }
     let contents = read_text_file(path).unwrap_or_default();
     let is_pth = path.extension().is_some_and(|x| x == "pth");
-    classify(path, &contents, is_pth)
+    let mut hook = classify(path, &contents, is_pth);
+    if record == PipRecord::Differs {
+        hook.get_or_insert_with(|| Hook {
+            path: path.to_path_buf(),
+            lines: Vec::new(),
+            reasons: Vec::new(),
+            dangerous: false,
+        })
+        .reasons
+        .push("changed since pip installed it (RECORD hash differs)");
+    }
+    hook
+}
+
+/// Look `path` up in the RECORD files of the `*.dist-info` directories next
+/// to it (a site directory) and compare its SHA-256.
+fn pip_record(path: &Path) -> PipRecord {
+    let (Some(site), Some(name)) = (path.parent(), path.file_name()) else {
+        return PipRecord::Absent;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return PipRecord::Absent;
+    };
+    let digest = format!("sha256={}", b64_urlsafe_nopad(&Sha256::digest(&bytes)));
+    let records: Vec<String> = std::fs::read_dir(site)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".dist-info"))
+        .filter_map(|e| read_text_file(&e.path().join("RECORD")))
+        .collect();
+    record_verdict(&records, &name.to_string_lossy(), &digest)
+}
+
+/// Decide from RECORD texts whether `rel` (a path relative to the site
+/// directory) is listed with `digest` (`sha256=<urlsafe base64>`).
+/// RECORD is CSV of `path,hash,size`; the path is taken as everything before
+/// the last two commas so a comma in it does not split it.
+pub fn record_verdict(records: &[String], rel: &str, digest: &str) -> PipRecord {
+    let mut listed = false;
+    for line in records.iter().flat_map(|r| r.lines()) {
+        let mut parts = line.rsplitn(3, ',');
+        let (_size, hash, file) = (parts.next(), parts.next(), parts.next());
+        let (Some(hash), Some(file)) = (hash, file) else {
+            continue;
+        };
+        if file.trim_matches('"') != rel {
+            continue;
+        }
+        if hash == digest {
+            return PipRecord::Matches;
+        }
+        listed = true;
+    }
+    if listed {
+        PipRecord::Differs
+    } else {
+        PipRecord::Absent
+    }
+}
+
+/// URL-safe base64 without padding, as RECORD hashes are written (PEP 376).
+pub fn b64_urlsafe_nopad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        // A chunk of k bytes carries k + 1 sextets.
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Decide whether an unpackaged hook file is worth reporting, from its text.
@@ -270,5 +434,90 @@ mod tests {
 
         let found = hook_candidates(tmp.path());
         assert_eq!(found, vec![site.join("evil.pth")]);
+    }
+
+    #[test]
+    fn base64_matches_pip_record_encoding() {
+        assert_eq!(b64_urlsafe_nopad(b""), "");
+        assert_eq!(b64_urlsafe_nopad(b"f"), "Zg");
+        assert_eq!(b64_urlsafe_nopad(b"fo"), "Zm8");
+        assert_eq!(b64_urlsafe_nopad(b"foo"), "Zm9v");
+        assert_eq!(b64_urlsafe_nopad(&[0xfb, 0xff]), "-_8");
+        // sha256("") as pip writes it.
+        assert_eq!(
+            b64_urlsafe_nopad(&Sha256::digest(b"")),
+            "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+        );
+    }
+
+    #[test]
+    fn pip_records_decide_ownership() {
+        let records = vec![
+            "setuptools/__init__.py,sha256=aaa,10\n\
+             distutils-precedence.pth,sha256=good,151\n\
+             \"odd,name.pth\",sha256=x,1\n"
+                .to_string(),
+        ];
+        let verdict = |rel, d| record_verdict(&records, rel, d);
+        assert_eq!(
+            verdict("distutils-precedence.pth", "sha256=good"),
+            PipRecord::Matches
+        );
+        assert_eq!(
+            verdict("distutils-precedence.pth", "sha256=evil"),
+            PipRecord::Differs
+        );
+        assert_eq!(verdict("evil.pth", "sha256=good"), PipRecord::Absent);
+        assert_eq!(verdict("odd,name.pth", "sha256=x"), PipRecord::Matches);
+    }
+
+    #[test]
+    fn venv_hooks_are_found_and_pip_installed_ones_pass() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let venv = tmp.path().join("app/.venv");
+        let site = venv.join("lib/python3.12/site-packages");
+        std::fs::create_dir_all(site.join("setuptools-70.0.dist-info")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let shim = "import os; var = 'SETUPTOOLS_USE_DISTUTILS'\n";
+        std::fs::write(site.join("distutils-precedence.pth"), shim).unwrap();
+        std::fs::write(site.join("evil.pth"), "import evil\n").unwrap();
+        let digest = b64_urlsafe_nopad(&Sha256::digest(shim.as_bytes()));
+        std::fs::write(
+            site.join("setuptools-70.0.dist-info/RECORD"),
+            format!("distutils-precedence.pth,sha256={digest},{}\n", shim.len()),
+        )
+        .unwrap();
+        // A venv's own site-packages is not walked for further venvs.
+        std::fs::write(site.join("pyvenv.cfg"), "").unwrap();
+
+        assert_eq!(find_venvs(tmp.path()), vec![venv.clone()]);
+        let mut found: Vec<PathBuf> = venv_lib_roots(&venv)
+            .iter()
+            .flat_map(|r| hook_candidates(r))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![site.join("distutils-precedence.pth"), site.join("evil.pth")]
+        );
+        assert!(
+            inspect(
+                &site.join("distutils-precedence.pth"),
+                PkgManager::Unknown,
+                true
+            )
+            .is_none()
+        );
+        assert!(inspect(&site.join("evil.pth"), PkgManager::Unknown, true).is_some());
+
+        // Harmless on its own (a path-only .pth), so only the hash flags it.
+        std::fs::write(site.join("distutils-precedence.pth"), "/opt/vendor\n").unwrap();
+        let tampered = inspect(
+            &site.join("distutils-precedence.pth"),
+            PkgManager::Unknown,
+            true,
+        )
+        .expect("a changed pip file is reported even if it runs nothing");
+        assert!(tampered.reasons.iter().any(|r| r.contains("RECORD")));
     }
 }

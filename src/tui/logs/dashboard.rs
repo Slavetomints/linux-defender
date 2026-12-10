@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::mpsc::Sender;
+
 use crate::core::BoxType;
 
 use super::pane::{LogPane, PaneSource};
@@ -13,16 +16,22 @@ pub struct LogDashboard {
 impl LogDashboard {
     pub fn build(box_type: BoxType, preserve: Option<&PreserveConfig>) -> Self {
         let configs = pane_configs(box_type);
-        let mut panes: Vec<LogPane> = configs
+        let panes: Vec<LogPane> = configs
             .into_iter()
             .map(|(title, source)| LogPane::new(title, source))
             .collect();
 
-        for pane in &mut panes {
+        // One tail per file, fanned out to every pane that shows it, so a file
+        // shown twice is read once and preserved once.
+        let mut sinks: BTreeMap<String, Vec<Sender<String>>> = BTreeMap::new();
+        for pane in &panes {
             if let Some(path) = &pane.active_path {
-                let preserve_path = preserve.map(|p| p.live_path_for(path));
-                spawn_tail(path.clone(), pane.tx.clone(), preserve_path);
+                sinks.entry(path.clone()).or_default().push(pane.tx.clone());
             }
+        }
+        for (path, txs) in sinks {
+            let preserve_path = preserve.map(|p| p.live_path_for(&path));
+            spawn_tail(path, txs, preserve_path);
         }
 
         Self {
@@ -50,10 +59,13 @@ impl LogDashboard {
 
     /// All log source paths used by this dashboard (for snapshot/preserve setup).
     pub fn source_paths(box_type: BoxType) -> Vec<String> {
-        pane_configs(box_type)
+        let mut paths: Vec<String> = pane_configs(box_type)
             .into_iter()
             .flat_map(|(_, s)| s.paths)
-            .collect()
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
     }
 }
 

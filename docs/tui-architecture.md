@@ -36,16 +36,18 @@ Fixes: terminal escape injection via findings (1), raw ANSI in the router pane (
 
 ### 2. Log ingestion layer
 
-- **Safe open.** Tailed and preserved files are opened with `O_NOFOLLOW | O_NONBLOCK`
-  and must be regular files. Anything else (symlink, FIFO, device) is skipped and
-  reported, never read.
+- **Safe open.** Tailed and preserved files are opened one path component at a time
+  with `openat(O_NOFOLLOW)`, `O_NONBLOCK` on the file, and must be regular files
+  with one link. Anything else (symlink anywhere in the path, `..`, hard link, FIFO,
+  device) is skipped and reported, never read.
 - **Line assembly.** Partial lines at EOF are buffered until their newline arrives.
 - **Rotation.** On an inode change the old descriptor is read to EOF before switching.
 - **One tail per file.** Sources are keyed by path, so the same file is never tailed
   twice; one tail fans out to every pane that shows it and to the preserved copy.
 - **Preserved copies.** Named from the full source path (`var_log_nginx_error.log`) so
   two sources with the same file name can't collide, created `0700` (dirs) and `0600`
-  (files).
+  (files). Control bytes, DEL and UTF-8 C1 controls are written as `\xNN` and `\` as
+  `\\`, so a copy is safe to `cat` and `printf '%b'` restores the original bytes.
 
 Fixes: 2, 3, 9, 21, 22, 23.
 

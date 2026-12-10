@@ -63,7 +63,17 @@ Launch with no subcommand. Eight tabs, `1`–`8` to switch:
 | **Tools** | `7` | Download and run companion tools |
 | **Svc Restore** | `8` | Reinstall scored services from scratch (Postfix, Dovecot, Splunk, OpenCart, PrestaShop) |
 
+On a Router box the tabs are Dashboard, **Router** (VyOS audit, hardening phases and commit-confirm), Logs, Scan, Hardening, Backups, Monitor and Tools; Svc Restore is hidden.
+
 The status bar shows box type, finding count, services-down alert, scan/watchdog state, and context-sensitive keybinds — all color-coded.
+
+Keys that work the same on every tab:
+
+- **Output panes** (Hardening, Backups, Monitor, Svc Restore, Router): `PgUp`/`PgDn` or `[`/`]` scroll, `Home` jumps to the oldest line, `End` back to following. Each pane keeps the last 5000 lines.
+- **Logs**: `Tab`/`Shift+Tab` switch pane, `↑↓` scroll, `End` follows again, `p` pauses. The journal pane follows `journalctl -f`.
+- **Risky actions** (quitting with a job running, `S` to run every scan module, `x` on a finding, applying nftbuild) need the same key twice within 5 seconds; the prompt shows above the status bar.
+
+Logs the TUI tails are also copied under `/etc/linux-defender/logs/` (owner-only): `snapshots/<time>/` at startup and `live/` as lines arrive, each named after its full source path (`var_log_auth.log`). Control bytes in the copies are escaped as `\xNN` (and `\` as `\\`) so `cat` is safe; `printf '%b' "$(cat FILE)"` restores the exact original bytes. A log path that is a symlink, hard link, FIFO, or goes through a symlinked directory is not followed.
 
 ---
 
@@ -331,10 +341,12 @@ src/                                tests/
 ├── wizards.rs + wizards/
 ├── tui.rs
 └── tui/
-    ├── app.rs          (main TUI loop, all tab rendering)
+    ├── app.rs          (App state, event loop, job wiring, chrome)
+    ├── app/views.rs + app/views/   (one module per tab + modals; job_tab.rs shared by the step tabs)
+    ├── confirm.rs, jobs.rs, text.rs, widgets.rs   (press-twice gate, job runner, sanitize, shared widgets)
     ├── dashboard.rs, tools_view.rs
     ├── logs.rs
-    └── logs/           (dashboard.rs, pane.rs, preserve.rs, tail.rs)
+    └── logs/           (dashboard.rs, pane.rs, preserve.rs, tail.rs: tailing, journal, preserved copies)
 ```
 
 Every module exposes `run(&DefenderContext, ...) -> core::Result`. Detection logic is a pure

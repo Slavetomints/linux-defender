@@ -3,7 +3,8 @@
 //! `rootkit_cross_check` compares `/proc` with `ps`, but `ps` reads `/proc`
 //! itself, so a rootkit that filters the `/proc` directory listing hides a
 //! process from both and the two agree. This asks the kernel directly instead:
-//! `kill(pid, 0)` delivers no signal but reports whether the PID exists. Every
+//! `kill(pid, 0)` delivers no signal but reports whether the PID exists, and
+//! `getpgid` and `getsid` are asked too in case `kill` is hooked. Every
 //! PID up to `pid_max` that exists but is missing from the `/proc` listing is
 //! checked further:
 //!
@@ -107,12 +108,22 @@ fn listed_pids() -> HashSet<i32> {
         .collect()
 }
 
-/// Whether the kernel has a task with this PID. `EPERM` means it exists but
-/// belongs to someone else, which still counts.
+/// Whether the kernel has a task with this PID.
+///
+/// A rootkit that hides a process usually hooks `kill` as well, so that
+/// `kill(pid, 0)` says `ESRCH`. Like unhide, this asks two more syscalls
+/// from other parts of the kernel when `kill` says no: hooking every one of
+/// them is rarer. Each reports a missing task as `ESRCH`; any other answer,
+/// `EPERM` included, means the task exists.
 fn pid_exists(pid: i32) -> bool {
-    // SAFETY: signal 0 performs only the existence and permission check.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let exists = |rc: libc::c_int| {
+        rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    };
+    // SAFETY: signal 0 performs only the existence and permission check;
+    // getpgid and getsid only read the task's ids.
+    exists(unsafe { libc::kill(pid, 0) })
+        || exists(unsafe { libc::getpgid(pid) })
+        || exists(unsafe { libc::getsid(pid) })
 }
 
 /// The `Tgid` field of `/proc/<pid>/status`: `Some(None)` when the file opens
@@ -147,14 +158,14 @@ fn report(ctx: &DefenderContext, pid: i32, how: Hiding) {
         Hiding::Listing => (
             "hidden from the /proc listing",
             format!(
-                "PID {pid} answers kill(pid, 0) and /proc/{pid} opens, but the /proc \
+                "PID {pid} exists (kill, getpgid or getsid) and /proc/{pid} opens, but the /proc \
                  directory listing leaves it out, so ps and top cannot see it."
             ),
         ),
         Hiding::Lookup => (
             "hidden from /proc entirely",
             format!(
-                "PID {pid} answers kill(pid, 0) but /proc/{pid} cannot be opened. The \
+                "PID {pid} exists (kill, getpgid or getsid) but /proc/{pid} cannot be opened. The \
                  kernel's view of processes is being filtered."
             ),
         ),
@@ -224,5 +235,11 @@ mod tests {
         let me = std::process::id() as i32;
         assert!(pid_exists(me));
         assert!(listed_pids().contains(&me));
+    }
+
+    #[test]
+    fn a_pid_past_pid_max_does_not_exist() {
+        // Above PID_SWEEP_LIMIT, so no kernel hands it out.
+        assert!(!pid_exists(PID_SWEEP_LIMIT + 1));
     }
 }

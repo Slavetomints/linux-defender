@@ -159,6 +159,43 @@ pub fn quarantine_copy(path: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
+/// What [`quarantine_process`] copies out of `/proc/<pid>/`.
+const PROCESS_EVIDENCE: &[&str] = &["exe", "maps", "cmdline", "environ", "status"];
+
+/// Copy a live process's executable and state into a new quarantine batch
+/// (`<root>/<timestamp>/proc/<pid>/{exe,maps,cmdline,environ,status}`, each
+/// 0600) and return that directory. For a memfd or deleted binary,
+/// `/proc/<pid>/exe` is the only copy of the sample left, and a kill destroys
+/// it. Files that cannot be read are skipped; `Err` only when nothing could
+/// be saved.
+pub fn quarantine_process(pid: u32) -> std::io::Result<PathBuf> {
+    let src = PathBuf::from(format!("/proc/{pid}"));
+    let dir = quarantine_dest_in(&new_quarantine_batch()?, &src)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut saved = 0;
+    let mut last_err = None;
+    for name in PROCESS_EVIDENCE {
+        // Read then write: procfs files report a size of 0, which trips
+        // copy fast paths.
+        let copied = std::fs::read(src.join(name)).and_then(|bytes| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(name))?;
+            f.write_all(&bytes)
+        });
+        match copied {
+            Ok(()) => saved += 1,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match (saved, last_err) {
+        (0, Some(e)) => Err(e),
+        _ => Ok(dir),
+    }
+}
+
 /// Files whose contents must never be written into a report.
 fn is_secret_file(path: &Path) -> bool {
     let name = path

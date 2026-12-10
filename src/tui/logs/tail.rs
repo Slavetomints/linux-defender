@@ -1,100 +1,289 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::core::strip_ansi;
+use crate::tui::text::sanitize;
 
-/// Spawn a background thread that tails `path` and sends each new line to `tx`.
-/// If `preserve_path` is Some, each line is also appended there.
-pub fn spawn_tail(path: impl Into<PathBuf>, tx: Sender<String>, preserve_path: Option<PathBuf>) {
+/// How often the tail looks for new data when the file is idle.
+const POLL: Duration = Duration::from_millis(200);
+/// How long a rotated-away file is still read after the new one appears.
+/// logrotate renames and creates the new file before its postrotate HUP, so
+/// the daemon keeps writing to the old inode for a moment.
+const ROTATE_GRACE: Duration = Duration::from_secs(5);
+/// A "line" with no newline after this many bytes is emitted anyway, so a
+/// writer that never ends its line can't grow memory without bound.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Open a log file for reading without trusting what is at `path`.
+///
+/// Log directories are often owned by the daemon that writes them (splunk,
+/// www-data), and this runs as root. A symlink or hard link planted there
+/// would make root read any file into the pane and the preserved copy, and a
+/// FIFO would block forever. So: no symlink at the last component
+/// (`O_NOFOLLOW`), no blocking open (`O_NONBLOCK`), only a regular file, and
+/// no extra hard links.
+pub(crate) fn open_log(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.nlink() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "has more than one hard link",
+        ));
+    }
+    Ok(file)
+}
+
+/// Spawn a background thread that tails `path` and sends each new line to
+/// every sender in `sinks` (one per pane showing this file).
+/// If `preserve_path` is Some, each raw line is also appended there.
+pub fn spawn_tail(
+    path: impl Into<PathBuf>,
+    sinks: Vec<Sender<String>>,
+    preserve_path: Option<PathBuf>,
+) {
     let path = path.into();
     std::thread::Builder::new()
         .name(format!("tail:{}", path.display()))
-        .spawn(move || tail_loop(&path, tx, preserve_path))
+        .spawn(move || tail_loop(&path, sinks, preserve_path))
         .ok();
 }
 
-/// Whether the tailed file was rotated: truncated in place (copytruncate),
-/// or renamed away with a new file created at `path` (logrotate's default),
-/// which leaves our descriptor on the old inode forever.
-fn needs_reopen(reader: &mut BufReader<File>, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(on_disk) = std::fs::metadata(path) else {
-        return false;
-    };
-    let Ok(open) = reader.get_ref().metadata() else {
-        return true;
-    };
-    if open.ino() != on_disk.ino() || open.dev() != on_disk.dev() {
-        return true;
-    }
-    reader
-        .stream_position()
-        .is_ok_and(|pos| pos > on_disk.len())
+/// A log file being read, plus the bytes of a line not yet finished.
+struct LineReader {
+    /// The open log file.
+    inner: BufReader<File>,
+    /// Bytes of a line whose newline hasn't been written yet.
+    pending: Vec<u8>,
 }
 
-/// Background loop that reads new lines from `path` and sends them over `tx`.
-fn tail_loop(path: &Path, tx: Sender<String>, preserve_path: Option<PathBuf>) {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    if file.seek(SeekFrom::End(0)).is_err() {
-        return;
-    }
-    let mut reader = BufReader::new(file);
-
-    loop {
-        // Bytes, not read_line: one invalid UTF-8 byte (binary junk, a
-        // Latin-1 username) made read_line fail and ended the tail for good.
-        let mut raw = Vec::new();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) => {
-                std::thread::sleep(Duration::from_millis(200));
-                if needs_reopen(&mut reader, path)
-                    && let Ok(f) = File::open(path)
-                {
-                    reader = BufReader::new(f);
-                }
-            }
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&raw);
-                let trimmed = strip_ansi(line.trim_end());
-                if let Some(pp) = &preserve_path
-                    && let Ok(mut pf) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(pp)
-                {
-                    let _ = writeln!(pf, "{}", trimmed);
-                }
-                if tx.send(trimmed).is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+impl LineReader {
+    /// Read `file` from its current offset.
+    fn new(file: File) -> Self {
+        Self {
+            inner: BufReader::new(file),
+            pending: Vec::new(),
         }
     }
+
+    /// Append every complete line available now to `out`. A partial line at
+    /// EOF stays in `pending` until its newline arrives.
+    fn read_lines(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        loop {
+            // Bytes, not read_line: one invalid UTF-8 byte (binary junk, a
+            // Latin-1 username) made read_line fail and ended the tail.
+            if self.inner.read_until(b'\n', &mut self.pending)? == 0 {
+                return Ok(());
+            }
+            if self.pending.last() == Some(&b'\n') {
+                self.pending.pop();
+                if self.pending.last() == Some(&b'\r') {
+                    self.pending.pop();
+                }
+                out.push(std::mem::take(&mut self.pending));
+            } else if self.pending.len() >= MAX_LINE {
+                out.push(std::mem::take(&mut self.pending));
+            }
+        }
+    }
+
+    /// Emit whatever partial line is left (the file is being abandoned).
+    fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
+        if !self.pending.is_empty() {
+            out.push(std::mem::take(&mut self.pending));
+        }
+    }
+}
+
+/// What happened to the file at the tailed path since the last poll.
+enum Rotation {
+    /// Nothing; keep reading.
+    None,
+    /// Same file, shorter than our offset (copytruncate).
+    Truncated,
+    /// A different file now sits at the path (logrotate's rename + create).
+    Replaced,
+}
+
+/// Compare the open file with what is at `path` now.
+fn rotation(reader: &mut LineReader, path: &Path) -> Rotation {
+    use std::os::unix::fs::MetadataExt;
+    // symlink_metadata: a symlink swapped in at `path` counts as a new file,
+    // which `open_log` then refuses.
+    let Ok(on_disk) = std::fs::symlink_metadata(path) else {
+        return Rotation::None;
+    };
+    let Ok(open) = reader.inner.get_ref().metadata() else {
+        return Rotation::Replaced;
+    };
+    if open.ino() != on_disk.ino() || open.dev() != on_disk.dev() {
+        return Rotation::Replaced;
+    }
+    if reader
+        .inner
+        .stream_position()
+        .is_ok_and(|pos| pos > on_disk.len())
+    {
+        Rotation::Truncated
+    } else {
+        Rotation::None
+    }
+}
+
+/// Open the preserved copy: append-only, owner-only, never through a symlink.
+fn open_preserve(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()
+}
+
+/// Send `msg` to every live sink, dropping sinks whose pane is gone.
+/// Returns false once no sink is left.
+fn send_all(sinks: &mut Vec<Sender<String>>, msg: &str) -> bool {
+    sinks.retain(|tx| tx.send(msg.to_string()).is_ok());
+    !sinks.is_empty()
+}
+
+/// Background loop that reads new lines from `path` and fans them out.
+fn tail_loop(path: &Path, mut sinks: Vec<Sender<String>>, preserve_path: Option<PathBuf>) {
+    let mut current = match open_log(path) {
+        Ok(mut f) => {
+            if f.seek(SeekFrom::End(0)).is_err() {
+                return;
+            }
+            LineReader::new(f)
+        }
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                send_all(&mut sinks, &refusal(path, &e));
+            }
+            return;
+        }
+    };
+    let mut preserve = preserve_path.as_deref().and_then(open_preserve);
+    // The rotated-away file, still drained for ROTATE_GRACE.
+    let mut old: Option<(LineReader, Instant)> = None;
+    // Last refusal shown, so a planted symlink is reported once, not every poll.
+    let mut last_refusal: Option<String> = None;
+
+    loop {
+        let mut lines = Vec::new();
+        if let Some((reader, since)) = &mut old {
+            let failed = reader.read_lines(&mut lines).is_err();
+            if failed || since.elapsed() >= ROTATE_GRACE {
+                reader.flush(&mut lines);
+                old = None;
+            }
+        }
+        if current.read_lines(&mut lines).is_err() {
+            break;
+        }
+
+        if lines.is_empty() {
+            std::thread::sleep(POLL);
+            match rotation(&mut current, path) {
+                Rotation::None => {}
+                Rotation::Truncated => {
+                    current.pending.clear();
+                    if current.inner.seek(SeekFrom::Start(0)).is_err() {
+                        break;
+                    }
+                }
+                Rotation::Replaced => match open_log(path) {
+                    Ok(f) => {
+                        last_refusal = None;
+                        let prev = std::mem::replace(&mut current, LineReader::new(f));
+                        if let Some((mut older, _)) = old.take() {
+                            let _ = older.read_lines(&mut lines);
+                            older.flush(&mut lines);
+                        }
+                        old = Some((prev, Instant::now()));
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        let msg = refusal(path, &e);
+                        if last_refusal.as_deref() != Some(msg.as_str()) {
+                            if !send_all(&mut sinks, &msg) {
+                                break;
+                            }
+                            last_refusal = Some(msg);
+                        }
+                    }
+                    Err(_) => {}
+                },
+            }
+            if lines.is_empty() {
+                continue;
+            }
+        }
+
+        for raw in lines {
+            // The preserved copy is evidence: keep the bytes exactly as written.
+            if let Some(pf) = &mut preserve {
+                let _ = pf.write_all(&raw).and_then(|()| pf.write_all(b"\n"));
+            }
+            if !send_all(&mut sinks, &sanitize(&String::from_utf8_lossy(&raw))) {
+                return;
+            }
+        }
+    }
+}
+
+/// The notice shown in the pane when the file at `path` is refused.
+fn refusal(path: &Path, e: &io::Error) -> String {
+    sanitize(&format!(
+        "[linux-defender] not following {}: {} (possible tampering)",
+        path.display(),
+        e
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Instant;
 
-    fn recv_until(rx: &mpsc::Receiver<String>, want: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn recv_until(rx: &mpsc::Receiver<String>, want: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut seen = Vec::new();
         while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(Duration::from_millis(100))
-                && line.contains(want)
-            {
-                return true;
+            if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+                let done = line.contains(want);
+                seen.push(line);
+                if done {
+                    return seen;
+                }
             }
         }
-        false
+        panic!("never saw {want:?}; got {seen:?}");
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn start(path: &Path) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        spawn_tail(path, vec![tx], None);
+        std::thread::sleep(Duration::from_millis(300));
+        rx
     }
 
     #[test]
@@ -102,20 +291,92 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let log = dir.path().join("auth.log");
         std::fs::write(&log, "old\n").unwrap();
-        let (tx, rx) = mpsc::channel();
-        spawn_tail(&log, tx, None);
-        std::thread::sleep(Duration::from_millis(300));
+        let rx = start(&log);
 
-        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
-        f.write_all(b"bad \xff byte\nafter bad\n").unwrap();
-        assert!(recv_until(&rx, "after bad"), "tail died on invalid UTF-8");
+        append(&log, b"bad \xff byte\nafter bad\n");
+        recv_until(&rx, "after bad");
 
         // logrotate default: rename away, create a fresh file.
         std::fs::rename(&log, dir.path().join("auth.log.1")).unwrap();
         std::fs::write(&log, "after rotation\n").unwrap();
-        assert!(
-            recv_until(&rx, "after rotation"),
-            "tail missed the rotated file"
-        );
+        recv_until(&rx, "after rotation");
+    }
+
+    #[test]
+    fn lines_written_to_the_old_file_after_rotation_are_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("auth.log");
+        let rotated = dir.path().join("auth.log.1");
+        std::fs::write(&log, "").unwrap();
+        let rx = start(&log);
+
+        std::fs::rename(&log, &rotated).unwrap();
+        std::fs::write(&log, "").unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        // The daemon hasn't had its HUP yet and still writes the old inode.
+        append(&rotated, b"late write\n");
+        recv_until(&rx, "late write");
+    }
+
+    #[test]
+    fn partial_lines_are_joined() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("splunkd.log");
+        std::fs::write(&log, "").unwrap();
+        let rx = start(&log);
+
+        append(&log, b"first half ");
+        std::thread::sleep(Duration::from_millis(500));
+        append(&log, b"second half\n");
+        let seen = recv_until(&rx, "second half");
+        assert_eq!(seen.last().unwrap(), "first half second half");
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_pane() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("auth.log");
+        std::fs::write(&log, "").unwrap();
+        let rx = start(&log);
+
+        append(&log, b"x \x1b]52;c;cHduZWQ=\x07 y\n");
+        let seen = recv_until(&rx, "y");
+        assert_eq!(seen.last().unwrap(), "x  y");
+    }
+
+    #[test]
+    fn refuses_symlinks_fifos_and_hard_links() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let secret = dir.path().join("shadow");
+        std::fs::write(&secret, "root:hash\n").unwrap();
+
+        let link = dir.path().join("sym.log");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(open_log(&link).is_err());
+
+        let hard = dir.path().join("hard.log");
+        std::fs::hard_link(&secret, &hard).unwrap();
+        assert!(open_log(&hard).is_err());
+
+        let fifo = dir.path().join("fifo.log");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(open_log(&fifo).is_err());
+    }
+
+    #[test]
+    fn a_symlink_swapped_in_is_reported_not_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("splunkd.log");
+        let secret = dir.path().join("shadow");
+        std::fs::write(&secret, "root:hash\n").unwrap();
+        std::fs::write(&log, "").unwrap();
+        let rx = start(&log);
+
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&secret, &log).unwrap();
+        let seen = recv_until(&rx, "not following");
+        assert!(seen.iter().all(|l| !l.contains("root:hash")), "{seen:?}");
     }
 }

@@ -11,6 +11,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use crate::core::{BoxType, Finding, Severity};
 use crate::score_check::ServiceHistory;
 
+use super::text::sanitize;
+
 /// One logged-in user session from `who`.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -428,7 +430,7 @@ pub fn poll_sessions(authorized_users: &[String]) -> Vec<SessionInfo> {
 
     stdout
         .lines()
-        .filter_map(|line| parse_who_line(line, now_secs, authorized_users))
+        .filter_map(|line| parse_who_line(&sanitize(line), now_secs, authorized_users))
         .collect()
 }
 
@@ -539,7 +541,7 @@ pub fn poll_auth_events() -> Vec<String> {
         .map(|l| {
             // Strip syslog prefix: "Jan 15 14:30:01 hostname sshd[123]: ..." → "sshd[123]: ..."
             let trimmed = l.splitn(5, ' ').nth(4).unwrap_or(l);
-            trimmed.to_string()
+            sanitize(trimmed)
         })
         .rev()
         .collect()

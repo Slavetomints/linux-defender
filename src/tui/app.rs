@@ -19,14 +19,13 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use chrono::Local;
 
-use crate::core::{
-    BoxType, DefenderContext, Finding, Severity, detect_box_type, execute_action, strip_ansi,
-};
+use crate::core::{BoxType, DefenderContext, Finding, Severity, detect_box_type, execute_action};
 use crate::score_check::{ServiceHistory, build_histories, poll_all};
 use crate::tui::logs::dashboard::LogDashboard as LogDash;
 
 use super::dashboard::{SessionInfo, poll_auth_events, poll_sessions, render as render_dashboard};
 use super::logs::preserve;
+use super::text::{sanitize, sanitize_finding};
 
 /// Which pane of the Scan tab currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1228,12 +1227,12 @@ impl App {
                 self.scan_running = false;
                 self.scan_progress.clear();
             } else {
-                self.scan_progress = p;
+                self.scan_progress = sanitize(&p);
             }
         }
         // Drain hardening findings into the hardening log.
         while let Ok(f) = self.hardening_finding_rx.try_recv() {
-            self.hardening_log.push(strip_ansi(&format!(
+            self.hardening_log.push(sanitize(&format!(
                 "[{}] {} — {}",
                 f.severity.label().trim(),
                 f.module,
@@ -1252,7 +1251,7 @@ impl App {
                 self.hardening_log.push("Done.".to_string());
             } else {
                 self.hardening_log
-                    .push(strip_ansi(&format!("Running: {}…", p)));
+                    .push(sanitize(&format!("Running: {}…", p)));
             }
         }
         // Drain monitor progress: empty string = done, non-empty = log line.
@@ -1260,7 +1259,7 @@ impl App {
             if p.is_empty() {
                 self.monitor_running = false;
             } else {
-                self.monitor_log.push(strip_ansi(&p));
+                self.monitor_log.push(sanitize(&p));
             }
         }
         // Drain backups progress: empty string = done, non-empty = log line.
@@ -1269,7 +1268,7 @@ impl App {
                 self.backups_running = false;
                 self.baseline_present = true;
             } else {
-                self.backups_log.push(strip_ansi(&p));
+                self.backups_log.push(sanitize(&p));
             }
         }
         // Drain service restore progress: empty string = done, non-empty = log line.
@@ -1277,7 +1276,7 @@ impl App {
             if p.is_empty() {
                 self.restore_running = false;
             } else {
-                self.restore_log.push(strip_ansi(&p));
+                self.restore_log.push(sanitize(&p));
             }
         }
         // Drain router progress: sentinels = done, non-empty = log line.
@@ -1294,7 +1293,7 @@ impl App {
                 self.router_running = false;
                 self.handle_router_completion(true);
             } else {
-                self.router_log.push(p);
+                self.router_log.push(sanitize(&p));
             }
         }
         if let Some(ref pending) = self.router_pending_confirm
@@ -1312,7 +1311,7 @@ impl App {
         }
         // Pick up download result when the background thread finishes.
         if let Ok(msg) = self.download_result_rx.try_recv() {
-            self.download_status = Some(msg);
+            self.download_status = Some(sanitize(&msg));
         }
         // Pick up nftbuild result when the background thread finishes.
         if let Ok(result) = self.nftbuild_result_rx.try_recv() {
@@ -1322,7 +1321,7 @@ impl App {
                     self.action_feedback = Some(summary);
                 }
                 Err(e) => {
-                    self.action_feedback = Some(format!("nftbuild failed: {}", e));
+                    self.action_feedback = Some(sanitize(&format!("nftbuild failed: {}", e)));
                 }
             }
         }
@@ -1994,9 +1993,12 @@ fn merge_finding(
     findings: &mut Vec<Finding>,
     index: &mut HashMap<FindingKey, usize>,
     scan_log: &mut std::collections::VecDeque<String>,
-    f: Finding,
+    mut f: Finding,
 ) {
     const SCAN_LOG_CAP: usize = 2000;
+    // Findings carry text from files an attacker can write (crontabs, unit
+    // files, log lines); clean it once here, before anything draws it.
+    sanitize_finding(&mut f);
     if f.module == "log" {
         if scan_log.len() >= SCAN_LOG_CAP {
             scan_log.pop_front();
@@ -2530,7 +2532,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 app.action_confirm = None;
                                 match execute_action(&action) {
                                     Ok(msg) => {
-                                        app.action_feedback = Some(format!("Done: {}", msg));
+                                        app.action_feedback =
+                                            Some(sanitize(&format!("Done: {}", msg)));
                                         if let Some(f) = app
                                             .findings
                                             .iter_mut()
@@ -2541,7 +2544,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                         }
                                     }
                                     Err(e) => {
-                                        app.action_feedback = Some(format!("Failed: {}", e));
+                                        app.action_feedback =
+                                            Some(sanitize(&format!("Failed: {}", e)));
                                     }
                                 }
                             }
@@ -3468,7 +3472,10 @@ fn render_finding_detail(
                 format!("  {:<width$}", "path", width = label_width),
                 Style::default().fg(Color::DarkGray),
             ),
-            Span::styled(path.display().to_string(), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                sanitize(&path.display().to_string()),
+                Style::default().fg(Color::Cyan),
+            ),
         ]));
         lines.push(Line::from(""));
     }

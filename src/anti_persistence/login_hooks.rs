@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::pkg::{detect_package_manager, is_package_owned};
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::{effective_line, has_strong_reason, read_text_file, suspicious_matches};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict, collect_accounts};
 
@@ -79,7 +79,9 @@ pub struct Hit {
 
 /// Report login hooks that run code or alter what every session loads.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let pm = detect_package_manager();
+    // Trust a file only when it is exactly what its package installed: a line
+    // appended to a stock update-motd.d script is still package-owned.
+    let verifier = PkgVerifier::new();
     let homes: Vec<PathBuf> = collect_accounts()?
         .into_iter()
         .filter(|a| a.can_log_in())
@@ -93,17 +95,23 @@ pub fn run(ctx: &DefenderContext) -> Result {
     rc_files.extend(homes.iter().map(|h| h.join(".ssh/rc")));
     for path in rc_files {
         if let Some(text) = read_text_file(&path) {
-            let owned = is_package_owned(&path.to_string_lossy(), pm);
-            hits.extend(ssh_rc_hit(&path, &text, owned));
+            hits.extend(ssh_rc_hit(&path, &text, verifier.is_pristine(&path)));
         }
     }
 
-    // update-motd.d scripts a package did not install run as root.
-    for path in files_in(Path::new(MOTD_DIR)) {
-        if is_package_owned(&path.to_string_lossy(), pm) {
+    // update-motd.d scripts run as root on every login: report any a package
+    // did not install, or that changed since it did.
+    let motd = files_in(Path::new(MOTD_DIR));
+    verifier.prime(&motd);
+    for path in motd {
+        if verifier.is_pristine(&path) {
             continue;
         }
         let text = read_text_file(&path).unwrap_or_default();
+        let mut reasons = suspicious_matches(&text);
+        if verifier.owner(&path).is_some() {
+            reasons.push("changed since its package installed it");
+        }
         hits.push(Hit {
             kind: Kind::Motd,
             lines: text
@@ -111,7 +119,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 .filter_map(effective_line)
                 .map(str::to_string)
                 .collect(),
-            reasons: suspicious_matches(&text),
+            reasons,
             path,
         });
     }
@@ -186,16 +194,17 @@ fn files_or_self(path: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// An ssh rc file with commands in it. Package-owned files are reported only
-/// when their content looks dangerous (a distro may ship an `sshrc`).
-pub fn ssh_rc_hit(path: &Path, text: &str, package_owned: bool) -> Option<Hit> {
+/// An ssh rc file with commands in it. A file still exactly as its package
+/// installed it is reported only when its content looks dangerous (a distro
+/// may ship an `sshrc`); a modified one is treated like any other.
+pub fn ssh_rc_hit(path: &Path, text: &str, pristine: bool) -> Option<Hit> {
     let lines: Vec<String> = text
         .lines()
         .filter_map(effective_line)
         .map(str::to_string)
         .collect();
     let reasons = suspicious_matches(text);
-    if lines.is_empty() || (package_owned && reasons.is_empty()) {
+    if lines.is_empty() || (pristine && reasons.is_empty()) {
         return None;
     }
     Some(Hit {

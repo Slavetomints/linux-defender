@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::core::pkg::{detect_package_manager, unowned_paths};
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::{effective_line, read_text_file, read_text_files};
 use crate::core::{Action, DefenderContext, DefenderError, Finding, Result, Severity, Verdict};
 
@@ -145,18 +145,32 @@ fn report_untracked(
 /// Files under the DKMS directory are built on the box from a packaged
 /// source, so they are expected to be unowned and are reported at a lower
 /// severity: a DKMS package is still a way to get a module built and loaded.
+///
+/// A module file that a package owns but whose checksum no longer matches is
+/// reported too: a rootkit swapped in for an in-tree `.ko` keeps the owner.
+/// The verify runs once per package (`linux-modules-$(uname -r)` covers every
+/// in-tree module), so this stays cheap.
 fn report_unowned(ctx: &DefenderContext, modules: &[Module], files: &HashMap<String, PathBuf>) {
-    let loaded: Vec<String> = modules
+    let loaded: Vec<&PathBuf> = modules
         .iter()
         .filter_map(|m| files.get(&normalise(&m.name)))
-        .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let unowned = unowned_paths(&loaded, detect_package_manager());
-    if unowned.is_empty() {
-        ctx.log_msg("[✓] Every loaded module file belongs to a package");
+    let verifier = PkgVerifier::new();
+    verifier.prime(&loaded);
+    let untrusted: Vec<(String, Option<String>)> = loaded
+        .into_iter()
+        .filter(|p| !verifier.is_pristine(p))
+        .map(|p| (p.to_string_lossy().into_owned(), verifier.owner(p)))
+        .collect();
+    if untrusted.is_empty() {
+        ctx.log_msg("[✓] Every loaded module file matches its package");
         return;
     }
-    for path in unowned {
+    for (path, owner) in untrusted {
+        if let Some(pkg) = owner {
+            report_modified_module(ctx, &path, &pkg);
+            continue;
+        }
         let dkms = path.contains(DKMS_SUBDIR);
         ctx.emit(
             Finding::new(
@@ -186,6 +200,30 @@ fn report_unowned(ctx: &DefenderContext, modules: &[Module], files: &HashMap<Str
             .with_action(Action::Manual(format!("modinfo {path}"))),
         );
     }
+}
+
+/// Emit a finding for a loaded module file whose contents differ from what its
+/// package installed.
+fn report_modified_module(ctx: &DefenderContext, path: &str, pkg: &str) {
+    ctx.emit(
+        Finding::new(
+            Severity::Critical,
+            "kernel_modules",
+            format!("Loaded module file {path} was modified after install"),
+            format!("file: {path}\npackage: {pkg}"),
+        )
+        .with_path(PathBuf::from(path))
+        .with_context("package", pkg.to_string())
+        .with_verdict(
+            Verdict::Investigate,
+            "The package database says this module should have a different checksum. \
+             A rootkit replacing an in-tree module keeps the file's owner, which is why \
+             ownership alone is not checked. Copy the file aside, then reinstall the package.",
+        )
+        .with_action(Action::Manual(format!(
+            "modinfo {path}; reinstall {pkg} and reboot"
+        ))),
+    );
 }
 
 /// Report kernel taint flags that mean a non-distribution module was loaded.

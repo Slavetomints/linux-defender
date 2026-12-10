@@ -228,21 +228,46 @@ pub fn parse_verify_line(line: &str) -> Option<VerifyLine<'_>> {
 }
 
 /// True if a verify output line (`rpm -V` / `dpkg --verify`) reports a
-/// checksum mismatch or a missing file for `path`.
+/// checksum mismatch or a missing file for `path`. On a merged-/usr system
+/// the package database may spell the path `/lib/x` while the file was found
+/// as `/usr/lib/x` (or the reverse), so both spellings count: otherwise a
+/// modified file reached through its other name would pass as pristine.
 fn verify_output_flags_path(output: &str, path: &str) -> bool {
-    output
-        .lines()
-        .filter_map(parse_verify_line)
-        .any(|v| v.path == path && (v.checksum_changed() || v.missing()))
+    let alias = usr_merge_alias(path);
+    output.lines().filter_map(parse_verify_line).any(|v| {
+        (v.path == path || alias.as_deref() == Some(v.path))
+            && (v.checksum_changed() || v.missing())
+    })
 }
 
-/// Caches per-package verify output so scanning a big vendor tree only runs
-/// `dpkg --verify` / `rpm -V` once per package.
+/// Map each path in `dpkg -S` output to its first owning package, with any
+/// `:arch` qualifier stripped. Diversion lines are skipped.
+fn dpkg_owner_map(stdout: &str) -> HashMap<String, String> {
+    stdout
+        .lines()
+        .filter(|l| !l.starts_with("diversion "))
+        .filter_map(|l| {
+            let (pkgs, path) = l.split_once(": ")?;
+            let name = pkgs.split(',').next()?.trim().split(':').next()?.trim();
+            (!name.is_empty()).then(|| (path.trim().to_string(), name.to_string()))
+        })
+        .collect()
+}
+
+/// Answers "is this file exactly what its package installed?", caching both
+/// ownership lookups and per-package verify output so scanning a big vendor
+/// tree only runs `dpkg --verify` / `rpm -V` once per package.
+///
+/// This is the check every detector should use when it trusts a file because
+/// it is packaged. Ownership alone (`is_package_owned`) is not enough: a
+/// trojaned `pam_unix.so` is still owned by `libpam-modules`.
 pub struct PkgVerifier {
     /// Package manager this verifier targets.
     pm: PkgManager,
     /// Per-package verify output, cached to avoid repeat invocations.
     cache: RefCell<HashMap<String, Option<String>>>,
+    /// Owning package per canonical path (`None` when unowned).
+    owners: RefCell<HashMap<String, Option<String>>>,
 }
 
 impl PkgVerifier {
@@ -256,7 +281,58 @@ impl PkgVerifier {
         Self {
             pm,
             cache: RefCell::new(HashMap::new()),
+            owners: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Look up the owners of many paths at once so later [`Self::is_pristine`]
+    /// and [`Self::owner`] calls need no further process per path. dpkg
+    /// answers every path in one `dpkg -S`, which matters for a hundred kernel
+    /// modules or PAM modules; rpm is fast per path and is left to the lazy
+    /// lookup.
+    pub fn prime<P: AsRef<Path>>(&self, paths: &[P]) {
+        if self.pm != PkgManager::Dpkg || paths.is_empty() {
+            return;
+        }
+        let real: Vec<String> = paths.iter().map(|p| canonical_string(p.as_ref())).collect();
+        let mut query = real.clone();
+        query.extend(real.iter().filter_map(|p| usr_merge_alias(p)));
+        // dpkg exits 1 when any path is unowned; the owned ones are still printed.
+        let Ok(out) = Command::new("dpkg")
+            .arg("-S")
+            .args(&query)
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let map = dpkg_owner_map(&String::from_utf8_lossy(&out.stdout));
+        let mut owners = self.owners.borrow_mut();
+        for p in real {
+            let owner = map
+                .get(&p)
+                .or_else(|| usr_merge_alias(&p).and_then(|a| map.get(&a)))
+                .cloned();
+            owners.insert(p, owner);
+        }
+    }
+
+    /// The package that owns `path` (symlinks resolved), or `None` when no
+    /// package does or the package manager is unknown.
+    pub fn owner(&self, path: &Path) -> Option<String> {
+        self.owner_of(&canonical_string(path))
+    }
+
+    /// Cached ownership lookup on an already canonical path.
+    fn owner_of(&self, path_str: &str) -> Option<String> {
+        if let Some(hit) = self.owners.borrow().get(path_str) {
+            return hit.clone();
+        }
+        let owner = owning_package(path_str, self.pm);
+        self.owners
+            .borrow_mut()
+            .insert(path_str.to_string(), owner.clone());
+        owner
     }
 
     /// True only when `path` is owned by a package AND its checksum still
@@ -268,9 +344,8 @@ impl PkgVerifier {
         }
         // Resolve symlinks (e.g. /var/lib/roundcube -> /usr/share/roundcube)
         // so the package database lookup sees the real path.
-        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let path_str = real.to_string_lossy().to_string();
-        let Some(pkg) = owning_package(&path_str, self.pm) else {
+        let path_str = canonical_string(path);
+        let Some(pkg) = self.owner_of(&path_str) else {
             return false;
         };
         let mut cache = self.cache.borrow_mut();
@@ -298,6 +373,15 @@ impl PkgVerifier {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
     }
+}
+
+/// `path` with symlinks resolved, as a string; the path itself when it cannot
+/// be resolved (for example, it no longer exists).
+fn canonical_string(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Default for PkgVerifier {
@@ -400,6 +484,33 @@ mod tests {
         assert_eq!(v.path, "/usr/lib/a b c");
         assert_eq!(parse_verify_line("S.5....T.  d relative"), None);
         assert_eq!(parse_verify_line(""), None);
+    }
+
+    #[test]
+    fn verify_output_matches_the_merged_usr_alias() {
+        let out = "??5??????   /lib/x86_64-linux-gnu/security/pam_unix.so\n";
+        assert!(verify_output_flags_path(
+            out,
+            "/usr/lib/x86_64-linux-gnu/security/pam_unix.so"
+        ));
+        assert!(!verify_output_flags_path(
+            out,
+            "/usr/lib/x86_64-linux-gnu/security/pam_deny.so"
+        ));
+    }
+
+    #[test]
+    fn dpkg_owner_map_takes_the_first_package_without_arch() {
+        let out = "libpam-modules:amd64: /lib/x86_64-linux-gnu/security/pam_unix.so\n\
+                   diversion by x from: /y\n\
+                   base-files, other: /etc/update-motd.d/00-header\n";
+        let map = dpkg_owner_map(out);
+        assert_eq!(
+            map["/lib/x86_64-linux-gnu/security/pam_unix.so"],
+            "libpam-modules"
+        );
+        assert_eq!(map["/etc/update-motd.d/00-header"], "base-files");
+        assert_eq!(map.len(), 2);
     }
 
     #[test]

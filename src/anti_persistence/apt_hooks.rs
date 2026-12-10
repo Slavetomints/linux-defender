@@ -4,9 +4,10 @@
 //! `DPkg::Tools::Options` commands as root on every apt or dpkg call. A hook
 //! dropped into `/etc/apt/apt.conf.d` therefore fires the next time anyone,
 //! including this tool or unattended-upgrades, touches a package. Packages
-//! ship hooks of their own, so only files no package owns are reported.
+//! ship hooks of their own, so only files no package owns, or that changed
+//! since their package installed them, are reported.
 //!
-//! An unpackaged key in a trusted keyring directory lets a repository signed
+//! An unpackaged or modified key in a trusted keyring directory lets a repository signed
 //! by it supply packages. Admins add these for third-party repos, so keys are
 //! reported for review and never touched.
 //!
@@ -15,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::pkg::{detect_package_manager, is_package_owned};
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::{effective_line, read_text_file, suspicious_matches};
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
@@ -42,11 +43,15 @@ const HOOK_KEYS: &[&str] = &[
     "tools::options",
 ];
 
-/// An unpackaged apt config file that runs commands.
+/// An apt config file that runs commands and is not exactly what a package
+/// installed.
 #[derive(Debug)]
 pub struct HookFile {
     /// The config file.
     pub path: PathBuf,
+    /// The package that installed it, when it is a packaged file someone
+    /// edited afterwards; `None` when no package owns it.
+    pub package: Option<String>,
     /// The lines that define hooks.
     pub directives: Vec<String>,
     /// Dangerous patterns in those lines.
@@ -59,23 +64,33 @@ pub fn run(ctx: &DefenderContext) -> Result {
         ctx.log_msg("[+] No /etc/apt — skipping apt hook audit");
         return Ok(());
     }
-    let pm = detect_package_manager();
+    // Ownership alone is not trust: a Post-Invoke appended to a packaged
+    // apt.conf.d file is still owned by that package.
+    let verifier = PkgVerifier::new();
 
     let mut configs = vec![PathBuf::from(APT_CONF)];
     configs.extend(files_in(Path::new(APT_CONF_D)));
+    let key_files: Vec<PathBuf> = KEYRING_DIRS
+        .iter()
+        .flat_map(|d| files_in(Path::new(d)))
+        .collect();
+    verifier.prime(&configs);
+    verifier.prime(&key_files);
+
     let hooks: Vec<HookFile> = configs
         .into_iter()
-        .filter(|p| !is_package_owned(&p.to_string_lossy(), pm))
+        .filter(|p| !verifier.is_pristine(p))
         .filter_map(|p| {
             let text = read_text_file(&p)?;
-            hook_file(&p, &text)
+            let mut hook = hook_file(&p, &text)?;
+            hook.package = verifier.owner(&p);
+            Some(hook)
         })
         .collect();
 
-    let keys: Vec<PathBuf> = KEYRING_DIRS
-        .iter()
-        .flat_map(|d| files_in(Path::new(d)))
-        .filter(|p| !is_package_owned(&p.to_string_lossy(), pm))
+    let keys: Vec<PathBuf> = key_files
+        .into_iter()
+        .filter(|p| !verifier.is_pristine(p))
         .collect();
     let legacy = Path::new(LEGACY_KEYRING).is_file();
 
@@ -95,7 +110,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     ctx.log_msg(&format!(
-        "[✓] apt audit: {} unpackaged hook file(s), {} unpackaged key(s){}",
+        "[✓] apt audit: {} unpackaged or modified hook file(s), {} unpackaged or modified key(s){}",
         hooks.len(),
         keys.len(),
         if legacy {
@@ -129,6 +144,7 @@ pub fn hook_file(path: &Path, text: &str) -> Option<HookFile> {
     let reasons = suspicious_matches(&directives.join("\n"));
     Some(HookFile {
         path: path.to_path_buf(),
+        package: None,
         directives,
         reasons,
     })
@@ -155,9 +171,18 @@ fn review_hooks(ctx: &DefenderContext, hooks: &[HookFile]) -> Result {
         return Ok(());
     }
     let is_root = require_root().is_ok();
-    println!("[!] {} unpackaged apt hook file(s):", hooks.len());
+    println!(
+        "[!] {} unpackaged or modified apt hook file(s):",
+        hooks.len()
+    );
     for hook in hooks {
         println!("    {}", hook.path.display());
+        if let Some(pkg) = &hook.package {
+            println!(
+                "      [!] Changed since package {pkg} installed it \
+                 (restore with: apt-get install --reinstall {pkg})"
+            );
+        }
         for d in &hook.directives {
             println!("      {d}");
         }
@@ -196,7 +221,10 @@ fn report_hook(ctx: &DefenderContext, hook: &HookFile) {
         Finding::new(
             severity,
             "apt_hooks",
-            format!("Unpackaged apt hook {}", hook.path.display()),
+            match &hook.package {
+                Some(pkg) => format!("Modified apt hook {} (package {pkg})", hook.path.display()),
+                None => format!("Unpackaged apt hook {}", hook.path.display()),
+            },
             format!(
                 "File: {}\nPatterns: {}\nHooks:\n{}",
                 hook.path.display(),
@@ -209,20 +237,22 @@ fn report_hook(ctx: &DefenderContext, hook: &HookFile) {
         .with_context("patterns", patterns)
         .with_verdict(
             Verdict::Remove,
-            "No package installed this file, and apt runs its commands as root on every \
-             package operation. Quarantine it before the next apt call.",
+            "No package installed this file as it stands (it is unpackaged, or changed \
+             since its package installed it), and apt runs its commands as root on every \
+             package operation. Quarantine it before the next apt call; reinstall the \
+             owning package if it had one.",
         )
         .with_action(Action::Delete(hook.path.clone())),
     );
 }
 
-/// Emit a finding for an unpackaged signing key.
+/// Emit a finding for an unpackaged or modified signing key.
 fn report_key(ctx: &DefenderContext, key: &Path) {
     ctx.emit(
         Finding::new(
             Severity::Medium,
             "apt_hooks",
-            format!("Unpackaged apt signing key {}", key.display()),
+            format!("Unpackaged or modified apt signing key {}", key.display()),
             format!("Key: {}", key.display()),
         )
         .with_path(key.to_path_buf())

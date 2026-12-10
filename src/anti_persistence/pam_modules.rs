@@ -5,7 +5,8 @@
 //! next to it, sees every password typed at login, sudo and su, and the
 //! config can stay byte-for-byte stock. So:
 //!
-//! - every file in a PAM module directory must belong to a package;
+//! - every file in a PAM module directory must belong to a package and still
+//!   match its checksum (a module replaced in place keeps its owner);
 //! - every module `/etc/pam.d` names must exist (a missing required module
 //!   breaks logins, and shows the stack was edited);
 //! - no PAM module may be moved aside by a local `dpkg-divert`, which swaps a
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::core::pkg::{PkgManager, detect_package_manager, unowned_paths};
+use crate::core::pkg::{PkgManager, PkgVerifier, detect_package_manager};
 use crate::core::scan::{effective_line, read_text_files};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict};
 
@@ -59,17 +60,30 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let dirs = module_dirs();
     let configs = read_text_files(Path::new(PAM_DIR));
 
-    // Unpackaged files in the module directories.
-    let files: Vec<String> = dirs
+    // Module files that are unpackaged, or packaged but changed since install.
+    // Ownership alone is not enough: a pam_unix.so replaced in place is still
+    // owned by libpam-modules.
+    let verifier = PkgVerifier::with_manager(pm);
+    let files: Vec<PathBuf> = dirs
         .iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| e.path())
         .filter(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let unowned = unowned_paths(&files, pm);
-    for path in &unowned {
-        report_unowned(ctx, path);
+    verifier.prime(&files);
+    let (mut unowned, mut modified) = (0usize, 0usize);
+    for path in files.iter().filter(|p| !verifier.is_pristine(p)) {
+        let shown = path.to_string_lossy();
+        match verifier.owner(path) {
+            Some(pkg) => {
+                modified += 1;
+                report_modified(ctx, &shown, &pkg);
+            }
+            None => {
+                unowned += 1;
+                report_unowned(ctx, &shown);
+            }
+        }
     }
 
     // Modules the stack names that do not exist.
@@ -115,9 +129,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     ctx.log_msg(&format!(
-        "[✓] PAM module integrity: {} unpackaged, {missing} missing, {diverted} diverted, \
-         {audited} tty audit line(s)",
-        unowned.len()
+        "[✓] PAM module integrity: {unowned} unpackaged, {modified} modified, {missing} missing, \
+         {diverted} diverted, {audited} tty audit line(s)"
     ));
     Ok(())
 }
@@ -220,6 +233,31 @@ fn report_unowned(ctx: &DefenderContext, path: &str) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
+        ))),
+    );
+}
+
+/// Emit a finding for a packaged module file whose contents no longer match
+/// the package database: the trojaned `pam_unix.so` case.
+fn report_modified(ctx: &DefenderContext, path: &str, pkg: &str) {
+    ctx.emit(
+        Finding::new(
+            Severity::Critical,
+            "pam_modules",
+            format!("Modified PAM module: {path}"),
+            format!("file: {path}\npackage: {pkg}"),
+        )
+        .with_path(PathBuf::from(path))
+        .with_context("package", pkg.to_string())
+        .with_verdict(
+            Verdict::Investigate,
+            "This file belongs to a package, but its checksum no longer matches what the \
+             package installed. A replaced PAM module sees every password typed at login, \
+             sudo and su. Copy it aside as evidence, then reinstall the package.",
+        )
+        .with_action(Action::Manual(format!(
+            "cp -a {path} /root/evidence/ && apt-get install --reinstall {pkg} \
+             (dnf reinstall {pkg} on RPM)"
         ))),
     );
 }

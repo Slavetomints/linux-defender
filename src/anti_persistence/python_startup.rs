@@ -9,25 +9,30 @@
 //! On a box where root cron jobs, apt hooks and management agents are Python,
 //! that is persistence which fires as root without any service, timer or
 //! crontab entry to give it away. Packaged hooks exist (setuptools ships an
-//! executable `.pth`), so only files no package owns are reported.
+//! executable `.pth`), so files a package installed unchanged are skipped;
+//! unpackaged files and packaged files that were modified are reported.
 //!
 //! Virtualenvs under `/opt`, `/srv` and `/var/www` (found by their
 //! `pyvenv.cfg`) are searched too, since that is where scored Python apps
 //! run. No system package owns a venv's files, so there, and for anything pip
 //! installed system-wide, a file counts as owned when a `*.dist-info/RECORD`
-//! lists it with a matching SHA-256. A RECORD entry with a different hash is
-//! reported: pip installed that file and something changed it since. Like
-//! dpkg's md5sums, a RECORD can itself be rewritten by an attacker with write
-//! access; it filters noise, it does not prove a file clean.
+//! lists it with a matching SHA-256 **and** that RECORD (and its directory)
+//! is root-owned and not group- or world-writable. App venvs are usually
+//! owned by the app account, the same account a webshell runs as, and that
+//! account could append its own `evil.pth,sha256=...` line: a match there is
+//! noted but the file is still judged on its contents, so an `import` line is
+//! always reported. A RECORD entry with a different hash is reported: pip
+//! installed that file and something changed it since.
 //!
 //! This is read-only: the operator decides what a hook is before it goes.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::core::pkg::{PkgManager, detect_package_manager, is_package_owned};
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::{read_text_file, references_untrusted_dir, suspicious_matches};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict, collect_accounts};
 
@@ -58,8 +63,14 @@ const VENV_SKIP_DIRS: &[&str] = &[
 /// What pip's install records say about a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipRecord {
-    /// Listed with this exact SHA-256: pip put it there unchanged.
+    /// Listed with this exact SHA-256 in a RECORD only root can rewrite:
+    /// pip put it there unchanged.
     Matches,
+    /// Listed with this exact SHA-256, but only in a RECORD that a non-root
+    /// account can rewrite. An app venv is usually owned by the same account a
+    /// webshell runs as, so the attacker can add their own line: this proves
+    /// nothing and the file is judged on its contents.
+    MatchesUnprotected,
     /// Listed, but the file's hash differs: changed after install.
     Differs,
     /// Not listed in any RECORD.
@@ -81,7 +92,7 @@ pub struct Hook {
 
 /// Report Python startup hooks that no package owns.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let pm = detect_package_manager();
+    let verifier = PkgVerifier::new();
     let mut roots: Vec<PathBuf> = SYSTEM_LIB_ROOTS.iter().map(PathBuf::from).collect();
     if let Ok(accounts) = collect_accounts() {
         roots.extend(accounts.iter().map(|a| a.home.join(USER_LIB_ROOT)));
@@ -114,14 +125,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     let mut flagged = 0u32;
     for (path, in_venv) in candidates {
-        if let Some(hook) = inspect(&path, pm, in_venv) {
+        if let Some(hook) = inspect(&path, &verifier, in_venv, record_is_protected) {
             flagged += 1;
             report(ctx, &hook);
         }
     }
 
     ctx.log_msg(&format!(
-        "[✓] Python startup hook audit: {} unpackaged hook(s)",
+        "[✓] Python startup hook audit: {} unpackaged or modified hook(s)",
         flagged
     ));
     Ok(())
@@ -186,22 +197,41 @@ fn venv_lib_roots(venv: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Judge one candidate. `None` when a package or pip installed it unchanged,
-/// or it runs nothing.
-fn inspect(path: &Path, pm: PkgManager, in_venv: bool) -> Option<Hook> {
-    // An unknown package manager counts as owned, as everywhere in the crate.
+/// Judge one candidate. `None` when a package, or pip under a RECORD only
+/// root can rewrite, installed it unchanged, or it runs nothing.
+///
+/// `record_trusted` decides whether a RECORD file is out of a non-root
+/// account's reach; it is a parameter so tests need not run as root.
+fn inspect(
+    path: &Path,
+    verifier: &PkgVerifier,
+    in_venv: bool,
+    record_trusted: fn(&Path) -> bool,
+) -> Option<Hook> {
     // No system package installs into a venv, so the check is skipped there.
-    if !in_venv && is_package_owned(&path.to_string_lossy(), pm) {
-        return None;
+    // Elsewhere a file must match its package's checksum, not merely be owned:
+    // an edited packaged .pth is still owned.
+    let mut changed_since: Option<&'static str> = None;
+    if !in_venv {
+        if verifier.is_pristine(path) {
+            return None;
+        }
+        if verifier.owner(path).is_some() {
+            changed_since = Some("changed since its package installed it");
+        }
     }
-    let record = pip_record(path);
-    if record == PipRecord::Matches {
-        return None;
+    let record = pip_record(path, record_trusted);
+    match record {
+        PipRecord::Matches if changed_since.is_none() => return None,
+        PipRecord::Differs => {
+            changed_since = Some("changed since pip installed it (RECORD hash differs)");
+        }
+        _ => {}
     }
     let contents = read_text_file(path).unwrap_or_default();
     let is_pth = path.extension().is_some_and(|x| x == "pth");
     let mut hook = classify(path, &contents, is_pth);
-    if record == PipRecord::Differs {
+    if let Some(reason) = changed_since {
         hook.get_or_insert_with(|| Hook {
             path: path.to_path_buf(),
             lines: Vec::new(),
@@ -209,14 +239,39 @@ fn inspect(path: &Path, pm: PkgManager, in_venv: bool) -> Option<Hook> {
             dangerous: false,
         })
         .reasons
-        .push("changed since pip installed it (RECORD hash differs)");
+        .push(reason);
+    }
+    if record == PipRecord::MatchesUnprotected
+        && let Some(h) = hook.as_mut()
+    {
+        h.reasons
+            .push("listed in a pip RECORD that a non-root account can rewrite");
     }
     hook
 }
 
+/// True when the RECORD file and its `*.dist-info` directory are owned by
+/// root and not writable by group or others, so only root could have added a
+/// line to it. System-wide pip under `/usr/local/lib` usually passes; an app
+/// venv owned by the app account does not.
+fn record_is_protected(record: &Path) -> bool {
+    let safe = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| root_only_writable(m.uid(), m.mode()))
+    };
+    safe(record) && record.parent().is_some_and(safe)
+}
+
+/// Whether a file with this owner and mode can only be written by root.
+pub fn root_only_writable(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
 /// Look `path` up in the RECORD files of the `*.dist-info` directories next
 /// to it (a site directory) and compare its SHA-256.
-fn pip_record(path: &Path) -> PipRecord {
+///
+/// A match counts only in a RECORD `record_trusted` accepts; a match in any
+/// other RECORD is [`PipRecord::MatchesUnprotected`].
+fn pip_record(path: &Path, record_trusted: fn(&Path) -> bool) -> PipRecord {
     let (Some(site), Some(name)) = (path.parent(), path.file_name()) else {
         return PipRecord::Absent;
     };
@@ -224,14 +279,29 @@ fn pip_record(path: &Path) -> PipRecord {
         return PipRecord::Absent;
     };
     let digest = format!("sha256={}", b64_urlsafe_nopad(&Sha256::digest(&bytes)));
-    let records: Vec<String> = std::fs::read_dir(site)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".dist-info"))
-        .filter_map(|e| read_text_file(&e.path().join("RECORD")))
-        .collect();
-    record_verdict(&records, &name.to_string_lossy(), &digest)
+    let (mut trusted, mut untrusted) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(site).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().ends_with(".dist-info") {
+            continue;
+        }
+        let record = entry.path().join("RECORD");
+        if let Some(text) = read_text_file(&record) {
+            if record_trusted(&record) {
+                trusted.push(text);
+            } else {
+                untrusted.push(text);
+            }
+        }
+    }
+    let rel = name.to_string_lossy();
+    if record_verdict(&trusted, &rel, &digest) == PipRecord::Matches {
+        return PipRecord::Matches;
+    }
+    trusted.extend(untrusted);
+    match record_verdict(&trusted, &rel, &digest) {
+        PipRecord::Matches => PipRecord::MatchesUnprotected,
+        other => other,
+    }
 }
 
 /// Decide from RECORD texts whether `rel` (a path relative to the site
@@ -329,7 +399,7 @@ pub fn executable_pth_lines(contents: &str) -> Vec<String> {
         .collect()
 }
 
-/// Emit a finding for one unpackaged hook.
+/// Emit a finding for one unpackaged or modified hook.
 fn report(ctx: &DefenderContext, hook: &Hook) {
     ctx.log_evidence_file(&hook.path);
     let severity = if hook.dangerous {
@@ -346,7 +416,7 @@ fn report(ctx: &DefenderContext, hook: &Hook) {
         Finding::new(
             severity,
             "python_startup",
-            format!("Unpackaged Python startup hook {}", hook.path.display()),
+            format!("Python startup hook {}", hook.path.display()),
             format!(
                 "File: {}\nReasons: {}\nCode:\n{}",
                 hook.path.display(),
@@ -359,7 +429,7 @@ fn report(ctx: &DefenderContext, hook: &Hook) {
         .with_context("code", shown)
         .with_verdict(
             Verdict::Investigate,
-            "No package installed this file, and Python runs it before every script, \
+            "No package installed this file as it stands, and Python runs it before every script, \
              including root cron jobs and apt hooks. If you did not put it there, \
              quarantine it.",
         )
@@ -500,24 +570,40 @@ mod tests {
             found,
             vec![site.join("distutils-precedence.pth"), site.join("evil.pth")]
         );
-        assert!(
-            inspect(
-                &site.join("distutils-precedence.pth"),
-                PkgManager::Unknown,
-                true
-            )
-            .is_none()
-        );
-        assert!(inspect(&site.join("evil.pth"), PkgManager::Unknown, true).is_some());
+        let v = PkgVerifier::with_manager(crate::core::pkg::PkgManager::Unknown);
+        let trusted: fn(&Path) -> bool = |_| true;
+        let untrusted: fn(&Path) -> bool = |_| false;
+        let shim_path = site.join("distutils-precedence.pth");
+        assert!(inspect(&shim_path, &v, true, trusted).is_none());
+        assert!(inspect(&site.join("evil.pth"), &v, true, trusted).is_some());
+
+        // The same match in a RECORD the venv owner can rewrite proves
+        // nothing: the import line is still reported.
+        let unprotected = inspect(&shim_path, &v, true, untrusted)
+            .expect("an app-writable RECORD does not hide an import line");
+        assert!(unprotected.reasons.iter().any(|r| r.contains("non-root")));
+
+        // The attack from review: append the implant's own hash to a RECORD.
+        let evil = "import evil\n";
+        let evil_digest = b64_urlsafe_nopad(&Sha256::digest(evil.as_bytes()));
+        let record = site.join("setuptools-70.0.dist-info/RECORD");
+        let mut text = std::fs::read_to_string(&record).unwrap();
+        text.push_str(&format!("evil.pth,sha256={evil_digest},{}\n", evil.len()));
+        std::fs::write(&record, text).unwrap();
+        assert!(inspect(&site.join("evil.pth"), &v, true, untrusted).is_some());
 
         // Harmless on its own (a path-only .pth), so only the hash flags it.
-        std::fs::write(site.join("distutils-precedence.pth"), "/opt/vendor\n").unwrap();
-        let tampered = inspect(
-            &site.join("distutils-precedence.pth"),
-            PkgManager::Unknown,
-            true,
-        )
-        .expect("a changed pip file is reported even if it runs nothing");
+        std::fs::write(&shim_path, "/opt/vendor\n").unwrap();
+        let tampered = inspect(&shim_path, &v, true, trusted)
+            .expect("a changed pip file is reported even if it runs nothing");
         assert!(tampered.reasons.iter().any(|r| r.contains("RECORD")));
+    }
+
+    #[test]
+    fn only_root_owned_unwritable_records_are_protected() {
+        assert!(root_only_writable(0, 0o100644));
+        assert!(!root_only_writable(0, 0o100664));
+        assert!(!root_only_writable(0, 0o100646));
+        assert!(!root_only_writable(33, 0o100644));
     }
 }

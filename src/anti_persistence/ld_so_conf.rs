@@ -11,7 +11,8 @@
 //! 1. A search directory that a non-root user can write to, or that lives
 //!    under a world-writable tree such as `/tmp` or `/home`. Anyone who can
 //!    write there can inject a library into root processes.
-//! 2. A config file that no package owns. Admins do add their own (CUDA,
+//! 2. A config file that no package owns, or that changed since its package
+//!    installed it (a directory appended to `libc.conf`). Admins do add their own (CUDA,
 //!    vendor SDKs), so this is a prompt to look, not proof of compromise.
 //!
 //! This is read-only: a wrong edit to the loader path breaks every
@@ -20,7 +21,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::core::pkg::{detect_package_manager, is_package_owned};
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::{effective_line, read_text_file, references_untrusted_dir};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict};
 
@@ -60,7 +61,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
         return Ok(());
     }
 
-    let pm = detect_package_manager();
+    let verifier = PkgVerifier::new();
+    verifier.prime(&files);
     let mut flagged = 0u32;
     for file in &files {
         let Some(contents) = read_text_file(file) else {
@@ -76,9 +78,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
             }
         }
 
-        if !is_package_owned(&file.to_string_lossy(), pm) {
+        if !verifier.is_pristine(file) {
             flagged += 1;
-            report_unowned_file(ctx, file, &dirs);
+            report_unowned_file(ctx, file, &dirs, verifier.owner(file).as_deref());
         }
     }
 
@@ -177,8 +179,9 @@ fn report_risky_dir(ctx: &DefenderContext, file: &Path, dir: &str, risks: &[DirR
     );
 }
 
-/// Emit a finding for a loader config file that no package installed.
-fn report_unowned_file(ctx: &DefenderContext, file: &Path, dirs: &[String]) {
+/// Emit a finding for a loader config file that no package installed, or that
+/// changed since `package` installed it.
+fn report_unowned_file(ctx: &DefenderContext, file: &Path, dirs: &[String], package: Option<&str>) {
     ctx.log_evidence_file(file);
     let listed = if dirs.is_empty() {
         "none".to_string()
@@ -189,7 +192,10 @@ fn report_unowned_file(ctx: &DefenderContext, file: &Path, dirs: &[String]) {
         Finding::new(
             Severity::Medium,
             "ld_so_conf",
-            format!("Unpackaged loader config {}", file.display()),
+            match package {
+                Some(pkg) => format!("Modified loader config {} (package {pkg})", file.display()),
+                None => format!("Unpackaged loader config {}", file.display()),
+            },
             format!("Config: {}\nSearch directories: {}", file.display(), listed),
         )
         .with_path(file.to_path_buf())
@@ -197,7 +203,8 @@ fn report_unowned_file(ctx: &DefenderContext, file: &Path, dirs: &[String]) {
         .with_context("directories", listed)
         .with_verdict(
             Verdict::Investigate,
-            "No package installed this file. Admins add these for vendor libraries, \
+            "No package installed this file as it stands (it is unpackaged, or changed \
+             since its package installed it). Admins add these for vendor libraries, \
              but so do attackers shadowing system libraries. Check that every listed \
              directory holds only libraries you expect.",
         )

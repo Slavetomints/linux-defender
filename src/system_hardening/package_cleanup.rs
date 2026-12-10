@@ -10,7 +10,11 @@
 //! - **`--security-upgrade`** installs pending `-security` updates for
 //!   packages that matter (kernel, OpenSSH, OpenSSL, sudo, polkit, libc,
 //!   systemd, PAM, mail and web stacks, ...) and lists the rest. A new kernel
-//!   still needs a reboot.
+//!   still needs a reboot. Package lists older than a day are offered an
+//!   `apt-get update` first, since a stale list hides the newest fixes. The
+//!   prompt names the running services the upgrade restarts (each upgraded
+//!   package's own units), and needrestart is kept to listing the rest
+//!   instead of restarting them behind the scorer's back.
 //!
 //! A purge target that ships a scored unit ([`is_scored_unit`]: vsftpd,
 //! proftpd, pure-ftpd, ...) or a unit that is running right now is never
@@ -24,10 +28,16 @@
 //! simulation cannot be read, since nothing is then known about what would
 //! go. Each action needs an explicit yes; without root or a terminal (the
 //! TUI), what would be done is reported.
+//!
+//! A metapackage among the collateral (`ubuntu-server`, `ubuntu-standard`,
+//! ...) is named in the prompt, and its installed dependencies are marked
+//! manually installed before the removal, so a later `apt autoremove` does
+//! not take everything it pulled in.
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use crate::core::box_type::{is_scored_unit, scored_unit_names};
 use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager};
@@ -195,6 +205,12 @@ const NOSNAP_PIN: &str = "/etc/apt/preferences.d/nosnap.pref";
 /// apt-get options shared by every real run: no prompts, keep conffiles.
 /// The dpkg lock wait ([`APT_LOCK_WAIT`]) is added in [`apt`].
 const APT_OPTS: &[&str] = &["-y", "-o", "Dpkg::Options::=--force-confold"];
+/// apt's downloaded package lists.
+const APT_LISTS: &str = "/var/lib/apt/lists";
+/// Lists older than this are offered a refresh before an upgrade.
+const STALE_LISTS: Duration = Duration::from_secs(24 * 60 * 60);
+/// dpkg section of metapackages.
+const META_SECTION: &str = "metapackages";
 
 /// Purge installed remote-access packages, one explicit yes each.
 pub fn run_purge(ctx: &DefenderContext) -> Result {
@@ -232,15 +248,15 @@ pub fn run_purge(ctx: &DefenderContext) -> Result {
             );
             continue;
         }
-        let also = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(" It also removes: {}.", extras.join(" "))
-        };
+        let metas = metapackages(&extras);
+        let also = collateral_note(&extras, &metas);
         let approved = can_change
             && prompt_yes(&format!(
                 "[?] Purge {pkg}?{also} Anything scored that uses it stops. (y/N)"
             ))?;
+        if approved {
+            keep_dependencies(ctx, &metas);
+        }
         if !(approved && apt(ctx, &["purge", pkg])) {
             report_package(ctx, pkg, "installed");
         }
@@ -284,6 +300,7 @@ pub fn run_snap(ctx: &DefenderContext) -> Result {
     // touched: removing snaps first and then finding snapd cannot go safely
     // would leave the box half done.
     let mut also = String::new();
+    let mut metas = Vec::new();
     if has_snapd {
         match guarded_removal("snapd") {
             Ok((scored, _)) if !scored.is_empty() => {
@@ -294,7 +311,8 @@ pub fn run_snap(ctx: &DefenderContext) -> Result {
                 return Ok(());
             }
             Ok((_, extras)) if !extras.is_empty() => {
-                also = format!(" It also removes: {}.", extras.join(" "));
+                metas = metapackages(&extras);
+                also = collateral_note(&extras, &metas);
             }
             Ok(_) => {}
             Err(why) => {
@@ -349,6 +367,7 @@ pub fn run_snap(ctx: &DefenderContext) -> Result {
     for mount in snap_mounts(&mounts) {
         ctx.run_remediation(&["umount", "-l", &mount]);
     }
+    keep_dependencies(ctx, &metas);
     apt(ctx, &["purge", "snapd"]);
     if installed_packages().contains("snapd") {
         // A hold or pin on an installed snapd would only block its fixes.
@@ -463,10 +482,131 @@ pub fn service_block(
     })
 }
 
+/// The " It also removes: ..." prompt text, naming metapackages apart.
+fn collateral_note(extras: &[String], metas: &[String]) -> String {
+    if extras.is_empty() {
+        return String::new();
+    }
+    let mut note = format!(" It also removes: {}.", extras.join(" "));
+    if !metas.is_empty() {
+        note.push_str(&format!(
+            " {} {} a metapackage; what it pulled in is marked manually installed \
+             first so autoremove keeps it.",
+            metas.join(" "),
+            if metas.len() == 1 { "is" } else { "are" }
+        ));
+    }
+    note
+}
+
+/// The metapackages among `packages` (dpkg section `metapackages`).
+fn metapackages(packages: &[String]) -> Vec<String> {
+    packages
+        .iter()
+        .filter(|p| {
+            Command::new("dpkg-query")
+                .args(["-W", "-f=${Section}", p])
+                .stderr(Stdio::null())
+                .output()
+                .is_ok_and(|o| {
+                    let section = String::from_utf8_lossy(&o.stdout);
+                    section.rsplit('/').next() == Some(META_SECTION)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Mark the installed dependencies of `metas` as manually installed.
+fn keep_dependencies(ctx: &DefenderContext, metas: &[String]) {
+    if metas.is_empty() {
+        return;
+    }
+    let installed = installed_packages();
+    let mut keep: Vec<String> = metas
+        .iter()
+        .flat_map(|m| {
+            let out = Command::new("dpkg-query")
+                .args(["-W", "-f=${Depends}, ${Recommends}", m])
+                .stderr(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            dependency_names(&out)
+        })
+        .filter(|d| installed.contains(d))
+        .collect();
+    keep.sort();
+    keep.dedup();
+    if keep.is_empty() {
+        return;
+    }
+    let mut cmd = vec!["apt-mark", "manual"];
+    cmd.extend(keep.iter().map(String::as_str));
+    ctx.run_remediation(&cmd);
+}
+
+/// Package names in a dpkg `Depends:`-style field: every alternative, with
+/// version constraints and arch qualifiers dropped.
+pub fn dependency_names(field: &str) -> Vec<String> {
+    field
+        .split([',', '|'])
+        .filter_map(|d| d.split_whitespace().next())
+        .map(|d| d.split(':').next().unwrap_or(d).to_string())
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+/// Age of apt's package lists (the newest file in [`APT_LISTS`]), or
+/// `None` if there are none.
+fn lists_age() -> Option<Duration> {
+    std::fs::read_dir(APT_LISTS)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()
+        .map(|m| SystemTime::now().duration_since(m).unwrap_or_default())
+}
+
+/// Units shipped by `packages` that are running now: an upgrade restarts
+/// them from its maintainer scripts.
+fn restarted_units(packages: &[String]) -> Vec<String> {
+    let mut units: Vec<String> = packages
+        .iter()
+        .flat_map(|p| package_units(p.split(':').next().unwrap_or(p)))
+        .filter(|u| check_active(u))
+        .collect();
+    units.sort();
+    units.dedup();
+    units
+}
+
 /// Install pending security updates for the packages that matter.
 pub fn run_upgrade(ctx: &DefenderContext) -> Result {
     if !dpkg_box(ctx) {
         return Ok(());
+    }
+    let can_change = can_change(ctx);
+    match lists_age() {
+        Some(age) if age > STALE_LISTS => {
+            let hours = age.as_secs() / 3600;
+            let refresh = can_change
+                && prompt_yes(&format!(
+                    "[?] Package lists are {hours} hour(s) old. Run apt-get update first? (y/N)"
+                ))?;
+            if refresh {
+                let mut cmd = vec!["apt-get"];
+                cmd.extend_from_slice(&APT_LOCK_WAIT);
+                cmd.push("update");
+                ctx.run_remediation(&cmd);
+            } else {
+                ctx.log_msg(&format!(
+                    "[!] Package lists are {hours} hour(s) old; newer fixes may be missing"
+                ));
+            }
+        }
+        None => ctx.log_msg("[!] No package lists found; run apt-get update"),
+        _ => {}
     }
     let sim = match simulate(&["-s", "--with-new-pkgs", "upgrade"]) {
         Ok(s) => s,
@@ -495,9 +635,18 @@ pub fn run_upgrade(ctx: &DefenderContext) -> Result {
         return Ok(());
     }
 
-    let approved = can_change(ctx)
+    let restarts = restarted_units(&targets);
+    let restart_note = if restarts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n    These running services restart: {}",
+            restarts.join(" ")
+        )
+    };
+    let approved = can_change
         && prompt_yes(&format!(
-            "[?] Install {} security update(s) now? A new kernel needs a reboot.\n    {}\n    (y/N)",
+            "[?] Install {} security update(s) now? A new kernel needs a reboot.\n    {}{restart_note}\n    (y/N)",
             targets.len(),
             targets.join(" ")
         ))?;
@@ -623,7 +772,14 @@ fn simulate(args: &[&str]) -> std::result::Result<String, String> {
 
 /// Run apt-get for real, non-interactively, keeping conffiles.
 fn apt(ctx: &DefenderContext, args: &[&str]) -> bool {
-    let mut cmd = vec!["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"];
+    // needrestart only lists: services are restarted by the operator, not
+    // in the middle of a scoring check.
+    let mut cmd = vec![
+        "env",
+        "DEBIAN_FRONTEND=noninteractive",
+        "NEEDRESTART_MODE=l",
+        "apt-get",
+    ];
     cmd.extend_from_slice(&APT_LOCK_WAIT);
     cmd.extend_from_slice(APT_OPTS);
     cmd.extend_from_slice(args);
@@ -819,6 +975,25 @@ mod tests {
                 .contains("running")
         );
         assert!(service_block(&[], always, always).is_none());
+    }
+
+    #[test]
+    fn dependency_names_drop_versions_arches_and_keep_alternatives() {
+        let field = "ubuntu-minimal (= 1.539), openssh-server | ssh-server, \
+                     libc6:amd64 (>= 2.34), ";
+        assert_eq!(
+            dependency_names(field),
+            ["ubuntu-minimal", "openssh-server", "ssh-server", "libc6"]
+        );
+    }
+
+    #[test]
+    fn metapackages_are_named_in_the_prompt() {
+        let extras = vec!["ubuntu-server".to_string(), "libfoo".to_string()];
+        let note = collateral_note(&extras, &["ubuntu-server".to_string()]);
+        assert!(note.contains("ubuntu-server libfoo"));
+        assert!(note.contains("ubuntu-server is a metapackage"));
+        assert_eq!(collateral_note(&[], &[]), "");
     }
 
     #[test]

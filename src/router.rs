@@ -51,12 +51,6 @@ pub const ROUTER_STEPS: &[RouterStepDef] = &[
 /// Default commit-confirm rollback timeout in minutes when none is explicitly specified.
 pub const DEFAULT_COMMIT_TIMEOUT_MINUTES: u32 = 5;
 
-/// Progress channel sentinel indicating a router operation completed successfully.
-pub const ROUTER_PROGRESS_DONE_OK: &str = "__ROUTER_DONE_OK__";
-
-/// Progress channel sentinel indicating a router operation completed with an error.
-pub const ROUTER_PROGRESS_DONE_ERROR: &str = "__ROUTER_DONE_ERROR__";
-
 /// Progress channel sentinel sent the moment VyOS starts its commit-confirm
 /// rollback timer, so the TUI countdown starts then and not when the script
 /// exits (which can be much later).

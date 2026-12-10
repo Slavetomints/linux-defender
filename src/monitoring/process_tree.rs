@@ -14,9 +14,24 @@ use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 /// Process families whose children are suspicious when they spawn shells or
 /// network tools.
 const WEB_SERVER_NAMES: &[&str] = &[
-    "apache2", "httpd", "nginx", "lighttpd", "php-fpm", "php", "uwsgi", "gunicorn", "unicorn",
-    "tomcat", "catalina", "java",   // java covers Tomcat/Spring
+    "apache2",
+    "httpd",
+    "nginx",
+    "lighttpd",
+    "php-fpm",
+    "php-cgi",
+    "php",
+    "uwsgi",
+    "gunicorn",
+    "unicorn",
+    "tomcat",
+    "catalina",
+    "java",   // java covers Tomcat/Spring
     "dotnet", // ASP.NET Core / Kestrel (nopCommerce on the Ecom box)
+    // SUSE names the Apache MPM binaries.
+    "httpd-prefork",
+    "httpd-worker",
+    "httpd-event",
 ];
 
 /// Mail server process name patterns for parent-process classification.
@@ -453,5 +468,18 @@ mod tests {
         }
         assert!(matches_any("python3.11", INTERPRETER_NAMES));
         assert!(matches_any("dotnet", WEB_SERVER_NAMES));
+        // Debian's netcat and PHP/Apache variants are still recognised.
+        assert!(matches_any("nc.openbsd", NETWORK_TOOL_NAMES));
+        assert!(matches_any("nc.traditional", NETWORK_TOOL_NAMES));
+        for web in [
+            "php-fpm8.2",
+            "php8.2-fpm",
+            "php-cgi",
+            "php-cgi8.1",
+            "httpd-prefork",
+        ] {
+            assert!(matches_any(web, WEB_SERVER_NAMES), "{web}");
+        }
+        assert!(!matches_any("make-ssl-cert", COMPILER_NAMES));
     }
 }

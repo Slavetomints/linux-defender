@@ -21,15 +21,12 @@ const MAX_LINE: usize = 64 * 1024;
 /// Log directories are often owned by the daemon that writes them (splunk,
 /// www-data), and this runs as root. A symlink or hard link planted there
 /// would make root read any file into the pane and the preserved copy, and a
-/// FIFO would block forever. So: no symlink at the last component
-/// (`O_NOFOLLOW`), no blocking open (`O_NONBLOCK`), only a regular file, and
-/// no extra hard links.
+/// FIFO would block forever. So: no symlink anywhere in the path (each
+/// component opened with `O_NOFOLLOW`, see [`open_no_symlinks`]), no blocking
+/// open (`O_NONBLOCK`), only a regular file, and no extra hard links.
 pub(crate) fn open_log(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+    use std::os::unix::fs::MetadataExt;
+    let file = open_no_symlinks(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -44,6 +41,64 @@ pub(crate) fn open_log(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+/// An `InvalidInput` error with `msg`.
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
+}
+
+/// Open `path` with `flags` without following a symlink at any step.
+///
+/// Each directory is opened with `openat(O_PATH | O_DIRECTORY | O_NOFOLLOW)`
+/// relative to the one before, and the file itself relative to its
+/// directory. A symlinked directory (`/var/log/nginx -> /root`) fails with
+/// `ENOTDIR`, and since every step holds the directory it found, swapping a
+/// component after it is checked changes nothing. `..` is refused.
+fn open_no_symlinks(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    use std::os::fd::OwnedFd;
+    use std::path::Component;
+    let components: Vec<Component> = path.components().collect();
+    let Some((Component::Normal(file_name), dirs)) = components.split_last() else {
+        return Err(invalid("not a file path"));
+    };
+    let mut dir: Option<OwnedFd> = None;
+    for c in dirs {
+        let name = match c {
+            Component::RootDir => std::ffi::OsStr::new("/"),
+            Component::Normal(n) => n,
+            Component::CurDir => continue,
+            _ => return Err(invalid("path contains '..'")),
+        };
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        dir = Some(openat(dir.as_ref(), name, flags)?);
+    }
+    let fd = openat(
+        dir.as_ref(),
+        file_name,
+        flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )?;
+    Ok(File::from(fd))
+}
+
+/// `openat(2)` relative to `dir`, or to the working directory if `None`.
+fn openat(
+    dir: Option<&std::os::fd::OwnedFd>,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid("NUL in path"))?;
+    let dirfd = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    // SAFETY: `name` is NUL-terminated and outlives the call; `dirfd` is
+    // AT_FDCWD or a descriptor `dir` keeps open for the call's duration.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat just returned `fd`; nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Spawn a background thread that tails `path` and sends each new line to
@@ -295,9 +350,15 @@ fn tail_loop(path: &Path, mut sinks: Vec<Sender<String>>, preserve_path: Option<
         }
 
         for raw in lines {
-            // The preserved copy is evidence: keep the bytes exactly as written.
+            // The preserved copy is evidence: escaped reversibly, so it is
+            // safe to cat and still decodes to the exact bytes written.
             if let Some(pf) = &mut preserve {
-                let _ = pf.write_all(&raw).and_then(|()| pf.write_all(b"\n"));
+                let mut out = Vec::with_capacity(raw.len() + 1);
+                let mut esc = super::preserve::Escaper::default();
+                esc.feed(&raw, &mut out);
+                esc.finish(&mut out);
+                out.push(b'\n');
+                let _ = pf.write_all(&out);
             }
             if !send_all(&mut sinks, &sanitize(&String::from_utf8_lossy(&raw))) {
                 return;
@@ -424,6 +485,20 @@ mod tests {
         // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(open_log(&fifo).is_err());
+    }
+
+    #[test]
+    fn refuses_a_symlinked_directory_anywhere_in_the_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let private = dir.path().join("root");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("app.log"), "secret\n").unwrap();
+        // A daemon-owned log dir swapped for a link to somewhere private.
+        let logs = dir.path().join("logs");
+        std::os::unix::fs::symlink(&private, &logs).unwrap();
+        assert!(open_log(&logs.join("app.log")).is_err());
+        assert!(open_log(&private.join("app.log")).is_ok());
+        assert!(open_log(&dir.path().join("logs/../root/app.log")).is_err());
     }
 
     #[test]

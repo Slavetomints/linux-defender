@@ -69,7 +69,8 @@ const BASELINE_HEADER: &str = "# linux-defender binary baseline v2";
 /// Directories added to [`SCAN_DIRS`] after version 1 of the baseline.
 const ADDED_IN_V2_DIRS: &[&str] = &["/usr/lib64/", "/usr/libexec/", "/lib64/"];
 
-/// Coverage version of a baseline: 2 with [`BASELINE_HEADER`], else 1.
+/// Coverage version of a baseline: 2 when its first line is the
+/// `# linux-defender binary baseline v2` header, else 1.
 pub fn baseline_version(content: &str) -> u32 {
     if content.lines().next().map(str::trim) == Some(BASELINE_HEADER) {
         2

@@ -317,6 +317,11 @@ impl PkgVerifier {
         }
     }
 
+    /// The package manager this verifier asks.
+    pub fn manager(&self) -> PkgManager {
+        self.pm
+    }
+
     /// The package that owns `path` (symlinks resolved), or `None` when no
     /// package does or the package manager is unknown.
     pub fn owner(&self, path: &Path) -> Option<String> {

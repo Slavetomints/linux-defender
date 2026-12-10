@@ -8,12 +8,19 @@
 //!   to change). On dpkg it also flags a package whose `md5sums` file has
 //!   been deleted or emptied, which otherwise makes `dpkg --verify` silently
 //!   pass every file. Failing packages are reinstalled on an explicit yes and
-//!   verified again.
+//!   verified again. The reinstall is pinned to the installed version, and
+//!   on dpkg it is simulated first: anything it would remove, upgrade or
+//!   newly install besides those packages is shown in the prompt, and a
+//!   version the mirror no longer has stops it before anything changes.
 //! - **`--verify-signed-packages`** (dpkg only) trusts nothing local: it
 //!   downloads the installed version of each critical package through apt's
 //!   signed repository chain, unpacks it, and compares every shipped file
 //!   byte for byte with the one on disk. An attacker who rewrote both a
-//!   binary and its `md5sums` is caught here. It needs the mirror.
+//!   binary and its `md5sums` is caught here. It needs the mirror. Downloads
+//!   stay in apt's `_apt` sandbox (the work directory is handed to `_apt`),
+//!   and nothing is compared while apt's config or sources turn signature
+//!   checking off (`[trusted=yes]` and the like), since the "signed" copy
+//!   could then be anything.
 //!
 //! Without root or a terminal (the TUI), tampered packages are reported with
 //! the reinstall command.
@@ -21,10 +28,11 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, chown};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::anti_persistence::apt_hooks::signature_bypasses;
 use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager, parse_verify_line};
 use crate::core::scan::read_text_file;
 use crate::core::{
@@ -43,6 +51,18 @@ pub const DEB_CRITICAL: &[&str] = &[
     "coreutils",
     "bash",
     "libc6",
+    "libcrypt1",
+    "libssl3",
+    "libssl3t64",
+    "libaudit1",
+    "libselinux1",
+    "libsystemd0",
+    "libsystemd-shared",
+    "libpam-systemd",
+    "libnss-systemd",
+    "libgssapi-krb5-2",
+    "libk5crypto3",
+    "libkrb5support0",
     "apt",
     "dpkg",
     "libpam-modules",
@@ -92,6 +112,12 @@ pub const RPM_CRITICAL: &[&str] = &[
     "coreutils",
     "bash",
     "glibc",
+    "libxcrypt",
+    "audit-libs",
+    "libselinux",
+    "systemd-libs",
+    "systemd-pam",
+    "pam-libs",
     "rpm",
     "dnf",
     "yum",
@@ -158,6 +184,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     let names: Vec<&str> = bad.iter().map(|t| t.package.as_str()).collect();
+    let specs = pinned(pm, &names);
     let can_change = ctx.interactive() && require_root().is_ok();
     if ctx.interactive() && !can_change {
         println!("[!] Not running as root — tampered packages are listed, not reinstalled.");
@@ -165,10 +192,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
     for t in &bad {
         println!("    {}: {}", t.package, summary(&t.problems));
     }
+    // Simulate first: the mirror may lack the pinned version, or resolving
+    // it may drag other packages along.
+    let extra = if can_change && pm == PkgManager::Dpkg {
+        match simulate_reinstall(&specs) {
+            Ok(extra) => extra,
+            Err(why) => {
+                println!("[!] Reinstall not possible: {why}");
+                for t in &bad {
+                    report(ctx, pm, t, false);
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let also = if extra.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n    It would also change:\n      {}\n   ",
+            extra.join("\n      ")
+        )
+    };
     let approved = can_change
         && prompt_yes(&format!(
-            "[?] Reinstall {} from the package mirror? (y/N)",
-            names.join(" ")
+            "[?] Reinstall {} from the package mirror?{also} (y/N)",
+            specs.join(" ")
         ))?;
     if !approved {
         for t in &bad {
@@ -177,7 +228,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
         return Ok(());
     }
 
-    ctx.run_remediation(&reinstall_command(pm, &names));
+    let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    ctx.run_remediation(&reinstall_command(pm, &spec_refs));
     let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     let still = tampered(pm, &names);
     ctx.log_msg(&format!(
@@ -197,20 +249,51 @@ pub fn run_signed(ctx: &DefenderContext) -> Result {
         ctx.log_msg("[!] Signed package comparison needs dpkg and apt — skipped");
         return Ok(());
     }
+    let disabling: Vec<String> = signature_bypasses()
+        .into_iter()
+        .filter(|b| b.disables)
+        .map(|b| format!("{}: {}", b.path.display(), b.what))
+        .collect();
+    if !disabling.is_empty() {
+        ctx.emit(
+            Finding::new(
+                Severity::High,
+                "packages",
+                "Signed package comparison skipped: apt signature checking is off",
+                disabling.join("\n"),
+            )
+            .with_verdict(
+                Verdict::Investigate,
+                "apt is told to accept unsigned or unchecked packages, so a download \
+                 proves nothing. Remove these settings (see --apt-hooks) and run \
+                 --verify-signed-packages again.",
+            ),
+        );
+        ctx.log_msg("[!] apt signature checking is turned off; packages not compared");
+        return Ok(());
+    }
     // Created, not reused: a directory someone planted at this name in the
     // world-writable temp dir makes this fail instead of being written into.
     let work = std::env::temp_dir().join(format!("defender-signed-{}", std::process::id()));
-    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&work) {
+    // 0711: `_apt` may pass through to the download directory it is given,
+    // but cannot list or create anything beside it.
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o711).create(&work) {
         ctx.log_msg(&format!("[!] Cannot create {}: {e}", work.display()));
         return Ok(());
     }
     let packages = installed_critical(PkgManager::Dpkg);
-    let as_root = require_root().is_ok();
+    // apt downloads as `_apt`; hand it the work tree rather than lifting the
+    // sandbox and parsing network data as root.
+    let apt_uid = if require_root().is_ok() {
+        sandbox_uid()
+    } else {
+        None
+    };
     let mut differing = 0;
     let mut unverified = Vec::new();
     for pkg in &packages {
         ctx.progress(&format!("Comparing {pkg} with its signed package"));
-        match compare_with_signed(pkg, &work, as_root) {
+        match compare_with_signed(pkg, &work, apt_uid) {
             Ok(diffs) => {
                 for (path, spec) in diffs {
                     differing += 1;
@@ -450,6 +533,105 @@ fn info_path(pkg: &str, ext: &str) -> Option<String> {
         .map(|n| format!("{DPKG_INFO}/{n}"))
 }
 
+/// `packages` pinned to their installed versions: `name=version` on dpkg,
+/// `name-version-release.arch` on rpm (one per installed arch). A package
+/// whose version cannot be read is kept bare.
+fn pinned(pm: PkgManager, packages: &[&str]) -> Vec<String> {
+    let (cmd, fmt): (&str, &[&str]) = match pm {
+        PkgManager::Dpkg => ("dpkg-query", &["-W", "-f=${Package}=${Version}\\n"]),
+        PkgManager::Rpm => (
+            "rpm",
+            &["-q", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n"],
+        ),
+        PkgManager::Unknown => return packages.iter().map(|p| p.to_string()).collect(),
+    };
+    packages
+        .iter()
+        .flat_map(|pkg| {
+            let out = Command::new(cmd)
+                .args(fmt)
+                .arg(pkg)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let mut specs: Vec<String> = out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.ends_with('='))
+                .map(str::to_string)
+                .collect();
+            specs.dedup();
+            if specs.is_empty() {
+                specs.push(pkg.to_string());
+            }
+            specs
+        })
+        .collect()
+}
+
+/// Simulate the dpkg reinstall of `specs`: everything it would do besides
+/// reinstalling them, or why it cannot run (the mirror lacks a version).
+fn simulate_reinstall(specs: &[String]) -> std::result::Result<Vec<String>, String> {
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    let mut cmd = reinstall_command(PkgManager::Dpkg, &refs);
+    cmd.insert(1, "-s");
+    let out = Command::new(cmd[0])
+        .args(&cmd[1..])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .last()
+            .unwrap_or("simulation failed")
+            .to_string());
+    }
+    let names: HashSet<&str> = specs
+        .iter()
+        .map(|s| s.split_once('=').map_or(s.as_str(), |(n, _)| n))
+        .collect();
+    Ok(unexpected_changes(
+        &String::from_utf8_lossy(&out.stdout),
+        &names,
+    ))
+}
+
+/// Lines of `apt-get -s` output that are not a same-version reinstall of
+/// one of `names`: removals, upgrades, downgrades and new installs.
+pub fn unexpected_changes(sim: &str, names: &HashSet<&str>) -> Vec<String> {
+    sim.lines()
+        .filter_map(|l| {
+            let (verb, rest) = l.split_once(' ')?;
+            if verb == "Remv" {
+                return Some(l.to_string());
+            }
+            if verb != "Inst" {
+                return None;
+            }
+            let name = rest.split_whitespace().next()?;
+            let name = name.split_once(':').map_or(name, |(n, _)| n);
+            let old = rest.split_once('[').and_then(|(_, r)| r.split_once(']'));
+            let new = rest
+                .split_once('(')
+                .and_then(|(_, r)| r.split_whitespace().next());
+            let same = matches!((old, new), (Some((o, _)), Some(n)) if o == n);
+            (!(same && names.contains(name))).then(|| l.to_string())
+        })
+        .collect()
+}
+
+/// The uid of apt's download sandbox user, `_apt`, from `/etc/passwd`.
+fn sandbox_uid() -> Option<u32> {
+    read_text_file(Path::new("/etc/passwd"))?
+        .lines()
+        .find_map(|l| l.strip_prefix("_apt:"))
+        .and_then(|rest| rest.split(':').nth(1)?.parse().ok())
+}
+
 /// The command that reinstalls `packages`, keeping modified conffiles.
 fn reinstall_command<'a>(pm: PkgManager, packages: &[&'a str]) -> Vec<&'a str> {
     let mut cmd: Vec<&str> = match pm {
@@ -511,9 +693,11 @@ fn report(ctx: &DefenderContext, pm: PkgManager, t: &Tampered, after_reinstall: 
         )
         .with_context("package", t.package.clone())
         .with_verdict(Verdict::Remove, advice)
-        .with_action(Action::Manual(
-            reinstall_command(pm, &[&t.package]).join(" "),
-        )),
+        .with_action(Action::Manual({
+            let specs = pinned(pm, &[&t.package]);
+            let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+            reinstall_command(pm, &refs).join(" ")
+        })),
     );
 }
 
@@ -522,7 +706,7 @@ fn report(ctx: &DefenderContext, pm: PkgManager, t: &Tampered, after_reinstall: 
 fn compare_with_signed(
     pkg: &str,
     work: &Path,
-    as_root: bool,
+    apt_uid: Option<u32>,
 ) -> std::result::Result<Vec<(String, String)>, String> {
     let query = |field: &str| {
         Command::new("dpkg-query")
@@ -539,13 +723,13 @@ fn compare_with_signed(
     let spec = format!("{pkg}={version}");
     let dir = work.join(pkg);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
-    let mut download = Command::new("apt-get");
-    if as_root {
-        // apt drops to _apt for downloads, which cannot write the work dir.
-        download.args(["-o", "APT::Sandbox::User=root"]);
+    if let Some(uid) = apt_uid {
+        // Only the download directory is `_apt`'s; the unpacked tree goes
+        // beside it, where `_apt` cannot plant a symlink first.
+        chown(&dir, Some(uid), None).map_err(|e| e.to_string())?;
     }
-    let ok = download
+
+    let ok = Command::new("apt-get")
         .args(["download", &spec])
         .current_dir(&dir)
         .stdout(Stdio::null())
@@ -561,7 +745,7 @@ fn compare_with_signed(
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "deb"))
         .ok_or("no .deb downloaded")?;
-    let tree = dir.join("x");
+    let tree = work.join(format!("{pkg}.tree"));
     let unpacked = Command::new("dpkg-deb")
         .arg("-x")
         .arg(&deb)
@@ -593,6 +777,7 @@ fn compare_with_signed(
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&tree);
     Ok(diffs)
 }
 
@@ -674,6 +859,23 @@ S.5....T.    /usr/bin/passwd
             first_unverified_file("/.\n/etc/foo.conf\n", conffiles, is_file),
             None
         );
+    }
+
+    #[test]
+    fn only_same_version_reinstalls_of_the_named_packages_are_expected() {
+        let sim = "NOTE: This is only a simulation!\n\
+                   Inst sudo [1.9.15p5-3] (1.9.15p5-3 Ubuntu:24.04/noble [amd64])\n\
+                   Inst libc6:amd64 [2.39-0ubuntu8] (2.39-0ubuntu8 Ubuntu:24.04/noble [amd64])\n\
+                   Inst libssl3 [3.0.13-0ubuntu3] (3.0.13-0ubuntu3.1 Ubuntu:24.04/noble [amd64])\n\
+                   Inst newdep (1.0 Ubuntu:24.04/noble [amd64])\n\
+                   Remv apparmor [4.0.1]\n\
+                   Conf sudo (1.9.15p5-3 Ubuntu:24.04/noble [amd64])\n";
+        let names = HashSet::from(["sudo", "libc6", "libssl3"]);
+        let extra = unexpected_changes(sim, &names);
+        assert_eq!(extra.len(), 3, "{extra:?}");
+        assert!(extra[0].starts_with("Inst libssl3"));
+        assert!(extra[1].starts_with("Inst newdep"));
+        assert!(extra[2].starts_with("Remv apparmor"));
     }
 
     #[test]

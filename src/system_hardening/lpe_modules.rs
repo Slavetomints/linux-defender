@@ -16,7 +16,10 @@
 //! networking, `esp4`/`esp6`/`ah6` break IPsec, `pppoe` PPP links, `ksmbd`
 //! the in-kernel SMB server and `sctp` telephony stacks. On a router box the
 //! VPN and PPP modules are left alone. Blocking is asked once for the whole
-//! list, and unloading each loaded module separately.
+//! list, and unloading each loaded module separately. The prompt shows the
+//! running kernel release, a CVE record link for each flaw (where the fixed
+//! kernel versions are listed: compare them with the release), and says
+//! that nested virtualisation goes off with the block.
 //!
 //! Without a terminal (the TUI) or root, unblocked modules are reported.
 
@@ -54,6 +57,9 @@ pub const LPE_MODULES: &[(&str, &str)] = &[
     ("sctp_diag", "DiagSpill CVE-2026-74469"),
     ("sctp", "DiagSpill CVE-2026-74469"),
 ];
+
+/// Base of the public CVE record pages.
+const CVE_RECORD: &str = "https://www.cve.org/CVERecord?id=";
 
 /// Modules a router needs for VPN and uplink, never blocked on one.
 const ROUTER_NEEDS: &[&str] = &["esp4", "esp6", "ah6", "tun", "pppoe"];
@@ -124,11 +130,23 @@ pub fn run(ctx: &DefenderContext) -> Result {
     if ctx.interactive() && !can_change {
         println!("[!] Not running as root — modules are listed, not blocked.");
     }
-    let listing: Vec<String> = open.iter().map(|(m, why)| format!("{m}: {why}")).collect();
+    let listing: Vec<String> = open
+        .iter()
+        .map(|(m, why)| {
+            let links = cve_links(why);
+            if links.is_empty() {
+                format!("{m}: {why}")
+            } else {
+                format!("{m}: {why}\n      {}", links.join("\n      "))
+            }
+        })
+        .collect();
     let approved = can_change
         && prompt_yes(&format!(
-            "[?] Block these kernel modules until reboot?\n    {}\n    tun breaks OpenVPN, \
-             esp/ah break IPsec, ksmbd the kernel SMB server. (y/N)",
+            "[?] Running kernel {release}. Block these kernel modules until reboot?\n    {}\n    \
+             tun breaks OpenVPN, esp/ah break IPsec, ksmbd the kernel SMB server. KVM \
+             nested virtualisation is turned off too (kvm_intel/kvm_amd nested=0): \
+             VMs inside guests stop working. (y/N)",
             listing.join("\n    ")
         ))?;
 
@@ -347,6 +365,23 @@ fn names(modules: &[(&str, &str)]) -> String {
         .join(" ")
 }
 
+/// A CVE record link for each `CVE-YYYY-N` id in `text`.
+pub fn cve_links(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| {
+            let mut parts = w.splitn(3, '-');
+            parts.next() == Some("CVE")
+                && parts
+                    .next()
+                    .is_some_and(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()))
+                && parts
+                    .next()
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|id| format!("{CVE_RECORD}{id}"))
+        .collect()
+}
+
 /// One finding for every module that can still load; loaded ones are worse.
 fn report_open(ctx: &DefenderContext, open: &[(&str, &str)]) {
     let loaded = loaded_modules();
@@ -364,7 +399,13 @@ fn report_open(ctx: &DefenderContext, open: &[(&str, &str)]) {
                     "Kernel module {m} can be loaded ({why}){}",
                     if is_loaded { ", and is loaded" } else { "" }
                 ),
-                format!("module: {m}\nflaw: {why}\nloaded: {is_loaded}"),
+                format!(
+                    "module: {m}\nflaw: {why}\nloaded: {is_loaded}{}",
+                    cve_links(why)
+                        .iter()
+                        .map(|l| format!("\nrecord: {l}"))
+                        .collect::<String>()
+                ),
             )
             .with_context("module", *m)
             .with_verdict(
@@ -462,6 +503,15 @@ mod tests {
         assert!(conf.contains("alias ksmbd off"));
         assert!(!conf.contains("alias tun off"));
         assert!(conf.contains("options kvm_intel nested=0"));
+    }
+
+    #[test]
+    fn every_cve_gets_a_record_link() {
+        let links = cve_links(LPE_MODULES[1].1);
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0], format!("{CVE_RECORD}CVE-2026-43284"));
+        assert!(cve_links("kernel SMB server RCE flaws, Oct 2026").is_empty());
+        assert!(cve_links("CVE-26-1 CVE-2026- CVE-2026-x").is_empty());
     }
 
     #[test]

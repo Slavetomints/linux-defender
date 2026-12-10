@@ -3,9 +3,22 @@
 //! Applies targeted changes to `sshd_config`, kernel parameters via `sysctl`,
 //! and cron access controls. Every change is logged before and after so the
 //! operator can verify what happened and roll back if needed.
+//!
+//! The sysctl drop-in is applied on its own (`sysctl -p <file>`), not with
+//! `sysctl --system`: that would also load every other drop-in, including
+//! one an attacker planted (`kernel.core_pattern = |/tmp/x`, for one).
+//! Drop-ins no package installed, or changed since, are listed with the
+//! keys they set, since they still load at the next boot.
+//!
+//! Two settings carry a cost worth knowing before a scored check:
+//! `kernel.yama.ptrace_scope = 2` stops non-root `gdb`/`strace -p`, and
+//! `kernel.io_uring_disabled = 2` stops programs that need io_uring (some
+//! databases and container runtimes fall back, a few fail).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::core::pkg::PkgVerifier;
+use crate::core::scan::{effective_line, read_text_file};
 use crate::core::{Action, BoxType, DefenderContext, Finding, Result, Severity, Verdict};
 
 /// Hardened sshd_config key-value pairs to enforce.
@@ -74,6 +87,16 @@ const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/zz-defender-hardening.conf";
 /// Name earlier versions wrote; it lost to `99-protect-links.conf` and is
 /// removed so two copies of the settings do not drift apart.
 const OLD_SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-defender-hardening.conf";
+
+/// Where sysctl drop-ins are read from at boot, plus the legacy file.
+const SYSCTL_SOURCES: &[&str] = &[
+    "/etc/sysctl.conf",
+    "/etc/sysctl.d",
+    "/run/sysctl.d",
+    "/usr/local/lib/sysctl.d",
+    "/usr/lib/sysctl.d",
+    "/lib/sysctl.d",
+];
 
 /// Disables core dumps, which can write a process's secrets to disk;
 /// `fs.suid_dumpable` only covers setuid programs.
@@ -357,7 +380,8 @@ fn harden_sysctl(ctx: &DefenderContext) {
         ));
     }
 
-    let applied = ctx.run_remediation(&["sysctl", "--system"]);
+    report_foreign_sysctl(ctx);
+    let applied = ctx.run_remediation(&["sysctl", "-p", SYSCTL_CONF_PATH]);
     let keys = sysctl_keys(SYSCTL_CONF);
     let mismatches = sysctl_mismatches(&keys, read_sysctl);
 
@@ -368,13 +392,14 @@ fn harden_sysctl(ctx: &DefenderContext) {
             format!("Deployed sysctl hardening to {}", SYSCTL_CONF_PATH),
             format!(
                 "Wrote {} kernel hardening parameters (syncookies, rp_filter, kptr_restrict, \
-                 ptrace_scope, unprivileged BPF, protected links, etc.). Applied: {}. \
-                 Live values differing: {}",
+                 ptrace_scope, unprivileged BPF, protected links, etc.). ptrace_scope=2 stops \
+                 non-root debuggers attaching; io_uring_disabled=2 stops io_uring users. \
+                 Applied: {}. Live values differing: {}",
                 keys.len(),
                 if applied {
                     "yes"
                 } else {
-                    "no — run `sysctl --system` manually"
+                    "no — run `sysctl -p` on the file manually"
                 },
                 mismatches.len()
             ),
@@ -408,6 +433,77 @@ fn harden_sysctl(ctx: &DefenderContext) {
 
     if let Some(f) = forwarding_finding(ctx.box_type(), read_sysctl("net.ipv4.ip_forward")) {
         ctx.emit(f);
+    }
+}
+
+/// Every sysctl config file read at boot other than this tool's own.
+fn sysctl_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for src in SYSCTL_SOURCES {
+        let path = Path::new(src);
+        if path.is_file() {
+            files.push(path.to_path_buf());
+            continue;
+        }
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf") && p.is_file())
+            .collect();
+        found.sort();
+        files.extend(found);
+    }
+    files.retain(|p| p != Path::new(SYSCTL_CONF_PATH));
+    files
+}
+
+/// The `key = value` settings in sysctl config text.
+pub fn sysctl_settings(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter_map(effective_line)
+        .filter(|l| l.contains('='))
+        .collect()
+}
+
+/// Emit a finding for each sysctl file no package installed, or that
+/// changed since, with the settings it makes.
+fn report_foreign_sysctl(ctx: &DefenderContext) {
+    let files = sysctl_files();
+    let verifier = PkgVerifier::new();
+    verifier.prime(&files);
+    for file in files.iter().filter(|f| !verifier.is_pristine(f)) {
+        let text = read_text_file(file).unwrap_or_default();
+        let settings = sysctl_settings(&text);
+        if settings.is_empty() {
+            continue;
+        }
+        let owner = verifier.owner(file);
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "configs",
+                format!(
+                    "sysctl file {} {}",
+                    file.display(),
+                    if owner.is_some() {
+                        "changed since its package installed it"
+                    } else {
+                        "belongs to no package"
+                    }
+                ),
+                format!("file: {}\n{}", file.display(), settings.join("\n")),
+            )
+            .with_path(file.clone())
+            .with_verdict(
+                Verdict::Investigate,
+                "This file is applied at every boot. Admins add their own, but a planted \
+                 one can point kernel.core_pattern or modprobe at a payload, or undo the \
+                 hardening. It was not applied now; check every line.",
+            )
+            .with_action(Action::Manual(format!("cat {}", file.display()))),
+        );
     }
 }
 
@@ -646,6 +742,15 @@ AllowAgentForwarding yes\n";
     fn applying_all_settings_is_idempotent() {
         let once = apply_all_ssh_settings(SAMPLE_SSHD_CONFIG);
         assert_eq!(apply_all_ssh_settings(&once), once);
+    }
+
+    #[test]
+    fn sysctl_settings_skip_comments() {
+        let text = "# kernel.x = 1\n; old\nkernel.core_pattern = |/tmp/x\n\n-net.y=0\n";
+        assert_eq!(
+            sysctl_settings(text),
+            vec!["kernel.core_pattern = |/tmp/x", "-net.y=0"]
+        );
     }
 
     #[test]

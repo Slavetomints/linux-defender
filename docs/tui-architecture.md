@@ -1,6 +1,6 @@
 # TUI architecture refactor
 
-Status: in progress. Branch: `refactor/tui-architecture`.
+Status: done (steps 1-5). Branch: `refactor/tui-architecture`.
 
 This spec describes how the TUI (`src/tui.rs`, `src/tui/`) is being restructured so
 that a bug in a shared behaviour is fixed once for every tab, and so that new tabs get
@@ -161,4 +161,4 @@ Each step ships on its own and fixes real findings along the way.
 3. Shared widgets and `Confirm`; swap them in on every tab.
 4. Split tabs into modules behind `View`; redraw on change. (Done; see the
    "as built" notes in sections 5 and 6.)
-5. Remaining logic findings (4, 7, 8) with tests.
+5. Remaining logic findings (4, 7, 8) with tests. (Done; 4 was fixed in step 2.)

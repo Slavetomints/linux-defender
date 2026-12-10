@@ -77,7 +77,7 @@ pub struct CliArgs {
     /// Check ssh rc, update-motd.d, environment.d, fish and X session login hooks
     #[arg(long)]
     pub login_hooks: bool,
-    /// Find unpackaged Python startup hooks (.pth, sitecustomize, usercustomize)
+    /// Find unpackaged Python startup hooks (.pth, sitecustomize, usercustomize), virtualenvs included
     #[arg(long)]
     pub python_startup: bool,
     /// Check /etc/rc.local for malicious commands

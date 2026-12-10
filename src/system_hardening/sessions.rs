@@ -17,8 +17,11 @@
 //! `dpkg` or `apt` (killing one leaves the package database half-configured)
 //! are never touched.
 //!
-//! Each session is killed only on an explicit yes. Without a terminal to
-//! prompt on (the TUI), sessions are reported with the command to end them.
+//! Each session is killed only on an explicit yes, and only if every process
+//! still has the start time it had in the snapshot (see [`Proc::kill`]): the
+//! prompt can wait for minutes, long enough for a pid to be reused. Without a
+//! terminal to prompt on (the TUI), sessions are reported with the command to
+//! end them.
 
 use std::collections::HashSet;
 use std::path::Path;

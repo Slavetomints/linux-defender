@@ -113,7 +113,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub rootkit_cross_check: bool,
 
-    /// Find live PIDs (kill 0) that the /proc listing hides
+    /// Find live PIDs (kill 0, then getpgid/getsid) that the /proc listing hides
     #[arg(long)]
     pub hidden_pids: bool,
 

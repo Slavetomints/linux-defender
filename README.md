@@ -1,8 +1,8 @@
 # linux-defender
 
 [![CI](https://github.com/UWStout-CCDC/linux-defender/actions/workflows/ci.yml/badge.svg)](https://github.com/UWStout-CCDC/linux-defender/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/badge/coverage-75%25-brightgreen)](https://github.com/UWStout-CCDC/linux-defender/actions)
-[![MSRV](https://img.shields.io/badge/rustc-1.86%2B-blue)](https://www.rust-lang.org)
+[![Coverage](https://img.shields.io/badge/coverage-38%25-orange)](https://github.com/UWStout-CCDC/linux-defender/actions)
+[![MSRV](https://img.shields.io/badge/rustc-1.88%2B-blue)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 > Full-screen TUI + traditional CLI for hardening Linux boxes in CCDC competition environments.
@@ -56,7 +56,7 @@ Launch with no subcommand. Eight tabs, `1`–`8` to switch:
 |---|---|---|
 | **Dashboard** | `1` | Live service status for all scored ports, sessions, auth events |
 | **Logs** | `2` | Tail live log streams across multiple panes |
-| **Scan** | `3` | Run any combination of the 54 scan modules; browse findings with detail view |
+| **Scan** | `3` | Run any combination of the 56 scan modules; browse findings with detail view |
 | **Hardening** | `4` | Apply hardening steps (user perms, services, programs, configs, mounts, kernel modules, package integrity and cleanup, schedulers, shell profiles, sessions, temp files) |
 | **Backups** | `5` | Run targeted backups; live output log |
 | **Monitor** | `6` | Run any of 28 monitoring modules on demand |
@@ -108,7 +108,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--capabilities` | read-only | Files carrying dangerous Linux capabilities (slow: sweeps `/`) |
 | `--suid` | read-only | Lists SUID binaries (slow: sweeps `/`) |
 | `--prompt-command` | read-only | Reports a hijacked `$PROMPT_COMMAND` |
-| `--git-hooks` | read-only | Scans git repositories for malicious hook scripts |
+| `--mail-intercept` | read-only | Postfix mail interception: hidden files in system lib dirs, suspicious pipe transports in `master.cf`, immutable Postfix configs |
 | `--all` | — | Runs every check |
 
 **prompts** = can modify the system, always asks `y/N` first. **read-only** = never modifies. PAM, udev, and logrotate are intentionally read-only — an automated edit there can lock you out or break devices.
@@ -122,9 +122,9 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--auth-log-analysis` | Brute-force and credential-stuffing patterns in `auth.log` / `secure` |
 | `--access-log` | Web request anomalies: traversal, webshell params, scanner UAs, 404 storms |
 | `--error-log` | Nginx/Apache error log: CGI errors, sensitive-path denials, WAF triggers |
-| `--auth-log-watch` | 1-hour sliding window: account creation/deletion, password changes, SSH logins |
+| `--auth-log` | 1-hour sliding window: account creation/deletion, password changes, sudo commands, SSH logins |
 | `--pspy` | New short-lived processes, deleted binaries still running under `/proc` |
-| `--network-watch` | Active connections to public IPs, suspicious listeners |
+| `--network` | Snapshot of listening ports and active connections, flagging public IPs and suspicious listeners |
 | `--php-modules` | Malicious PHP ini settings, unknown extension `.so` files, webshell patterns in PHP files |
 | `--port-map` | Maps listening TCP ports to their owning binaries |
 | `--hidden-elf` | Hidden ELF binaries in web roots and temp directories |
@@ -134,7 +134,7 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--suspicious-services` | Systemd units with suspicious `ExecStart` paths |
 | `--world-writable` | World-writable directories and files outside expected locations |
 | `--outbound-connections` | Established TCP connections from service accounts to unexpected ports |
-| `--fail2ban` | fail2ban daemon status, active jails, and recent bans |
+| `--fail2ban-status` | fail2ban daemon status, active jails, and recent bans |
 | `--elf-disguise` | ELF binaries and scripts masquerading as other file types |
 | `--perm-anomalies` | Orphaned UIDs, SUID outside standard paths, permission anomalies |
 | `--attacker-tools` | Attacker tools in temp dirs, hidden executables, double-extension files |
@@ -144,6 +144,9 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--keyloggers` | Processes traced by a `ptrace` tracer other than this tool, and running keystroke/terminal recorders |
 | `--proc-maps` | Anonymous `rwxp` mappings in `/proc/*/maps` (shellcode injection) |
 | `--binary-integrity` | SHA-256 hashes of system binaries against a stored baseline |
+| `--malicious-binaries` | Critical package files whose checksums no longer match, and unpackaged PHP extension `.so` files |
+| `--git-hooks` | Git repositories with malicious hook scripts |
+| `--apt-sources` | apt sources pointing at untrusted mirrors or disabling signature verification |
 | `--webserver-config` | nginx, Apache, and PHP config for webshell enablers |
 | `--bind-mounts` | Bind mounts and overlay/tmpfs hiding system paths |
 | `--ai-artifacts` | Scripts and executables for AI-generation tells |
@@ -158,7 +161,7 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--user-permissions` | yes | Locks unused accounts, fixes `/etc/passwd` / `/etc/shadow` / `/etc/sudoers` permissions, deploys `umask 027` |
 | `--services` | yes | Enumerates enabled systemd units, disables anything not on the box-type allow-list |
 | `--programs` | no | `chmod 750` on compilers (`gcc`, `g++`, `clang`, `cc`, `make`) and recon, tunnelling and remote-access tools (`nmap`, `nc`/`ncat`, `socat`, `telnet`, `tmate`, `rsh`, VNC, AnyDesk, TeamViewer), pinned with `dpkg-statoverride` on Debian/Ubuntu so upgrades keep it; `curl`, `wget` and package managers are left alone |
-| `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/zz-defender-hardening.conf` (35 kernel and network keys, read back after applying; IP forwarding is reported, not changed) and disables core dumps, locks cron to root only |
+| `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/zz-defender-hardening.conf` (34 kernel and network keys, read back after applying; IP forwarding is reported, not changed) and disables core dumps, locks cron to root only |
 | `--package-integrity` | yes | Verifies login, privilege, core-tool and boot packages with `dpkg --verify`/`rpm -V` (conffiles excluded), flags packages whose `md5sums` were deleted, and asks before reinstalling the failing ones, then verifies again |
 | `--verify-signed-packages` | no | Downloads the installed version of each critical package through apt's signed chain and compares every shipped file byte for byte with the disk, catching a binary whose local checksums were rewritten too. dpkg only; needs the mirror |
 | `--change-passwords` | yes | Changes root's and the invoking user's passwords: checks for keystroke capture first, reads each password twice from the terminal with echo off and feeds it to `chpasswd` on stdin, never argv or the log. CLI only |
@@ -168,11 +171,13 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--remove-snap` | yes | Removes every snap, purges snapd, then holds and pins it; refused while a scored service runs as a snap. dpkg only |
 | `--security-upgrade` | yes | Installs pending `-security` updates for kernel, OpenSSH, OpenSSL, sudo, polkit, libc, systemd, PAM and the mail/web stacks with `--only-upgrade`, and lists the rest. dpkg only |
 | `--block-lpe-modules` | yes | Blocks kernel modules with known local privilege escalations (`algif_aead`, `esp4`/`esp6`, `rxrpc`, `rds`, `act_pedit`, `ah6`, `tun`, `pppoe`, `ksmbd`, `sctp`) and nested KVM through `/run/modprobe.d` until reboot, verified with `modprobe -n -v`; leaves VPN and PPP modules alone on a router box. Asks before blocking and before each unload |
-| `--stop-memory-only` | yes | Finds processes whose executable is a memfd, deleted, or an unpackaged file under `/tmp`, `/var/tmp`, `/dev/shm`, `/home` or `/run/user`, and asks before killing each; a packaged binary replaced by an upgrade is only reported for restart |
+| `--stop-memory-only` | yes | Finds processes whose executable is a memfd, deleted, or an unpackaged file under `/tmp`, `/var/tmp`, `/dev/shm`, `/home` or `/run/user`, and asks before killing each; a packaged binary replaced by an upgrade is only reported for restart, and runc's own memfd re-exec on container hosts is skipped |
 | `--clean-temp` | yes | Quarantines the contents of `/tmp`, `/var/tmp`, `/dev/shm`, `/var/crash` and `/root/.cache`, one yes per directory, keeping open or mapped files, Unix sockets, service sandboxes and session sockets |
 | `--mounts` | yes | Remounts `/tmp`, `/var/tmp` and `/dev/shm` `noexec,nosuid,nodev` and `/proc` `hidepid=2`, then adds fstab lines for the ones fstab does not define; asks before each change, and the TUI only reports |
 | `--kill-sessions` | yes | Finds other login sessions in `/proc` (terminals, ttyless sshd sessions, user tmux/screen servers, outbound `ssh` tunnels) and asks before killing each; the TUI only reports them |
 | `--install-tools` | — | Downloads the team's `nftbuild` firewall script |
+
+`--kill-sessions` and `--stop-memory-only` check each process's start time again before killing it, since its pid may have been reused while the prompt waited. Steps that run apt wait up to two minutes for the dpkg lock (unattended-upgrades often holds it after first boot) instead of failing at once.
 
 ### `backups`
 
@@ -249,7 +254,7 @@ cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features                            # unit + integration (no root needed)
 cargo test --all-features -- --ignored               # root-gated tests (filesystem mutation)
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items
 ```
 
 Or with `just`:
@@ -265,7 +270,7 @@ just test-root   # --ignored tests (requires root)
 | Workflow | Trigger | What it does |
 |---|---|---|
 | `ci.yml` | push / PR | fmt, clippy, build, test, coverage, docs |
-| `msrv.yml` | push / PR (code changes) | Builds and tests on MSRV (currently 1.86) |
+| `msrv.yml` | push / PR (code changes) | Builds and tests on MSRV (currently 1.88) |
 | `audit.yml` | weekly + dep changes | `cargo audit` against RUSTSEC advisory DB |
 | `cargo-deny.yml` | dep changes | License, advisory, source and duplicate policy |
 | `codeql.yml` | push / PR / weekly | CodeQL static analysis |
@@ -275,7 +280,8 @@ just test-root   # --ignored tests (requires root)
 | `docs.yml` | push to `main` | Publishes rustdoc to GitHub Pages |
 | `release.yml` | `v*` tag | Builds gnu + musl binaries, attaches to GitHub Release |
 
-Coverage is gated at 60% (currently ~75% lines / ~87% functions). It will never reach 100% —
+Coverage is gated at 32% lines / 52% functions (currently ~38% / ~61%), measured with the TUI,
+wizards, tools, router and `main.rs` excluded. It will never reach 100% —
 interactive prompts and root-gated system mutation cannot run in CI.
 
 Enable GitHub Pages (Settings → Pages → source "GitHub Actions") before `docs.yml`'s deploy step.
@@ -287,15 +293,15 @@ Single crate, library + thin binary. Modules use the sibling-file convention (`b
 
 ```
 src/                                tests/
-├── main.rs                         ├── cli.rs
-├── lib.rs                          ├── core.rs
-├── core.rs                         ├── anti_persistence.rs
-│   └── core/                       ├── backups.rs
+├── main.rs                         ├── cli.rs, common.rs
+├── lib.rs                          ├── core.rs + core/
+├── core.rs                         ├── anti_persistence.rs + anti_persistence/
+│   └── core/                       ├── backups.rs + backups/
 │       ├── actions.rs              ├── monitoring.rs
 │       ├── box_type.rs             ├── system_hardening.rs
-│       ├── context.rs              └── service_restore.rs
-│       ├── error.rs, finding.rs
-│       ├── pkg.rs, scan.rs
+│       ├── context.rs              ├── service_restore.rs
+│       ├── error.rs, finding.rs    └── router.rs
+│       ├── pkg.rs, procnet.rs, scan.rs
 │       └── utils.rs
 ├── anti_persistence.rs             (one file per technique)
 │   └── anti_persistence/
@@ -319,11 +325,16 @@ src/                                tests/
 │   └── service_restore/
 │       ├── distro.rs, dovecot.rs, opencart.rs
 │       ├── postfix.rs, prestashop.rs, splunk.rs, webserver.rs
+├── router.rs                       (VyOS lockdown script runner)
 ├── score_check.rs
+├── tools.rs + tools/
+├── wizards.rs + wizards/
+├── tui.rs
 └── tui/
     ├── app.rs          (main TUI loop, all tab rendering)
-    ├── dashboard.rs
-    └── logs/
+    ├── dashboard.rs, tools_view.rs
+    ├── logs.rs
+    └── logs/           (dashboard.rs, pane.rs, preserve.rs, tail.rs)
 ```
 
 Every module exposes `run(&DefenderContext, ...) -> core::Result`. Detection logic is a pure

@@ -23,10 +23,12 @@ use crate::core::{BoxType, DefenderContext, Finding, Severity, detect_box_type, 
 use crate::score_check::{ServiceHistory, build_histories, poll_all};
 use crate::tui::logs::dashboard::LogDashboard as LogDash;
 
+use super::confirm::{ConfirmGate, Confirmable};
 use super::dashboard::{SessionInfo, poll_auth_events, poll_sessions, render as render_dashboard};
 use super::jobs::{JobEvent, JobSlot};
 use super::logs::preserve;
 use super::text::{sanitize, sanitize_finding};
+use super::widgets::{FormField, centered, cursor_list, form, notice_style, output_window, popup};
 
 /// Which pane of the Scan tab currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -717,9 +719,6 @@ impl RestoreCredDialog {
     }
 }
 
-/// How long the second `r` press that confirms nftbuild may take.
-const NFTBUILD_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
-
 /// What one background poll of services, sessions and the auth log found.
 struct PollResult {
     /// Service histories with this poll's results appended.
@@ -900,15 +899,8 @@ pub struct App {
     pub action_feedback: Option<String>,
     /// Generated nftables config from nftbuild (not yet applied).
     pub nft_config: Option<String>,
-    /// When `x` was first pressed on a finding whose action changes the
-    /// system, and which finding; a second press within
-    /// [`NFTBUILD_CONFIRM_WINDOW`] runs it.
-    action_confirm: Option<(usize, Instant)>,
-    /// When `q` was pressed while a job was running.
-    quit_confirm_at: Option<Instant>,
-    /// When `r` was first pressed on nftbuild; a second press within
-    /// [`NFTBUILD_CONFIRM_WINDOW`] applies the rules.
-    nftbuild_confirm_at: Option<Instant>,
+    /// The one confirmation step for destructive keys (q while busy, x, nftbuild r, S).
+    confirm: ConfirmGate,
     /// Status message shown in the Tools tab during downloads.
     pub download_status: Option<String>,
     /// Tool download; the result is the status line (Ok or Err).
@@ -1061,9 +1053,7 @@ impl App {
             show_finding_detail: false,
             action_feedback: None,
             nft_config,
-            nftbuild_confirm_at: None,
-            action_confirm: None,
-            quit_confirm_at: None,
+            confirm: ConfirmGate::default(),
             download_status: None,
             download_job: JobSlot::default(),
             nftbuild_job: JobSlot::default(),
@@ -2266,17 +2256,14 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         || app.scan_job.is_running()
                         || app.nftbuild_job.is_running()
                         || app.action_job.is_running();
-                    let confirmed = app
-                        .quit_confirm_at
-                        .is_some_and(|t| t.elapsed() <= NFTBUILD_CONFIRM_WINDOW);
-                    if !busy || confirmed {
+                    if !busy
+                        || app.confirm.confirm(
+                            Confirmable::Quit,
+                            "A job is still running; quitting cuts it off. Press q to quit anyway",
+                        )
+                    {
                         break;
                     }
-                    app.quit_confirm_at = Some(Instant::now());
-                    app.action_feedback = Some(format!(
-                        "A job is still running — press q again within {}s to quit anyway",
-                        NFTBUILD_CONFIRM_WINDOW.as_secs()
-                    ));
                 }
                 KeyCode::Char(d @ '1'..='9') => {
                     if let Some(tab) = Tab::from_digit(d, app.box_type) {
@@ -2477,19 +2464,12 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 app.action_feedback = Some(format!("Do by hand: {}", desc));
                             }
                             Some(action) => {
-                                let confirmed = app.action_confirm.is_some_and(|(i, t)| {
-                                    i == cursor && t.elapsed() <= NFTBUILD_CONFIRM_WINDOW
-                                });
-                                if !confirmed {
-                                    app.action_confirm = Some((cursor, Instant::now()));
-                                    app.action_feedback = Some(format!(
-                                        "{} — press x again within {}s to confirm",
-                                        action.description(),
-                                        NFTBUILD_CONFIRM_WINDOW.as_secs()
-                                    ));
+                                if !app.confirm.confirm(
+                                    Confirmable::FindingAction(cursor),
+                                    format!("Run: {}?", action.description()),
+                                ) {
                                     continue;
                                 }
-                                app.action_confirm = None;
                                 if app.action_job.is_running() {
                                     app.action_feedback = Some(
                                         "An action is still running; wait for it to finish".into(),
@@ -2528,8 +2508,18 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         && !app.scan_job.is_running()
                         && app.scan_focus == ScanFocus::Modules
                     {
-                        app.scan_selected.fill(true);
-                        app.start_scan();
+                        // Ticks the remediating modules too: they quarantine
+                        // keys, crontabs and units, so never on one keypress.
+                        if app.confirm.confirm(
+                            Confirmable::ScanAll,
+                            format!(
+                                "S runs ALL modules, including {} that quarantine or rewrite files",
+                                REMEDIATING_MODULES.len()
+                            ),
+                        ) {
+                            app.scan_selected.fill(true);
+                            app.start_scan();
+                        }
                     }
                 }
                 KeyCode::Char('a') => {
@@ -2644,20 +2634,15 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 }
                                 // nftbuild applies rules immediately and can cut
                                 // scored services off: require a second press.
-                                let confirmed = app
-                                    .nftbuild_confirm_at
-                                    .is_some_and(|t| t.elapsed() <= NFTBUILD_CONFIRM_WINDOW);
-                                if !confirmed {
-                                    app.nftbuild_confirm_at = Some(Instant::now());
-                                    app.action_feedback = Some(format!(
-                                        "nftbuild APPLIES {} firewall rules NOW and may drop scored \
-                                         services. Press r again within {}s to confirm.",
-                                        app.box_type.label(),
-                                        NFTBUILD_CONFIRM_WINDOW.as_secs()
-                                    ));
+                                if !app.confirm.confirm(
+                                    Confirmable::Nftbuild,
+                                    format!(
+                                        "nftbuild APPLIES {} firewall rules NOW and may drop scored services",
+                                        app.box_type.label()
+                                    ),
+                                ) {
                                     continue;
                                 }
-                                app.nftbuild_confirm_at = None;
                                 // Run nftbuild in background — avoids blocking the TUI event loop
                                 let box_type = app.box_type;
                                 let opts = crate::tools::nftbuild::RunOptions::default();
@@ -2755,7 +2740,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 },
                 KeyCode::Home => {
                     if app.tab == Tab::Router {
-                        app.router_log_scroll = app.router_log.len().saturating_sub(1);
+                        app.router_log_scroll = app.router_log.len();
                     }
                 }
                 KeyCode::End => {
@@ -2799,11 +2784,30 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
 fn render(f: &mut ratatui::Frame, app: &mut App) {
     let size = f.area();
 
+    // A pending confirmation outranks the last result; either shows on
+    // every tab, so no warning or outcome is ever hidden behind a popup.
+    let notice = app
+        .confirm
+        .prompt()
+        .map(|p| {
+            (
+                p.to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .or_else(|| {
+            app.action_feedback
+                .as_ref()
+                .map(|m| (m.clone(), notice_style(m)))
+        });
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
+            Constraint::Length(u16::from(notice.is_some())),
             Constraint::Length(1),
         ])
         .split(size);
@@ -2893,7 +2897,10 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
         render_user_input_modal(f, size, &app.user_input_buf);
     }
 
-    render_statusbar(f, rows[2], app);
+    if let Some((msg, style)) = notice {
+        f.render_widget(Paragraph::new(format!(" {msg}")).style(style), rows[2]);
+    }
+    render_statusbar(f, rows[3], app);
 }
 
 /// Render the one-line tab bar at the top of the terminal.
@@ -3269,14 +3276,15 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Style::default().fg(Color::Blue)
     };
 
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(modules_border),
-        ),
+    cursor_list(
+        f,
         cols[0],
+        items,
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(modules_border),
+        app.scan_cursor,
     );
 
     // Right: findings list (log-module diagnostic findings are suppressed)
@@ -3368,23 +3376,18 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if app.show_finding_detail
         && let Some(finding) = app.display_findings().get(app.findings_cursor).copied()
     {
-        render_finding_detail(f, area, finding, app.action_feedback.as_deref());
+        render_finding_detail(f, area, finding);
     }
 }
 
 /// Render a centred floating overlay with full details for the selected finding.
-fn render_finding_detail(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    finding: &Finding,
-    feedback: Option<&str>,
-) {
-    // Floating panel: 90% of the scan area, centred.
-    let w = (area.width * 9 / 10).max(40);
-    let h = (area.height * 9 / 10).max(10);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let popup = Rect::new(x, y, w, h);
+fn render_finding_detail(f: &mut ratatui::Frame, area: Rect, finding: &Finding) {
+    // Floating panel: 90% of the scan area, centred, never past its edges.
+    let popup = centered(
+        area,
+        (area.width * 9 / 10).max(40),
+        (area.height * 9 / 10).max(10),
+    );
 
     f.render_widget(Clear, popup);
 
@@ -3513,20 +3516,6 @@ fn render_finding_detail(
         lines.push(Line::from(""));
     }
 
-    // Feedback from last execution
-    if let Some(fb) = feedback {
-        let color = if fb.starts_with("Done") {
-            Color::Green
-        } else {
-            Color::Red
-        };
-        lines.push(Line::from(Span::styled(
-            fb.to_string(),
-            Style::default().fg(color),
-        )));
-        lines.push(Line::from(""));
-    }
-
     // Footer
     let resolved_str = if finding.resolved {
         "✓ Resolved"
@@ -3649,16 +3638,7 @@ fn render_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
             let visible_height = inner.height as usize;
             let total = pane.lines.len();
-            let start = if total > visible_height {
-                let auto_bottom = total.saturating_sub(visible_height);
-                if pane.scroll == 0 || pane.scroll >= auto_bottom {
-                    auto_bottom
-                } else {
-                    pane.scroll
-                }
-            } else {
-                0
-            };
+            let start = output_window(total, visible_height, pane.scroll).start;
 
             let lines: Vec<Line> = pane
                 .lines
@@ -3731,14 +3711,15 @@ fn render_hardening(f: &mut ratatui::Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::Blue)
     };
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
+    cursor_list(
+        f,
         left_rows[1],
+        items,
+        Block::default()
+            .title(list_title)
+            .borders(Borders::ALL)
+            .border_style(list_border),
+        app.hardening_cursor,
     );
 
     // Right pane: output log
@@ -3758,7 +3739,7 @@ fn render_hardening(f: &mut ratatui::Frame, area: Rect, app: &App) {
     } else {
         let visible = inner.height as usize;
         let total = app.hardening_log.len();
-        let start = total.saturating_sub(visible + app.hardening_log_scroll);
+        let start = output_window(total, visible, app.hardening_log_scroll).start;
         let lines: Vec<Line> = app
             .hardening_log
             .iter()
@@ -3822,30 +3803,15 @@ fn render_monitor(f: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    // Scroll to keep cursor in view
-    let left_inner = Block::default()
-        .title(list_title)
-        .borders(Borders::ALL)
-        .border_style(list_border)
-        .inner(cols[0]);
-
-    let visible_left = left_inner.height as usize;
-    let left_start = if app.monitor_cursor >= visible_left {
-        app.monitor_cursor + 1 - visible_left
-    } else {
-        0
-    };
-
-    let visible_items: Vec<ListItem> = items.into_iter().skip(left_start).collect();
-
-    f.render_widget(
-        List::new(visible_items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
+    cursor_list(
+        f,
         cols[0],
+        items,
+        Block::default()
+            .title(list_title)
+            .borders(Borders::ALL)
+            .border_style(list_border),
+        app.monitor_cursor,
     );
 
     // Right: output log
@@ -3873,13 +3839,7 @@ fn render_monitor(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
         let visible = inner.height as usize;
         let total = app.monitor_log.len();
-        let start = if app.monitor_log_scroll > 0 {
-            total
-                .saturating_sub(visible)
-                .saturating_sub(app.monitor_log_scroll)
-        } else {
-            total.saturating_sub(visible)
-        };
+        let start = output_window(total, visible, app.monitor_log_scroll).start;
 
         let lines: Vec<Line> = app
             .monitor_log
@@ -3961,14 +3921,15 @@ fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
+    cursor_list(
+        f,
         cols[0],
+        items,
+        Block::default()
+            .title(list_title)
+            .borders(Borders::ALL)
+            .border_style(list_border),
+        app.backups_cursor,
     );
 
     // Right: output log
@@ -3995,7 +3956,7 @@ fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
         let visible = inner.height as usize;
         let total = app.backups_log.len();
-        let start = total.saturating_sub(visible + app.backups_log_scroll);
+        let start = output_window(total, visible, app.backups_log_scroll).start;
 
         let lines: Vec<Line> = app
             .backups_log
@@ -4062,14 +4023,15 @@ fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
+    cursor_list(
+        f,
         cols[0],
+        items,
+        Block::default()
+            .title(list_title)
+            .borders(Borders::ALL)
+            .border_style(list_border),
+        app.restore_cursor,
     );
 
     // Right: output log
@@ -4096,7 +4058,7 @@ fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
         let visible = inner.height as usize;
         let total = app.restore_log.len();
-        let start = total.saturating_sub(visible + app.restore_log_scroll);
+        let start = output_window(total, visible, app.restore_log_scroll).start;
 
         let lines: Vec<Line> = app
             .restore_log
@@ -4121,11 +4083,7 @@ fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
 /// Render the "Add Authorized User" text-input modal overlay.
 fn render_user_input_modal(f: &mut ratatui::Frame, area: Rect, buf: &str) {
-    let w = 44u16.min(area.width.saturating_sub(4));
-    let h = 5u16;
-    let x = (area.width.saturating_sub(w)) / 2;
-    let y = (area.height.saturating_sub(h)) / 2;
-    let popup = Rect::new(x, y, w, h);
+    let popup = centered(area, 44, 5);
 
     f.render_widget(Clear, popup);
 
@@ -4272,135 +4230,60 @@ fn draw_box_select(
     f.render_widget(help, inner_rows[4]);
 }
 
-/// Render the credential input dialog for web-app restores.
+/// Render the credential input dialog shown before OpenCart / PrestaShop / Splunk restore.
 fn render_restore_cred_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RestoreCredDialog) {
-    use crate::wizards::modal_popup;
-
     let title = match dlg.service {
         RestoreCredService::Splunk => " Splunk Admin Credentials ",
         RestoreCredService::OpenCart => " OpenCart Credentials ",
         RestoreCredService::PrestaShop => " PrestaShop Credentials ",
     };
-    let inner = modal_popup(f, area, 60, 80, title);
-
     let n = dlg.field_count();
-    let mut constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Length(3)).collect();
-    constraints.push(Constraint::Min(0));
-    constraints.push(Constraint::Length(2));
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(inner);
-
-    let focused_idx = dlg.focused as usize;
-    for i in 0..n {
-        let is_focused = i == focused_idx;
-        let label = dlg.field_label(i);
-        let value = &dlg.fields[i];
-        // Mask password fields (indices with "Password" in the label).
-        let display = if label.to_lowercase().contains("password") {
-            "*".repeat(value.len())
-        } else {
-            value.clone()
-        };
-        let border_style = if is_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let text = if is_focused {
-            format!("{}_", display)
-        } else {
-            display
-        };
-        f.render_widget(
-            Paragraph::new(text).block(
-                Block::default()
-                    .title(format!(" {} ", label))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            ),
-            rows[i],
-        );
-    }
-
-    let hint = if focused_idx == n - 1 {
+    let focused = dlg.focused as usize;
+    let fields = form_fields(n, |i| dlg.field_label(i), &dlg.fields);
+    let hint = if focused == n - 1 {
         "[Tab/↓] prev field   [Enter] start restore   [Esc] cancel"
     } else {
         "[Tab/↓] next field   [↑] prev field   [Enter] advance   [Esc] cancel"
     };
-    f.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-        rows[n + 1],
-    );
+    form(f, area, title, &fields, focused, hint);
 }
 
 /// Render the configuration input dialog for router Phase 1 / Phase 2 operations.
 fn render_router_config_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RouterConfigDialog) {
-    use crate::wizards::modal_popup;
-
     let title = match dlg.step {
         RouterDialogStep::Harden => " Phase 1: Router Hardening Configuration ",
         RouterDialogStep::ConsoleLockdown => " Phase 2: Console Lockdown (Nuke SSH) ",
     };
-    let inner = modal_popup(f, area, 65, 75, title);
-
     let n = dlg.field_count();
-    let mut constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Length(3)).collect();
-    constraints.push(Constraint::Min(0));
-    constraints.push(Constraint::Length(2));
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(inner);
-
-    for i in 0..n {
-        let is_focused = i == dlg.focused;
-        let label = dlg.field_label(i);
-        let value = &dlg.fields[i];
-        let display = if label.to_lowercase().contains("password") {
-            "*".repeat(value.len())
-        } else {
-            value.clone()
-        };
-        let border_style = if is_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let text = if is_focused {
-            format!("{}_", display)
-        } else {
-            display
-        };
-        f.render_widget(
-            Paragraph::new(text).block(
-                Block::default()
-                    .title(format!(" {} ", label))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            ),
-            rows[i],
-        );
-    }
-
+    let fields = form_fields(n, |i| dlg.field_label(i), &dlg.fields);
     let hint = if dlg.focused == n - 1 {
         "[Tab/↓] prev field   [Enter] apply & run   [Esc] cancel"
     } else {
         "[Tab/↓] next field   [↑] prev field   [Enter] advance   [Esc] cancel"
     };
-    f.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-        rows[n + 1],
-    );
+    form(f, area, title, &fields, dlg.focused, hint);
+}
+
+/// The first `n` dialog fields as form fields; any labelled "password" is masked.
+fn form_fields<'a>(
+    n: usize,
+    label: impl Fn(usize) -> &'static str,
+    values: &'a [String],
+) -> Vec<FormField<'a>> {
+    (0..n)
+        .map(|i| {
+            let label = label(i);
+            FormField {
+                label,
+                value: values.get(i).map_or("", String::as_str),
+                secret: label.to_lowercase().contains("password"),
+            }
+        })
+        .collect()
 }
 
 /// Render the commit-confirm pending modal dialog.
 fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &RouterPendingConfirm) {
-    use crate::wizards::modal_popup;
-
     let remaining_secs = pending
         .deadline
         .saturating_duration_since(Instant::now())
@@ -4408,16 +4291,22 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
     let countdown = crate::router::format_countdown(remaining_secs);
 
     let title = format!(" VyOS Confirmation Required [Rollback in {}] ", countdown);
-    let inner = modal_popup(f, area, 65, 55, &title);
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    // 13 rows of content + borders. The key hint sits right under the
+    // warning so a short terminal cuts the instructions, never the keys.
+    let inner = popup(f, area, (area.width * 2 / 3).max(60), 15, block);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2), // Warning banner
-            Constraint::Length(5), // Verification instructions
-            Constraint::Length(3), // Countdown box
-            Constraint::Min(1),    // Spacing
             Constraint::Length(2), // Action keys hint
+            Constraint::Length(3), // Countdown box
+            Constraint::Length(5), // Verification instructions
+            Constraint::Min(0),
         ])
         .split(inner);
 
@@ -4452,7 +4341,7 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
         )),
         Line::from("  3. Only confirm if login succeeds and access is verified!"),
     ];
-    f.render_widget(Paragraph::new(instructions), chunks[1]);
+    f.render_widget(Paragraph::new(instructions), chunks[3]);
 
     let timer_color = if remaining_secs < 60 {
         Color::Red
@@ -4490,7 +4379,7 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
         ),
         Span::raw("hide dialog"),
     ]);
-    f.render_widget(Paragraph::new(hint), chunks[4]);
+    f.render_widget(Paragraph::new(hint), chunks[1]);
 }
 
 /// Render the Router tab: operations list on the left, output log on the right.
@@ -4564,14 +4453,15 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title.as_str())
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
+    cursor_list(
+        f,
         cols[0],
+        items,
+        Block::default()
+            .title(list_title.as_str())
+            .borders(Borders::ALL)
+            .border_style(list_border),
+        app.router_cursor,
     );
 
     // Right: output log
@@ -4606,7 +4496,7 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
 
         let visible = inner.height as usize;
         let total = app.router_log.len();
-        let start = total.saturating_sub(visible + app.router_log_scroll);
+        let start = output_window(total, visible, app.router_log_scroll).start;
 
         let lines: Vec<Line> = app
             .router_log
@@ -4637,6 +4527,54 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
 mod tests {
     use super::*;
     use crate::core::BoxType;
+
+    /// Every tab, popup and dialog must draw on small terminals without
+    /// panicking: ratatui panics on any write outside the frame buffer.
+    #[test]
+    fn every_view_renders_on_small_terminals() {
+        use ratatui::backend::TestBackend;
+        for box_type in [BoxType::General, BoxType::Web, BoxType::Router] {
+            let (tx, rx) = mpsc::channel();
+            let mut app = App::new(box_type, LogDash::build(box_type, None), tx, rx, None);
+            app.add_finding(Finding::new(Severity::High, "cron", "summary", "detail"));
+            app.action_feedback = Some("Failed: something".into());
+            for (w, h) in [(80, 24), (36, 12), (20, 6), (1, 1)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                let mut draw = |app: &mut App| {
+                    term.draw(|f| render(f, app)).unwrap();
+                };
+                for &tab in app.tabs() {
+                    app.tab = tab;
+                    app.show_finding_detail = false;
+                    draw(&mut app);
+                    if tab == Tab::Scan {
+                        app.show_finding_detail = true;
+                        draw(&mut app);
+                        app.show_finding_detail = false;
+                    }
+                }
+                app.user_input_active = true;
+                draw(&mut app);
+                app.user_input_active = false;
+                for svc in [RestoreCredService::OpenCart, RestoreCredService::PrestaShop] {
+                    app.restore_cred_dialog = Some(RestoreCredDialog::new(svc));
+                    draw(&mut app);
+                }
+                app.restore_cred_dialog = None;
+                for step in [RouterDialogStep::Harden, RouterDialogStep::ConsoleLockdown] {
+                    app.router_config_dialog = Some(RouterConfigDialog::new(step));
+                    draw(&mut app);
+                }
+                app.router_config_dialog = None;
+                app.router_pending_confirm = Some(RouterPendingConfirm {
+                    deadline: Instant::now() + Duration::from_secs(300),
+                    modal_open: true,
+                });
+                draw(&mut app);
+                app.router_pending_confirm = None;
+            }
+        }
+    }
 
     #[test]
     fn non_router_tabs_exclude_router_and_include_service_restore() {

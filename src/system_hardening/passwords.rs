@@ -2,8 +2,20 @@
 //!
 //! The first thing to do on a box the red team may already know the
 //! passwords of. Paranoia's order is kept: before any password is typed, the
-//! box is checked for keystroke capture (foreign `ptrace` tracers and known
-//! recorders), and a hit needs a second, explicit yes.
+//! box is checked for anything that could collect it, and a hit needs a
+//! second, explicit yes:
+//!
+//! - keystroke capture: `ptrace` tracers and known recorders, **including**
+//!   ones among this process's ancestors (an attacker's `exec strace ... bash`
+//!   in root's `.bashrc` is an ancestor of everything the operator runs);
+//! - the PAM `password` stack `chpasswd` goes through: a `pam_exec.so` line,
+//!   or a module that is unpackaged, modified or missing;
+//! - `chpasswd` itself, run by absolute path (never through `PATH`, where
+//!   sudo's `secure_path` puts `/usr/local/sbin` first) and checked against
+//!   its package.
+//!
+//! `system-hardening` runs `--kill-sessions` before this step, so an intruder
+//! still logged in is offered for removal before a password is typed.
 //!
 //! Passwords are read from `/dev/tty` with echo off, typed twice, and given
 //! to `chpasswd` on its standard input: never on a command line, where any
@@ -13,10 +25,16 @@
 //! no way to prompt for a secret, so the step is not offered there.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::anti_persistence::pam_modules;
+use crate::core::pkg::PkgVerifier;
 use crate::core::{DefenderContext, Result, prompt_hidden, prompt_yes, require_root};
 use crate::monitoring::keyloggers;
+
+/// Where `chpasswd` lives, in order of preference. Never looked up in `PATH`.
+const CHPASSWD_PATHS: &[&str] = &["/usr/sbin/chpasswd", "/sbin/chpasswd"];
 
 /// Offer to change root's password and the invoking user's.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -29,14 +47,30 @@ pub fn run(ctx: &DefenderContext) -> Result {
         return Ok(());
     }
 
-    let suspects = keyloggers::capture_suspects();
-    if suspects > 0 {
+    let Some(chpasswd) = CHPASSWD_PATHS.iter().map(Path::new).find(|p| p.is_file()) else {
+        ctx.log_msg("[!] chpasswd not found in /usr/sbin or /sbin — passwords not changed");
+        return Ok(());
+    };
+
+    let mut warnings: Vec<String> = keyloggers::capture_suspects();
+    warnings.extend(pam_modules::password_stack_risks());
+    if !PkgVerifier::new().is_pristine(chpasswd) {
+        warnings.push(format!(
+            "{} is unpackaged or does not match its package",
+            chpasswd.display()
+        ));
+    }
+    if !warnings.is_empty() {
+        println!("[!] A new password typed now may be captured:");
+        for w in &warnings {
+            println!("    - {w}");
+        }
         println!(
-            "[!] {suspects} process(es) may be capturing keystrokes. Run \
-             `linux-defender monitoring --keyloggers` to see them."
+            "    See `linux-defender monitoring --keyloggers` and \
+             `anti-persistence --pam-modules`."
         );
         if !prompt_yes("[?] Type passwords anyway? (y/N)")? {
-            ctx.log_msg("[!] Password changes skipped: keystroke capture suspected");
+            ctx.log_msg("[!] Password changes skipped: password capture suspected");
             return Ok(());
         }
     }
@@ -50,7 +84,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
             println!("[!] No terminal to read from — {user} unchanged.");
             continue;
         };
-        if set_password(&user, &password) {
+        if set_password(chpasswd, &user, &password) {
             let msg = format!("Changed the password of {user}");
             ctx.log_msg(&format!("[+] {msg}"));
             let _ = ctx.log(&msg);
@@ -98,9 +132,10 @@ pub fn chpasswd_line(user: &str, password: &str) -> String {
     format!("{user}:{password}\n")
 }
 
-/// Run `chpasswd` with the line on stdin. Returns whether it succeeded.
-fn set_password(user: &str, password: &str) -> bool {
-    let Ok(mut child) = Command::new("chpasswd")
+/// Run `chpasswd` (by absolute path) with the line on stdin. Returns whether
+/// it succeeded.
+fn set_password(chpasswd: &Path, user: &str, password: &str) -> bool {
+    let Ok(mut child) = Command::new(chpasswd)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

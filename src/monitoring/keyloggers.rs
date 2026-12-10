@@ -69,12 +69,44 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// How many processes look like keystroke capture right now: foreign
-/// tracers plus known recorders. For callers about to read a secret.
-pub fn capture_suspects() -> usize {
+/// Processes that may capture a secret typed into this one, described for
+/// the operator. For callers about to read a password.
+///
+/// Stricter than [`run`]: an ancestor is not given the benefit of the doubt.
+/// An attacker who puts `exec strace -f -o /tmp/.k bash` or `script` into
+/// root's `.bashrc` becomes an ancestor of everything the operator runs, so
+/// here a traced ancestor (this process included) and a recorder anywhere in
+/// the chain both count.
+pub fn capture_suspects() -> Vec<String> {
     let procs: Vec<Proc> = pids().into_iter().filter_map(read_proc).collect();
     let ancestors = ancestors_of(std::process::id(), &procs);
-    foreign_traces(&procs, &ancestors).len() + sniffers(&procs, &ancestors).len()
+    secret_capture(&procs, &ancestors)
+        .into_iter()
+        .map(|p| {
+            if p.tracer != 0 {
+                format!("{} (pid {}) is traced by pid {}", p.comm, p.pid, p.tracer)
+            } else {
+                format!("recorder {} (pid {}) is running", p.comm, p.pid)
+            }
+        })
+        .collect()
+}
+
+/// Every process that could read a secret typed under `ancestors`: foreign
+/// tracers, traced ancestors, and recorders whether or not they are
+/// ancestors. Sorted by pid, each once.
+pub fn secret_capture<'a>(procs: &'a [Proc], ancestors: &HashSet<u32>) -> Vec<&'a Proc> {
+    let mut found: Vec<&Proc> = procs
+        .iter()
+        .filter(|p| {
+            let traced =
+                p.tracer != 0 && (ancestors.contains(&p.pid) || !ancestors.contains(&p.tracer));
+            traced || SNIFFERS.contains(&p.comm.as_str())
+        })
+        .collect();
+    found.sort_by_key(|p| p.pid);
+    found.dedup_by_key(|p| p.pid);
+    found
 }
 
 /// Numeric entries of `/proc`.
@@ -236,6 +268,29 @@ mod tests {
         let found = foreign_traces(&procs, &ours);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].pid, 200);
+    }
+
+    #[test]
+    fn an_ancestor_tracer_or_recorder_counts_before_a_password() {
+        // .bashrc ran `exec strace -f bash`, then `script`, then us.
+        let procs = vec![
+            proc(1, 0, "init", 0),
+            proc(100, 1, "strace", 0),
+            proc(101, 100, "bash", 100),
+            proc(102, 101, "script", 100),
+            proc(103, 102, "linux-defender", 100),
+            proc(200, 1, "sshd", 0),
+        ];
+        let ours = ancestors_of(103, &procs);
+        // The general check trusts all of that...
+        assert!(foreign_traces(&procs, &ours).is_empty());
+        assert!(sniffers(&procs, &ours).is_empty());
+        // ...the password check does not.
+        let pids: Vec<u32> = secret_capture(&procs, &ours)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(pids, vec![101, 102, 103]);
     }
 
     #[test]

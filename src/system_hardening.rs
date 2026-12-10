@@ -120,6 +120,11 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     if args.verify_signed_packages {
         packages::run_signed(ctx)?;
     }
+    // Sessions before passwords: an intruder still logged in can read a
+    // password typed at a prompt, so they are offered for removal first.
+    if args.kill_sessions {
+        sessions::run(ctx)?;
+    }
     if args.change_passwords {
         passwords::run(ctx)?;
     }
@@ -149,9 +154,6 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     }
     if args.mounts {
         mounts::run(ctx)?;
-    }
-    if args.kill_sessions {
-        sessions::run(ctx)?;
     }
     if args.install_tools {
         ctx.progress("[+] Installing hardening tools");

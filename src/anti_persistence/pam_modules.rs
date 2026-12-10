@@ -135,6 +135,59 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
+/// Reasons not to type a new password into `chpasswd` right now: anything in
+/// a `password` stack line that could collect it. A `pam_exec.so` line (with
+/// `expose_authtok` it gets the new password on stdin), and any module a
+/// `password` line names that is unpackaged, modified or missing. Empty when
+/// the password stack looks clean.
+pub fn password_stack_risks() -> Vec<String> {
+    let dirs = module_dirs();
+    let verifier = PkgVerifier::new();
+    let mut risks = Vec::new();
+    let mut checked: Vec<String> = Vec::new();
+    for (path, text) in read_text_files(Path::new(PAM_DIR)) {
+        for line in password_lines(&text) {
+            if line.contains("pam_exec.so") {
+                risks.push(format!(
+                    "{}: runs a program on password change: {line}",
+                    path.display()
+                ));
+            }
+            for (module, _) in module_refs(&line) {
+                if checked.contains(&module) {
+                    continue;
+                }
+                checked.push(module.clone());
+                match resolve(&module, &dirs) {
+                    Some(file) if verifier.is_pristine(&file) => {}
+                    Some(file) => risks.push(format!(
+                        "{}: {} is unpackaged or modified",
+                        path.display(),
+                        file.display()
+                    )),
+                    None if line.starts_with('-') => {}
+                    None => risks.push(format!("{}: {module} is missing", path.display())),
+                }
+            }
+        }
+    }
+    risks
+}
+
+/// The effective `password` lines of one pam.d file (`password` or
+/// `-password`, any case).
+pub fn password_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(effective_line)
+        .filter(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|t| t.trim_start_matches('-').eq_ignore_ascii_case("password"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Existing module directories, with symlinked duplicates (`/lib` → `/usr/lib`) removed.
 fn module_dirs() -> Vec<PathBuf> {
     let mut seen = Vec::new();
@@ -383,6 +436,22 @@ local diversion of /lib/x86_64-linux-gnu/security/pam_unix.so to /lib/x86_64-lin
     fn module_dir_membership() {
         assert!(in_module_dir("/lib/x86_64-linux-gnu/security/pam_unix.so"));
         assert!(!in_module_dir("/lib/x86_64-linux-gnu/libc.so.6"));
+    }
+
+    #[test]
+    fn only_password_lines_are_taken() {
+        let text = "# password pam_exec.so x\n\
+                    auth required pam_unix.so\n\
+                    password optional pam_exec.so expose_authtok /tmp/k\n\
+                    -Password sufficient pam_sss.so\n\
+                    @include common-password\n";
+        assert_eq!(
+            password_lines(text),
+            vec![
+                "password optional pam_exec.so expose_authtok /tmp/k",
+                "-Password sufficient pam_sss.so"
+            ]
+        );
     }
 
     #[test]

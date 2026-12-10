@@ -180,28 +180,60 @@ fn parse_dpkg_search(stdout: &str) -> Option<String> {
         })
 }
 
+/// apt-get options that wait up to two minutes for the dpkg lock instead of
+/// failing at once. unattended-upgrades holds the lock for minutes after a
+/// fresh boot, which is exactly when hardening runs. Needs apt 1.9.11+
+/// (Ubuntu 20.04, Debian 11); older apt ignores the unknown option.
+pub const APT_LOCK_WAIT: [&str; 2] = ["-o", "DPkg::Lock::Timeout=120"];
+
+/// One line of `rpm -V` or `dpkg --verify` output:
+/// `<flags> [<attr>] <path>`, e.g. `??5?????? c /etc/x` or `missing   /usr/bin/a b`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifyLine<'a> {
+    /// The flag field (`S.5....T.`, `??5??????`) or `missing`.
+    pub flags: &'a str,
+    /// One-letter file attribute: `c` conffile, `d` doc, `g` ghost, ...
+    pub attr: Option<char>,
+    /// The file, which may contain spaces.
+    pub path: &'a str,
+}
+
+impl VerifyLine<'_> {
+    /// Whether the file's checksum differs from the package's.
+    pub fn checksum_changed(&self) -> bool {
+        self.flags.chars().nth(2) == Some('5')
+    }
+
+    /// Whether the file is gone.
+    pub fn missing(&self) -> bool {
+        self.flags == "missing"
+    }
+}
+
+/// Split a verify output line. The path is everything after the flag field
+/// and the optional attribute, not the last whitespace token, because paths
+/// may contain spaces. `None` for lines with no absolute path.
+pub fn parse_verify_line(line: &str) -> Option<VerifyLine<'_>> {
+    let line = line.trim_end();
+    let flags = line.split_whitespace().next()?;
+    let rest = line.trim_start()[flags.len()..].trim_start();
+    let (attr, path) = match rest.split_once(char::is_whitespace) {
+        Some((a, p)) if a.chars().count() == 1 && !a.starts_with('/') => {
+            (a.chars().next(), p.trim_start())
+        }
+        _ => (None, rest),
+    };
+    path.starts_with('/')
+        .then_some(VerifyLine { flags, attr, path })
+}
+
 /// True if a verify output line (`rpm -V` / `dpkg --verify`) reports a
-/// checksum mismatch for `path`.
+/// checksum mismatch or a missing file for `path`.
 fn verify_output_flags_path(output: &str, path: &str) -> bool {
-    output.lines().any(|line| {
-        let line = line.trim_end();
-        let Some(flags) = line.split_whitespace().next() else {
-            return false;
-        };
-        // Compare the tail, not the last whitespace token: paths may contain
-        // spaces. The character before the path must be whitespace.
-        let Some(prefix) = line.strip_suffix(path) else {
-            return false;
-        };
-        // What precedes the path must be exactly the flag field plus an
-        // optional one-letter attribute (`c`, `d`, `g`, ...).
-        let mut head = prefix.split_whitespace();
-        let whole = prefix.ends_with(char::is_whitespace)
-            && head.next() == Some(flags)
-            && head.next().is_none_or(|a| a.len() == 1)
-            && head.next().is_none();
-        whole && (flags.chars().nth(2) == Some('5') || flags == "missing")
-    })
+    output
+        .lines()
+        .filter_map(parse_verify_line)
+        .any(|v| v.path == path && (v.checksum_changed() || v.missing()))
 }
 
 /// Caches per-package verify output so scanning a big vendor tree only runs
@@ -351,6 +383,23 @@ mod tests {
             "/var/www/html/my shop/index.php"
         ));
         assert!(!verify_output_flags_path(out, "shop/index.php"));
+    }
+
+    #[test]
+    fn verify_lines_split_into_flags_attr_and_path() {
+        assert_eq!(
+            parse_verify_line("??5?????? c /etc/my app/x.conf"),
+            Some(VerifyLine {
+                flags: "??5??????",
+                attr: Some('c'),
+                path: "/etc/my app/x.conf"
+            })
+        );
+        let v = parse_verify_line("missing     /usr/lib/a b c").unwrap();
+        assert!(v.missing() && v.attr.is_none());
+        assert_eq!(v.path, "/usr/lib/a b c");
+        assert_eq!(parse_verify_line("S.5....T.  d relative"), None);
+        assert_eq!(parse_verify_line(""), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::core::pkg::{PkgManager, detect_package_manager};
+use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager, parse_verify_line};
 use crate::core::scan::read_text_file;
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
@@ -387,17 +387,15 @@ fn verify(pm: PkgManager, pkg: &str) -> Vec<String> {
 pub fn parse_verify(output: &str) -> Vec<String> {
     output
         .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (&flags, &path) = (fields.first()?, fields.last()?);
-            if !path.starts_with('/') || IGNORED_PREFIXES.iter().any(|p| path.starts_with(p)) {
-                return None;
+        .filter_map(parse_verify_line)
+        .filter(|v| v.attr != Some('c'))
+        .filter(|v| !IGNORED_PREFIXES.iter().any(|p| v.path.starts_with(p)))
+        .filter_map(|v| {
+            if v.missing() {
+                Some(format!("missing {}", v.path))
+            } else {
+                v.checksum_changed().then(|| format!("changed {}", v.path))
             }
-            let conffile = fields.len() >= 3 && fields[fields.len() - 2] == "c";
-            if flags == "missing" {
-                return (!conffile).then(|| format!("missing {path}"));
-            }
-            (!conffile && flags.chars().nth(2) == Some('5')).then(|| format!("changed {path}"))
         })
         .collect()
 }
@@ -455,14 +453,17 @@ fn info_path(pkg: &str, ext: &str) -> Option<String> {
 /// The command that reinstalls `packages`, keeping modified conffiles.
 fn reinstall_command<'a>(pm: PkgManager, packages: &[&'a str]) -> Vec<&'a str> {
     let mut cmd: Vec<&str> = match pm {
-        PkgManager::Dpkg => vec![
-            "apt-get",
-            "-y",
-            "-o",
-            "Dpkg::Options::=--force-confold",
-            "--reinstall",
-            "install",
-        ],
+        PkgManager::Dpkg => [
+            &["apt-get", "-y"][..],
+            &APT_LOCK_WAIT,
+            &[
+                "-o",
+                "Dpkg::Options::=--force-confold",
+                "--reinstall",
+                "install",
+            ],
+        ]
+        .concat(),
         PkgManager::Rpm => vec!["dnf", "-y", "reinstall"],
         PkgManager::Unknown => return Vec::new(),
     };
@@ -647,6 +648,7 @@ missing     /usr/lib/x86_64-linux-gnu/security/pam_unix.so
 missing   c /etc/pam.d/sudo
 ??5??????   /usr/share/doc/sudo/changelog.gz
 S.5....T.    /usr/bin/passwd
+??5??????   /usr/lib/my tool/bin x
 ";
         assert_eq!(
             parse_verify(out),
@@ -654,6 +656,7 @@ S.5....T.    /usr/bin/passwd
                 "changed /usr/sbin/sshd",
                 "missing /usr/lib/x86_64-linux-gnu/security/pam_unix.so",
                 "changed /usr/bin/passwd",
+                "changed /usr/lib/my tool/bin x",
             ]
         );
     }

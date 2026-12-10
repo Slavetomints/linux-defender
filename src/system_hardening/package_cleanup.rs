@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::core::pkg::{PkgManager, detect_package_manager};
+use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager};
 use crate::core::scan::read_text_file;
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
@@ -189,6 +189,7 @@ const SCORED_SNAPS: &[&str] = &[
 const NOSNAP_PIN: &str = "/etc/apt/preferences.d/nosnap.pref";
 
 /// apt-get options shared by every real run: no prompts, keep conffiles.
+/// The dpkg lock wait ([`APT_LOCK_WAIT`]) is added in [`apt`].
 const APT_OPTS: &[&str] = &["-y", "-o", "Dpkg::Options::=--force-confold"];
 
 /// Purge installed remote-access packages, one explicit yes each.
@@ -504,6 +505,7 @@ fn simulate(args: &[&str]) -> std::result::Result<String, String> {
 /// Run apt-get for real, non-interactively, keeping conffiles.
 fn apt(ctx: &DefenderContext, args: &[&str]) -> bool {
     let mut cmd = vec!["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"];
+    cmd.extend_from_slice(&APT_LOCK_WAIT);
     cmd.extend_from_slice(APT_OPTS);
     cmd.extend_from_slice(args);
     ctx.run_remediation(&cmd)

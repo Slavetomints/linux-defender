@@ -237,26 +237,34 @@ fn unit_text_with_dropins(name: &str, fragment: &str) -> Option<String> {
     Some(text)
 }
 
-/// True when the program an `ExecStart=` runs lives in a temp/volatile or
-/// hidden library directory. Arguments are not judged (a unit that writes
-/// `--pidfile /tmp/x.pid` is not running anything from /tmp), except the
-/// payload of a `sh -c '...'` wrapper, which is itself a command line.
+/// True when something an `ExecStart=` runs lives in a temp/volatile or
+/// hidden library directory: the program itself, the script an interpreter
+/// runs (`/usr/bin/python3 /dev/shm/x.py`), or what a shell's `-c` command
+/// line runs. Other arguments are not judged: a unit that writes
+/// `--pidfile /tmp/x.pid` is not running anything from /tmp.
 fn is_suspicious_exec(exec_start: &str) -> bool {
     let bad = |w: &str| SUSPICIOUS_EXEC_PATHS.iter().any(|p| w.starts_with(p));
-    let binary = exec_binary(exec_start);
-    if bad(binary) {
+    if bad(exec_binary(exec_start)) {
         return true;
     }
-    let base = binary.rsplit('/').next().unwrap_or(binary);
-    if matches!(base, "sh" | "bash" | "dash" | "zsh" | "ksh")
-        && let Some((_, payload)) = exec_start.split_once(" -c ")
-    {
-        let payload = payload.trim().trim_matches(|c| c == '\'' || c == '"');
-        return crate::core::scan::command_words(payload, &|_| false)
-            .iter()
-            .any(|w| bad(w));
-    }
-    false
+    let trimmed = exec_start.trim_start();
+    let command = trimmed.trim_start_matches(['-', '@', ':', '+', '!']);
+    let prefixes = &trimmed[..trimmed.len() - command.len()];
+    // With `@`, the token after the program is argv[0], not an argument.
+    let command = if prefixes.contains('@') {
+        let mut toks = command.split_whitespace();
+        let program = toks.next().unwrap_or("");
+        let _argv0 = toks.next();
+        std::iter::once(program)
+            .chain(toks)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        command.to_string()
+    };
+    crate::core::scan::command_words(&command, &|_| false)
+        .iter()
+        .any(|w| bad(w))
 }
 
 /// The executable an `ExecStart=` value runs, without systemd's special
@@ -563,6 +571,28 @@ mod tests {
             "/usr/bin/foo -c /etc/foo.conf --tmp /var/tmp/foo/"
         ));
         assert!(is_suspicious_exec("/bin/bash -c '/tmp/.x/beacon'"));
+    }
+
+    #[test]
+    fn interpreter_scripts_and_shell_payloads_are_judged() {
+        for exec in [
+            "/usr/bin/python3 /dev/shm/.c2.py",
+            "/bin/bash /tmp/.x/run.sh",
+            "/bin/bash -lc /tmp/x",
+            "/bin/sh -ec 'exec /var/tmp/y'",
+            "-@/usr/bin/python3 python3 /tmp/x.py",
+            "/usr/bin/env perl /run/shm/p.pl",
+            "/bin/sh -c '/usr/bin/nohup /usr/lib/.cache/svc &'",
+        ] {
+            assert!(is_suspicious_exec(exec), "{exec}");
+        }
+        for exec in [
+            "/usr/bin/java -jar /opt/app/app.jar",
+            "/usr/bin/python3 /usr/lib/app/main.py --tmp /tmp/work",
+            "@/usr/bin/foo /tmp/argv0-is-not-run --conf /etc/foo",
+        ] {
+            assert!(!is_suspicious_exec(exec), "{exec}");
+        }
     }
 
     #[test]

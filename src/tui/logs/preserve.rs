@@ -9,6 +9,55 @@ use chrono::Local;
 
 use super::tail::open_log;
 
+/// Escapes log bytes so a preserved copy is safe to `cat` but loses nothing.
+///
+/// A log line is attacker-controlled: printed raw to a terminal, escape
+/// sequences in it can retitle the window, hide lines or worse. Control
+/// bytes (except tab and newline), DEL and the UTF-8 C1 controls become
+/// `\xNN`, and `\` becomes `\\`, so the encoding is reversible:
+/// `printf '%b' "$(cat copy)"` gives back the original bytes. Everything
+/// else, including invalid UTF-8, is copied as is.
+#[derive(Default)]
+pub(crate) struct Escaper {
+    /// The last chunk ended in 0xC2, which starts a C1 control if 0x80..=0x9F follows.
+    pending_c2: bool,
+}
+
+impl Escaper {
+    /// Escape `bytes` into `out`. Chunks may split anywhere.
+    pub(crate) fn feed(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        for &b in bytes {
+            if std::mem::take(&mut self.pending_c2) {
+                if (0x80..=0x9f).contains(&b) {
+                    push_hex(out, 0xc2);
+                    push_hex(out, b);
+                    continue;
+                }
+                out.push(0xc2);
+            }
+            match b {
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\t' | b'\n' => out.push(b),
+                0x00..=0x1f | 0x7f => push_hex(out, b),
+                0xc2 => self.pending_c2 = true,
+                _ => out.push(b),
+            }
+        }
+    }
+
+    /// Flush a 0xC2 held back at the end of the input.
+    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.pending_c2) {
+            out.push(0xc2);
+        }
+    }
+}
+
+/// Append `\xNN` for `b`.
+fn push_hex(out: &mut Vec<u8>, b: u8) {
+    out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
+}
+
 /// Root directory under which snapshots and live log copies are stored.
 const BASE: &str = "/etc/linux-defender/logs";
 
@@ -59,9 +108,29 @@ fn private_file(dest: &Path, append: bool) -> io::Result<fs::File> {
 /// Copy the log at `src` to `dest`, refusing anything `open_log` refuses
 /// (symlinks, FIFOs, hard links), so a planted FIFO can't hang startup.
 fn snapshot(src: &Path, dest: &Path) -> io::Result<u64> {
+    use std::io::{Read, Write};
     let mut from = open_log(src)?;
-    let mut to = private_file(dest, false)?;
-    io::copy(&mut from, &mut to)
+    let mut to = io::BufWriter::new(private_file(dest, false)?);
+    let mut esc = Escaper::default();
+    let (mut buf, mut out) = (vec![0u8; 64 * 1024], Vec::new());
+    let mut total = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total += n as u64;
+        out.clear();
+        esc.feed(&buf[..n], &mut out);
+        to.write_all(&out)?;
+    }
+    out.clear();
+    esc.finish(&mut out);
+    to.write_all(&out)?;
+    to.flush()?;
+    Ok(total)
 }
 
 /// Create the preservation directory, snapshot existing logs, and lock the
@@ -141,5 +210,57 @@ mod tests {
         // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(snapshot(&fifo, &dir.path().join("fifo-copy")).is_err());
+    }
+
+    /// Decode what [`Escaper`] wrote, the way `printf '%b'` does.
+    fn unescape(s: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            if s[i] == b'\\' && s.get(i + 1) == Some(&b'\\') {
+                out.push(b'\\');
+                i += 2;
+            } else if s[i] == b'\\' && s.get(i + 1) == Some(&b'x') {
+                let hex = std::str::from_utf8(&s[i + 2..i + 4]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 4;
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn escaping_is_terminal_safe_and_reversible_across_chunks() {
+        let raw: &[u8] = b"ok \x1b]0;pwned\x07 \\x41 lit \xc2\x9b2J \xc2\xa9 \xff\x00\r\ttab\nnext";
+        for split in 0..=raw.len() {
+            let mut esc = Escaper::default();
+            let mut out = Vec::new();
+            esc.feed(&raw[..split], &mut out);
+            esc.feed(&raw[split..], &mut out);
+            esc.finish(&mut out);
+            assert!(
+                !out.iter()
+                    .any(|&b| b < 0x20 && b != b'\t' && b != b'\n' || b == 0x7f),
+                "control byte left in at split {split}"
+            );
+            assert!(
+                !out.windows(2)
+                    .any(|w| w[0] == 0xc2 && (0x80..=0x9f).contains(&w[1]))
+            );
+            assert_eq!(unescape(&out), raw, "split {split}");
+        }
+    }
+
+    #[test]
+    fn snapshots_are_escaped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("auth.log");
+        fs::write(&src, b"a\x1b[2Jb\n").unwrap();
+        let dest = dir.path().join("copy");
+        assert_eq!(snapshot(&src, &dest).unwrap(), 7, "counts source bytes");
+        assert_eq!(fs::read(&dest).unwrap(), b"a\\x1b[2Jb\n");
     }
 }

@@ -156,11 +156,14 @@ pub fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
     let fstype = post[0].to_string();
     let source = unescape_mount_path(post[1]);
     let super_opts = post.get(2).copied().unwrap_or("");
+    // A subvolume mount shows the subvolume itself as its root. A bind mount
+    // of something inside it shows `<subvol>/<path>` with the same `subvol=`
+    // option, so only an exact match is a plain subvolume mount (a prefix
+    // test also let `/@home` pass for `subvol=/@`).
     let btrfs_subvol = fstype == "btrfs"
-        && super_opts.split(',').any(|o| {
-            o.strip_prefix("subvol=")
-                .is_some_and(|v| root.starts_with(v))
-        });
+        && super_opts
+            .split(',')
+            .any(|o| o.strip_prefix("subvol=") == Some(root.as_str()));
     let is_bind = root != "/" && !btrfs_subvol;
     let device = if is_bind {
         options.push_str(",bind");
@@ -433,6 +436,23 @@ mod tests {
         let e = parse_mountinfo_line(btrfs).unwrap();
         assert!(!e.options.contains("bind"));
         assert!(classify_mount(&e).is_none());
+    }
+
+    #[test]
+    fn btrfs_bind_mounts_inside_a_subvolume_are_still_binds() {
+        // `mount --bind /tmp/fake_passwd /etc/passwd` on root-on-btrfs.
+        let shadow = "40 30 0:31 /root/tmp/fake_passwd /etc/passwd rw shared:1 - btrfs /dev/sda2 rw,subvol=/root";
+        let e = parse_mountinfo_line(shadow).unwrap();
+        assert!(e.options.contains("bind"));
+        assert_eq!(e.device, "/root/tmp/fake_passwd");
+        // `/@home` is its own subvolume, not a path inside `/@`.
+        let other = "41 30 0:31 /@home /home rw - btrfs /dev/sda2 rw,subvol=/@";
+        assert!(
+            parse_mountinfo_line(other)
+                .unwrap()
+                .options
+                .contains("bind")
+        );
     }
 
     #[test]

@@ -61,6 +61,67 @@ pub fn spawn_tail(
         .ok();
 }
 
+/// Spawn a background thread that follows the systemd journal
+/// (`journalctl -f`) and sends each new entry to every sender in `sinks`.
+///
+/// Boxes without rsyslog (Debian 12's default) have no /var/log/syslog, so the
+/// journal is the only place their system log can be watched. It is not
+/// copied to the preserve directory: journald keeps it itself.
+pub fn spawn_journal(sinks: Vec<Sender<String>>) {
+    std::thread::Builder::new()
+        .name("tail:journal".to_string())
+        .spawn(move || journal_loop(sinks))
+        .ok();
+}
+
+/// Run `journalctl -f` and fan its lines out until it exits or every pane is gone.
+fn journal_loop(mut sinks: Vec<Sender<String>>) {
+    use std::process::{Command, Stdio};
+    let Some(bin) = super::pane::JOURNALCTL
+        .iter()
+        .find(|p| Path::new(p).exists())
+    else {
+        return;
+    };
+    let mut child = match Command::new(bin)
+        .args(["-f", "-n", "0", "-o", "short-iso", "--no-pager", "-q"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            send_all(
+                &mut sinks,
+                &sanitize(&format!("[linux-defender] journalctl failed: {e}")),
+            );
+            return;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&raw);
+                if !send_all(&mut sinks, &sanitize(line.trim_end_matches(['\n', '\r']))) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    send_all(&mut sinks, "[linux-defender] journalctl exited");
+}
+
 /// A log file being read, plus the bytes of a line not yet finished.
 struct LineReader {
     /// The open log file.

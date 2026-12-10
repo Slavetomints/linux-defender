@@ -5,7 +5,7 @@ use crate::core::BoxType;
 
 use super::pane::{LogPane, PaneSource};
 use super::preserve::PreserveConfig;
-use super::tail::spawn_tail;
+use super::tail::{spawn_journal, spawn_tail};
 
 pub struct LogDashboard {
     pub box_type: BoxType,
@@ -25,7 +25,11 @@ impl LogDashboard {
         // shown twice is read once and preserved once.
         let mut sinks: BTreeMap<String, Vec<Sender<String>>> = BTreeMap::new();
         for pane in &panes {
-            if let Some(path) = &pane.active_path {
+            if pane.source.journal {
+                if pane.active_path.is_some() {
+                    spawn_journal(vec![pane.tx.clone()]);
+                }
+            } else if let Some(path) = &pane.active_path {
                 sinks.entry(path.clone()).or_default().push(pane.tx.clone());
             }
         }
@@ -75,139 +79,72 @@ fn pane_configs(box_type: BoxType) -> Vec<(&'static str, PaneSource)> {
         BoxType::Web => vec![
             (
                 "errors",
-                PaneSource {
-                    paths: vec![
-                        "/var/log/nginx/error.log".into(),
-                        "/var/log/apache2/error.log".into(),
-                    ],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/nginx/error.log", "/var/log/apache2/error.log"]),
             ),
             (
                 "access",
-                PaneSource {
-                    paths: vec![
-                        "/var/log/nginx/access.log".into(),
-                        "/var/log/apache2/access.log".into(),
-                    ],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/nginx/access.log", "/var/log/apache2/access.log"]),
             ),
             (
                 "auth",
-                PaneSource {
-                    paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/auth.log", "/var/log/secure"]),
             ),
             (
                 "syslog",
-                PaneSource {
-                    paths: vec!["/var/log/syslog".into(), "/var/log/messages".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/syslog", "/var/log/messages"]),
             ),
         ],
         BoxType::Mail => vec![
             (
                 "mail",
-                PaneSource {
-                    paths: vec!["/var/log/mail.log".into(), "/var/log/maillog".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/mail.log", "/var/log/maillog"]),
             ),
             (
                 "auth",
-                PaneSource {
-                    paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
-                    filters: vec![
-                        "sasl".into(),
-                        "imap".into(),
-                        "smtp".into(),
-                        "dovecot".into(),
-                    ],
-                },
+                PaneSource::files(&["/var/log/auth.log", "/var/log/secure"])
+                    .filtered(&["sasl", "imap", "smtp", "dovecot"]),
             ),
             (
                 "roundcube",
-                PaneSource {
-                    paths: vec![
-                        "/var/log/roundcube/errors.log".into(),
-                        "/var/log/roundcube/errors".into(),
-                    ],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/roundcube/errors.log", "/var/log/roundcube/errors"]),
             ),
             (
                 "syslog",
-                PaneSource {
-                    paths: vec!["/var/log/syslog".into(), "/var/log/messages".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/syslog", "/var/log/messages"]),
             ),
         ],
         BoxType::Splunk => vec![
             (
                 "splunkd",
-                PaneSource {
-                    paths: vec![
-                        "/opt/splunk/var/log/splunk/splunkd.log".into(),
-                        "/opt/splunkforwarder/var/log/splunk/splunkd.log".into(),
-                    ],
-                    filters: vec![],
-                },
+                PaneSource::files(&[
+                    "/opt/splunk/var/log/splunk/splunkd.log",
+                    "/opt/splunkforwarder/var/log/splunk/splunkd.log",
+                ]),
             ),
             (
                 "splunk-web",
-                PaneSource {
-                    paths: vec!["/opt/splunk/var/log/splunk/web_access.log".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/opt/splunk/var/log/splunk/web_access.log"]),
             ),
             (
                 "auth",
-                PaneSource {
-                    paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/auth.log", "/var/log/secure"]),
             ),
             (
                 "metrics",
-                PaneSource {
-                    paths: vec!["/opt/splunk/var/log/splunk/metrics.log".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/opt/splunk/var/log/splunk/metrics.log"]),
             ),
         ],
         BoxType::General | BoxType::Router => vec![
             (
                 "auth",
-                PaneSource {
-                    paths: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/auth.log", "/var/log/secure"]),
             ),
             (
                 "syslog",
-                PaneSource {
-                    paths: vec!["/var/log/syslog".into(), "/var/log/messages".into()],
-                    filters: vec![],
-                },
+                PaneSource::files(&["/var/log/syslog", "/var/log/messages"]),
             ),
-            (
-                "kern",
-                PaneSource {
-                    paths: vec!["/var/log/kern.log".into()],
-                    filters: vec![],
-                },
-            ),
-            (
-                "journal",
-                PaneSource {
-                    paths: vec!["/var/log/syslog".into(), "/var/log/messages".into()],
-                    filters: vec![],
-                },
-            ),
+            ("kern", PaneSource::files(&["/var/log/kern.log"])),
+            ("journal", PaneSource::journal()),
         ],
     }
 }

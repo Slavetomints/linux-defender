@@ -1,6 +1,6 @@
 //! Keystroke and terminal capture.
 //!
-//! Two live signs that someone is reading what is typed on this box:
+//! Three live signs that someone is reading what is typed on this box:
 //!
 //! - A process attached with `ptrace` to another (`TracerPid` in its status).
 //!   A tracer reads the tracee's memory and system calls, so one attached to a
@@ -10,6 +10,10 @@
 //! - A running terminal or keystroke recorder (`logkeys`, `ttysnoop`, ...).
 //!   `script` is on the list too: it is ordinary, but it records a whole
 //!   terminal session, typed passwords included.
+//! - A process holding a keyboard or mouse device (`/dev/input/event*`) open
+//!   that is not a display server, compositor, `systemd-logind` or another
+//!   known input consumer running from a system path. Reading those devices
+//!   sees every key pressed at the console, below any terminal.
 //!
 //! Read-only. Findings carry the `kill` to run.
 
@@ -31,6 +35,35 @@ const SNIFFERS: &[&str] = &[
     "pykeylogger",
 ];
 
+/// Process names (`comm`, which the kernel cuts at 15 bytes) that read
+/// input devices as their job.
+const INPUT_READERS: &[&str] = &[
+    "Xorg",
+    "X",
+    "Xwayland",
+    "gnome-shell",
+    "kwin_wayland",
+    "kwin_wayland_wr",
+    "mutter",
+    "weston",
+    "sway",
+    "Hyprland",
+    "labwc",
+    "wayfire",
+    "systemd-logind",
+    "acpid",
+    "thd",
+    "gpm",
+    "brltty",
+    "inputattach",
+    "gsd-power",
+    "gsd-media-keys",
+];
+/// Where input device nodes live.
+const INPUT_DEVICES: &str = "/dev/input/event";
+/// Executable prefixes an expected input reader runs from.
+const SYSTEM_EXE_PREFIXES: &[&str] = &["/usr/", "/lib/", "/bin/", "/sbin/"];
+
 /// A live process, as much of it as this check needs.
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -44,6 +77,8 @@ pub struct Proc {
     pub tracer: u32,
     /// Parent process id.
     pub ppid: u32,
+    /// Whether it holds a `/dev/input/event*` device open.
+    pub reads_input: bool,
 }
 
 /// Report foreign `ptrace` tracers and known keystroke recorders.
@@ -60,6 +95,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
     for p in sniffers(&procs, &ancestors) {
         flagged += 1;
         report_sniffer(ctx, p);
+    }
+    for p in input_readers(&procs) {
+        flagged += 1;
+        report_input_reader(ctx, p);
     }
 
     ctx.log_msg(&format!(
@@ -85,6 +124,8 @@ pub fn capture_suspects() -> Vec<String> {
         .map(|p| {
             if p.tracer != 0 {
                 format!("{} (pid {}) is traced by pid {}", p.comm, p.pid, p.tracer)
+            } else if p.reads_input && !SNIFFERS.contains(&p.comm.as_str()) {
+                format!("{} (pid {}) reads keyboard devices", p.comm, p.pid)
             } else {
                 format!("recorder {} (pid {}) is running", p.comm, p.pid)
             }
@@ -93,15 +134,15 @@ pub fn capture_suspects() -> Vec<String> {
 }
 
 /// Every process that could read a secret typed under `ancestors`: foreign
-/// tracers, traced ancestors, and recorders whether or not they are
-/// ancestors. Sorted by pid, each once.
+/// tracers, traced ancestors, recorders whether or not they are ancestors,
+/// and unexpected input device readers. Sorted by pid, each once.
 pub fn secret_capture<'a>(procs: &'a [Proc], ancestors: &HashSet<u32>) -> Vec<&'a Proc> {
     let mut found: Vec<&Proc> = procs
         .iter()
         .filter(|p| {
             let traced =
                 p.tracer != 0 && (ancestors.contains(&p.pid) || !ancestors.contains(&p.tracer));
-            traced || SNIFFERS.contains(&p.comm.as_str())
+            traced || SNIFFERS.contains(&p.comm.as_str()) || unexpected_input_reader(p)
         })
         .collect();
     found.sort_by_key(|p| p.pid);
@@ -134,7 +175,36 @@ fn read_proc(pid: u32) -> Option<Proc> {
         exe,
         tracer: status_field(&status, "TracerPid:").unwrap_or(0),
         ppid: status_field(&status, "PPid:").unwrap_or(0),
+        reads_input: holds_input_device(pid),
     })
+}
+
+/// Whether `pid` has a `/dev/input/event*` device open. Unreadable fd
+/// tables (another user's, without root) count as no.
+fn holds_input_device(pid: u32) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .any(|t| t.to_string_lossy().starts_with(INPUT_DEVICES))
+}
+
+/// Whether `p` reads input devices without being a known consumer running
+/// from a system path. The name alone is not trusted: a renamed payload in
+/// `/tmp` called `Xorg` still counts.
+pub fn unexpected_input_reader(p: &Proc) -> bool {
+    let expected = INPUT_READERS.contains(&p.comm.as_str())
+        && SYSTEM_EXE_PREFIXES.iter().any(|d| p.exe.starts_with(d));
+    p.reads_input && !expected
+}
+
+/// Processes reading input devices that are not expected to.
+pub fn input_readers(procs: &[Proc]) -> Vec<&Proc> {
+    procs
+        .iter()
+        .filter(|p| unexpected_input_reader(p))
+        .collect()
 }
 
 /// A numeric field from `/proc/<pid>/status` text.
@@ -197,6 +267,31 @@ fn report_trace(ctx: &DefenderContext, traced: &Proc, tracer: Option<&Proc>) {
     );
 }
 
+/// Emit a finding for an unexpected input device reader.
+fn report_input_reader(ctx: &DefenderContext, p: &Proc) {
+    ctx.emit(
+        Finding::new(
+            Severity::High,
+            "keyloggers",
+            format!("{} (pid {}) reads keyboard/mouse devices", p.comm, p.pid),
+            format!(
+                "pid: {}\ncomm: {}\nexe: {}\nholds: {INPUT_DEVICES}*",
+                p.pid, p.comm, p.exe
+            ),
+        )
+        .with_context("exe", p.exe.clone())
+        .with_verdict(
+            Verdict::Investigate,
+            "Reading /dev/input sees every key pressed at the console. Display servers \
+             and logind do this; anything else is a keylogger until shown otherwise.",
+        )
+        .with_action(Action::Manual(format!(
+            "ls -l /proc/{}/fd | grep input ; kill -9 {}",
+            p.pid, p.pid
+        ))),
+    );
+}
+
 /// Emit a finding for a keystroke recorder.
 fn report_sniffer(ctx: &DefenderContext, p: &Proc) {
     ctx.emit(
@@ -230,7 +325,33 @@ mod tests {
             exe: String::new(),
             tracer,
             ppid,
+            reads_input: false,
         }
+    }
+
+    #[test]
+    fn only_known_readers_from_system_paths_may_hold_input_devices() {
+        let reader = |comm: &str, exe: &str| Proc {
+            exe: exe.to_string(),
+            reads_input: true,
+            ..proc(10, 1, comm, 0)
+        };
+        assert!(!unexpected_input_reader(&reader(
+            "Xorg",
+            "/usr/lib/xorg/Xorg"
+        )));
+        assert!(!unexpected_input_reader(&reader(
+            "systemd-logind",
+            "/usr/lib/systemd/systemd-logind"
+        )));
+        assert!(unexpected_input_reader(&reader("Xorg", "/tmp/.x/Xorg")));
+        assert!(unexpected_input_reader(&reader(
+            "python3",
+            "/usr/bin/python3.12"
+        )));
+        assert!(!unexpected_input_reader(&proc(11, 1, "python3", 0)));
+        let procs = vec![reader("evtest", "/usr/bin/evtest")];
+        assert_eq!(secret_capture(&procs, &HashSet::new()).len(), 1);
     }
 
     #[test]

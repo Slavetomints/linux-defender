@@ -597,7 +597,7 @@ fn listening_pids() -> std::collections::HashSet<u32> {
 }
 
 /// Return `true` if `service` is currently active according to systemctl.
-fn check_active(service: &str) -> bool {
+pub(crate) fn check_active(service: &str) -> bool {
     Command::new("systemctl")
         .args(["is-active", "--quiet", service])
         .stdout(std::process::Stdio::null())

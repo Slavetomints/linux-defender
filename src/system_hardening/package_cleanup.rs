@@ -12,9 +12,15 @@
 //!   systemd, PAM, mail and web stacks, ...) and lists the rest. A new kernel
 //!   still needs a reboot.
 //!
-//! Every removal is simulated with `apt-get -s` first. If it would also take
-//! a package whose name contains a scored service (`ssh`, `postfix`, `php`,
-//! `apache`, `mysql`, `sssd`, ...), it is refused. The same happens when the
+//! A purge target that ships a scored unit ([`is_scored_unit`]: vsftpd,
+//! proftpd, pure-ftpd, ...) or a unit that is running right now is never
+//! offered: it is reported for a human to decide, since any of Samba, NFS,
+//! SNMP or FTP may be what a box is scored on.
+//!
+//! Every removal, snapd's included, is simulated with `apt-get -s` first. If
+//! it would also take a scored package (one whose name contains a scored unit
+//! from `core::box_type`, one that ships a scored unit, or one of
+//! [`SCORED_DEPENDENCIES`]), it is refused. The same happens when the
 //! simulation cannot be read, since nothing is then known about what would
 //! go. Each action needs an explicit yes; without root or a terminal (the
 //! TUI), what would be done is reported.
@@ -23,15 +29,18 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::core::box_type::{is_scored_unit, scored_unit_names};
 use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager};
 use crate::core::scan::read_text_file;
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
 };
 use crate::system_hardening::packages::installed_in;
+use crate::system_hardening::services::check_active;
 
 /// Remote-access and file-sharing packages a hardened box should not run
-/// unless they are scored.
+/// unless they are scored. One that ships a scored or running service is
+/// reported instead of offered (see [`service_block`]).
 pub const PURGE_PACKAGES: &[&str] = &[
     "telnet",
     "telnetd",
@@ -74,21 +83,16 @@ pub const PURGE_PACKAGES: &[&str] = &[
     "anydesk",
 ];
 
-/// Substrings of package names that must never go as collateral.
-pub const SCORED_PACKAGES: &[&str] = &[
-    "postfix",
-    "dovecot",
+/// Substrings of package names that back a scored service but ship no unit of
+/// their own, so [`scored_unit_names`] cannot name them: libraries, the PHP
+/// runtime, webmail and auth plumbing. Scored services themselves come from
+/// `core::box_type`'s list, the one source of truth.
+pub const SCORED_DEPENDENCIES: &[&str] = &[
     "roundcube",
-    "ssh",
     "krb5",
     "kerberos",
-    "sssd",
     "php",
     "apache",
-    "nginx",
-    "mysql",
-    "mariadb",
-    "postgres",
     "libpam",
     "sudo",
     "ldap",
@@ -209,15 +213,11 @@ pub fn run_purge(ctx: &DefenderContext) -> Result {
     }
     let can_change = can_change(ctx);
     for pkg in targets {
-        let requested = [pkg.to_string()];
-        let check = simulate(&["-s", "purge", pkg]).and_then(|sim| {
-            Ok(split_collateral(
-                &checked_removals(&sim)?,
-                &requested,
-                SCORED_PACKAGES,
-            ))
-        });
-        let (scored, extras) = match check {
+        if let Some(why) = service_block(&package_units(pkg), is_scored_unit, check_active) {
+            report_package(ctx, pkg, &format!("not purged: {why}"));
+            continue;
+        }
+        let (scored, extras) = match guarded_removal(pkg) {
             Ok(c) => c,
             Err(why) => {
                 report_package(ctx, pkg, &format!("not purged: {why}"));
@@ -280,9 +280,33 @@ pub fn run_snap(ctx: &DefenderContext) -> Result {
         return Ok(());
     }
 
+    // The same apt-get -s guard as --purge-remote-tools, before anything is
+    // touched: removing snaps first and then finding snapd cannot go safely
+    // would leave the box half done.
+    let mut also = String::new();
+    if has_snapd {
+        match guarded_removal("snapd") {
+            Ok((scored, _)) if !scored.is_empty() => {
+                report_snapd_kept(
+                    ctx,
+                    &format!("purging snapd would also remove {}", scored.join(" ")),
+                );
+                return Ok(());
+            }
+            Ok((_, extras)) if !extras.is_empty() => {
+                also = format!(" It also removes: {}.", extras.join(" "));
+            }
+            Ok(_) => {}
+            Err(why) => {
+                report_snapd_kept(ctx, &why);
+                return Ok(());
+            }
+        }
+    }
+
     let approved = can_change(ctx)
         && prompt_yes(&format!(
-            "[?] Remove every snap ({}) and purge snapd? (y/N)",
+            "[?] Remove every snap ({}) and purge snapd?{also} (y/N)",
             if snaps.is_empty() {
                 "none installed".to_string()
             } else {
@@ -342,6 +366,101 @@ pub fn run_snap(ctx: &DefenderContext) -> Result {
         Err(e) => ctx.log_msg(&format!("[!] Could not write {NOSNAP_PIN}: {e}")),
     }
     Ok(())
+}
+
+/// Emit a finding for snapd left in place because purging it is not safe.
+fn report_snapd_kept(ctx: &DefenderContext, why: &str) {
+    ctx.emit(
+        Finding::new(
+            Severity::Medium,
+            "package_cleanup",
+            "snapd kept: purging it is not safe",
+            why.to_string(),
+        )
+        .with_verdict(
+            Verdict::Investigate,
+            "The apt-get dry run says purging snapd would take something scored, or \
+             could not be read. Check `apt-get -s purge snapd` by hand.",
+        ),
+    );
+}
+
+/// Simulate purging `pkg` and split what else would go into (scored, other).
+/// `Err` when the simulation fails or cannot be read.
+fn guarded_removal(pkg: &str) -> std::result::Result<(Vec<String>, Vec<String>), String> {
+    let sim = simulate(&["-s", "purge", pkg])?;
+    Ok(split_collateral(
+        &checked_removals(&sim)?,
+        &[pkg.to_string()],
+        package_is_scored,
+    ))
+}
+
+/// Whether removing `pkg` would take out something scored: its name contains
+/// a scored unit or a [`SCORED_DEPENDENCIES`] entry, or it ships a scored unit.
+fn package_is_scored(pkg: &str) -> bool {
+    name_is_scored(pkg) || package_units(pkg).iter().any(|u| is_scored_unit(u))
+}
+
+/// The name-only half of `package_is_scored`: the name contains a scored unit
+/// or a [`SCORED_DEPENDENCIES`] entry.
+pub fn name_is_scored(pkg: &str) -> bool {
+    let base = pkg.split(':').next().unwrap_or(pkg);
+    scored_unit_names()
+        .iter()
+        .chain(SCORED_DEPENDENCIES)
+        .any(|s| base.contains(s))
+}
+
+/// Service units `pkg` installs, from `dpkg -L`. Empty when dpkg fails.
+fn package_units(pkg: &str) -> Vec<String> {
+    Command::new("dpkg")
+        .args(["-L", pkg])
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| units_in_file_list(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Unit names in a package file list: `.service` and `.socket` files in a
+/// systemd unit directory, and SysV scripts in `/etc/init.d` (systemd wraps
+/// those in a unit of the same name). Sorted, without duplicates.
+pub fn units_in_file_list(list: &str) -> Vec<String> {
+    let mut units: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter_map(|path| {
+            let (dir, file) = path.rsplit_once('/')?;
+            if dir == "/etc/init.d" && !file.is_empty() {
+                return Some(file.to_string());
+            }
+            let unit_dir = dir.ends_with("/systemd/system");
+            let is_unit = file.ends_with(".service") || file.ends_with(".socket");
+            (unit_dir && is_unit).then(|| file.to_string())
+        })
+        .collect();
+    units.sort();
+    units.dedup();
+    units
+}
+
+/// Why a package that ships `units` must not be offered for purge: one is
+/// scored, or one is running (it may be what the box is scored on even if
+/// the scored list does not name it). `None` when it may be offered.
+pub fn service_block(
+    units: &[String],
+    scored: impl Fn(&str) -> bool,
+    active: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(u) = units.iter().find(|u| scored(u)) {
+        return Some(format!("it ships {u}, which backs a scored service"));
+    }
+    units.iter().find(|u| active(u)).map(|u| {
+        format!(
+            "{u} is running, so it may be scored. If it is not, stop it \
+             (systemctl disable --now {u}) and run this again"
+        )
+    })
 }
 
 /// Install pending security updates for the packages that matter.
@@ -544,18 +663,19 @@ pub fn checked_removals(sim: &str) -> std::result::Result<Vec<String>, String> {
     }
 }
 
-/// Split removals other than `requested` into (scored, others).
+/// Split removals other than `requested` into (scored, others), using
+/// `is_scored` to judge each.
 pub fn split_collateral(
     removals: &[String],
     requested: &[String],
-    scored: &[&str],
+    is_scored: impl Fn(&str) -> bool,
 ) -> (Vec<String>, Vec<String>) {
     let base = |p: &str| p.split(':').next().unwrap_or(p).to_string();
     removals
         .iter()
         .filter(|p| !requested.iter().any(|r| base(r) == base(p)))
         .cloned()
-        .partition(|p| scored.iter().any(|s| p.contains(s)))
+        .partition(|p| is_scored(p))
 }
 
 /// Packages an `apt-get -s upgrade` would install, each with whether the
@@ -649,9 +769,56 @@ mod tests {
             "sssd-common:amd64",
             "squashfs-tools",
         ]);
-        let (scored, others) = split_collateral(&rem, &names_of(&["telnet"]), SCORED_PACKAGES);
+        let (scored, others) = split_collateral(&rem, &names_of(&["telnet"]), name_is_scored);
         assert_eq!(scored, names_of(&["openssh-server", "sssd-common:amd64"]));
         assert_eq!(others, names_of(&["squashfs-tools"]));
+    }
+
+    #[test]
+    fn scored_names_come_from_the_scored_unit_list() {
+        // FTP was missing from the old hand-kept list.
+        for pkg in [
+            "vsftpd",
+            "proftpd-core",
+            "pure-ftpd-common",
+            "postfix",
+            "php8.1-fpm",
+        ] {
+            assert!(name_is_scored(pkg), "{pkg}");
+        }
+        assert!(name_is_scored("libpam-modules:amd64"));
+        assert!(!name_is_scored("squashfs-tools"));
+    }
+
+    #[test]
+    fn units_are_read_from_a_package_file_list() {
+        let list = "/.\n/lib/systemd/system\n/lib/systemd/system/vsftpd.service\n\
+                    /usr/lib/systemd/system/smbd.socket\n/etc/init.d\n/etc/init.d/vsftpd\n\
+                    /usr/share/doc/vsftpd/x.service\n/etc/vsftpd.conf\n";
+        assert_eq!(
+            units_in_file_list(list),
+            names_of(&["smbd.socket", "vsftpd", "vsftpd.service"])
+        );
+    }
+
+    #[test]
+    fn scored_or_running_services_block_a_purge() {
+        let units = names_of(&["vsftpd.service"]);
+        let never = |_: &str| false;
+        let always = |_: &str| true;
+        assert!(
+            service_block(&units, is_scored_unit, never)
+                .unwrap()
+                .contains("scored")
+        );
+        let smb = names_of(&["smbd.service"]);
+        assert!(service_block(&smb, is_scored_unit, never).is_none());
+        assert!(
+            service_block(&smb, is_scored_unit, always)
+                .unwrap()
+                .contains("running")
+        );
+        assert!(service_block(&[], always, always).is_none());
     }
 
     #[test]

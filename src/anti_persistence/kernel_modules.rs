@@ -60,6 +60,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
     report_load_config(ctx);
     report_taint(ctx);
     report_ebpf(ctx);
+    report_modprobe_hooks(ctx);
 
     ctx.emit(Finding::new(
         Severity::Info,
@@ -311,6 +312,67 @@ fn report_load_config(ctx: &DefenderContext) {
     }
 }
 
+/// `install`/`remove` lines in modprobe.d run an arbitrary shell command as
+/// root whenever the named module loads (often at every boot). Distros use
+/// a handful (`/bin/true` to blacklist, chaining to the real modprobe);
+/// anything that runs something else is reported.
+fn report_modprobe_hooks(ctx: &DefenderContext) {
+    for dir in [
+        "/etc/modprobe.d",
+        "/run/modprobe.d",
+        "/usr/lib/modprobe.d",
+        "/lib/modprobe.d",
+    ] {
+        for (path, contents) in read_text_files(Path::new(dir)) {
+            for line in contents.lines().filter_map(effective_line) {
+                let mut words = line.split_whitespace();
+                let kind = words.next().unwrap_or("");
+                if kind != "install" && kind != "remove" {
+                    continue;
+                }
+                let module = words.next().unwrap_or("?");
+                let cmd: Vec<&str> = words.collect();
+                let cmd = cmd.join(" ");
+                if modprobe_hook_is_benign(&cmd) {
+                    continue;
+                }
+                let reasons = crate::core::scan::suspicious_matches(&cmd);
+                ctx.emit(
+                    Finding::new(
+                        if reasons.is_empty() {
+                            Severity::Medium
+                        } else {
+                            Severity::Critical
+                        },
+                        "kernel_modules",
+                        format!("modprobe {kind} hook for {module} runs: {cmd}"),
+                        format!(
+                            "file: {}\nline: {}\npatterns: {}",
+                            path.display(),
+                            line,
+                            reasons.join(", ")
+                        ),
+                    )
+                    .with_path(path.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// Stock hook commands: blacklisting with true/false, or chaining to the
+/// real modprobe with extra options.
+fn modprobe_hook_is_benign(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    matches!(base, "true" | "false")
+        || (base == "modprobe" || cmd.contains("$MODPROBE_OPTIONS"))
+            && !cmd.contains(';')
+            && !cmd.contains("&&")
+            && !cmd.contains('|')
+            && !crate::core::scan::mentions_volatile_dir(cmd)
+}
+
 /// Read and parse the currently loaded modules from `/proc/modules`.
 fn loaded_modules() -> Result<Vec<Module>> {
     let contents = read_text_file(Path::new("/proc/modules"))
@@ -532,5 +594,17 @@ snd_hda_intel 57344 3 snd_hda_codec,snd_hwdep Live 0x0000000000000000
     #[test]
     fn hyphen_and_underscore_names_normalise_together() {
         assert_eq!(normalise("snd-hda-intel"), normalise("snd_hda_intel"));
+    }
+
+    #[test]
+    fn modprobe_hooks_benign_vs_backdoor() {
+        assert!(modprobe_hook_is_benign("/bin/true"));
+        assert!(modprobe_hook_is_benign(
+            "/sbin/modprobe --ignore-install snd $CMDLINE_OPTS"
+        ));
+        assert!(!modprobe_hook_is_benign(
+            "/sbin/modprobe --ignore-install x; /tmp/.x/beacon"
+        ));
+        assert!(!modprobe_hook_is_benign("/usr/local/lib/.helper"));
     }
 }

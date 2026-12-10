@@ -144,7 +144,7 @@ fn the_suid_scan_completes() {
     let out = run_cli(dir.path(), &["anti-persistence", "--suid"]);
 
     assert!(out.status.success(), "stderr: {}", common::stderr(&out));
-    assert!(stdout(&out).contains("SUID scan complete"));
+    assert!(stdout(&out).contains("SUID/SGID scan complete"));
 }
 
 #[test]

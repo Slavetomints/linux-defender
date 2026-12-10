@@ -1,8 +1,11 @@
 //! Service allow-listing and bulk-disable hardening.
 //!
-//! Detects which services are enabled, compares them against a per-box-type
-//! allow-list, and disables anything that should not be running. Each
-//! disable is prompted and verified with `systemctl is-active`.
+//! Detects which services are enabled and compares them against a per-box-type
+//! allow-list. Nothing is disabled blind: from the CLI each candidate is
+//! prompted; in the TUI the candidates are listed as findings and each one is
+//! disabled only when the operator presses `x` on it (twice, to confirm).
+//! A unit whose process is listening on a port is never offered at all: it
+//! is serving something, and on a competition box that may be scored.
 //!
 //! # Allow-lists
 //!
@@ -133,6 +136,34 @@ const BASELINE_ALLOW: &[&str] = &[
     "import-state",
     "loadmodules",
     "microcode",
+    // mail auth plumbing: SASL for postfix (our own restore installs it),
+    // mail filters commonly wired into master.cf
+    "saslauthd",
+    "opendkim",
+    "opendmarc",
+    "postgrey",
+    "clamav-daemon",
+    "clamav-freshclam",
+    "clamd",
+    "rspamd",
+    // graphical console: disabling it kills the session the operator may be
+    // running this tool in
+    "gdm",
+    "gdm3",
+    "lightdm",
+    "sddm",
+    "display-manager",
+    // scheduling / guest / network plumbing missed above
+    "anacron",
+    "vgauth",
+    "dhcpcd",
+    "systemd-timesyncd",
+    // blue-team agents
+    "wazuh-agent",
+    "ossec",
+    "osqueryd",
+    "auditd-plugins",
+    "splunkforwarder",
 ];
 
 /// Services allowed on a Web box.
@@ -272,6 +303,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
         enabled.len()
     ));
 
+    let listening = listening_pids();
     for svc in &enabled {
         if is_allowed(svc, box_type) {
             ctx.emit(Finding::new(
@@ -283,8 +315,65 @@ pub fn run(ctx: &DefenderContext) -> Result {
             continue;
         }
 
-        // Log the service name as evidence before acting.
+        // A unit that owns a listening socket is serving something. Whatever
+        // its name, disabling it may take a scored service down.
+        if main_pid(svc).is_some_and(|pid| listening.contains(&pid)) {
+            ctx.emit(
+                Finding::new(
+                    Severity::Medium,
+                    "services",
+                    format!(
+                        "Service '{}' is not allow-listed but is listening — kept",
+                        svc
+                    ),
+                    format!("service: {}\nbox_type: {}", svc, box_type.label()),
+                )
+                .with_verdict(
+                    Verdict::Investigate,
+                    format!(
+                        "'{}' owns a listening socket, so it was not offered for disabling. \
+                         Check `ss -ltnp` and disable it by hand if it is not needed.",
+                        svc
+                    ),
+                ),
+            );
+            continue;
+        }
+
         ctx.log_evidence_line("systemctl list-unit-files", svc);
+
+        let approved = ctx.interactive()
+            && crate::core::prompt_yes(&format!(
+                "[?] '{}' is not on the {} allow-list. Disable and stop it? (y/N)",
+                svc,
+                box_type.label()
+            ))?;
+        if !approved {
+            ctx.emit(
+                Finding::new(
+                    Severity::Medium,
+                    "services",
+                    format!("Service '{}' is not on the allow-list — not disabled", svc),
+                    format!(
+                        "service: {}\nbox_type: {}\ndisabled: false",
+                        svc,
+                        box_type.label()
+                    ),
+                )
+                .with_context("service", svc.as_str())
+                .with_verdict(
+                    Verdict::Disable,
+                    format!(
+                        "'{}' is not expected on a {} box. Press x on this finding to disable \
+                         it, or leave it if it is needed.",
+                        svc,
+                        box_type.label()
+                    ),
+                )
+                .with_action(Action::DisableService(svc.clone())),
+            );
+            continue;
+        }
 
         let disabled = ctx.run_remediation(&["systemctl", "disable", "--now", svc]);
 
@@ -481,6 +570,32 @@ fn parse_unit_line(line: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Main PID of `unit`, if it is running.
+fn main_pid(unit: &str) -> Option<u32> {
+    let out = Command::new("systemctl")
+        .args(["show", "-p", "MainPID", "--value", unit])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|p| *p != 0)
+}
+
+/// PIDs that hold a listening TCP socket.
+fn listening_pids() -> std::collections::HashSet<u32> {
+    let sockets = crate::core::procnet::all_sockets();
+    let inodes: std::collections::HashSet<u64> = sockets
+        .iter()
+        .filter(|s| s.is_listen())
+        .map(|s| s.inode)
+        .collect();
+    crate::core::procnet::inode_owners(&inodes)
+        .into_values()
+        .collect()
+}
+
 /// Return `true` if `service` is currently active according to systemctl.
 fn check_active(service: &str) -> bool {
     Command::new("systemctl")
@@ -614,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn only_units_behind_this_boxs_scored_checks_are_auto_unmasked() {
+    fn only_units_behind_this_box_scored_checks_are_auto_unmasked() {
         let none_active = |_: &str| false;
         assert!(should_auto_unmask("postfix", BoxType::Mail, none_active));
         assert!(should_auto_unmask("sshd", BoxType::General, none_active));

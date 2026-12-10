@@ -61,15 +61,33 @@ pub fn owning_package(path_str: &str, pm: PkgManager) -> Option<String> {
             }
         }
         PkgManager::Dpkg => {
-            let out = Command::new("dpkg")
-                .args(["-S", path_str])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
+            // On merged-/usr systems a file packaged as /bin/x is reached as
+            // /usr/bin/x (canonicalize gives the latter), and dpkg only knows
+            // the packaged path. Try the other spelling too.
+            let mut candidates = vec![path_str.to_string()];
+            for (a, b) in [
+                ("/usr/bin/", "/bin/"),
+                ("/usr/sbin/", "/sbin/"),
+                ("/usr/lib/", "/lib/"),
+                ("/usr/lib64/", "/lib64/"),
+            ] {
+                if let Some(rest) = path_str.strip_prefix(a) {
+                    candidates.push(format!("{b}{rest}"));
+                } else if let Some(rest) = path_str.strip_prefix(b) {
+                    candidates.push(format!("{a}{rest}"));
+                }
             }
-            parse_dpkg_search(&String::from_utf8_lossy(&out.stdout))
+            candidates.into_iter().find_map(|p| {
+                let out = Command::new("dpkg")
+                    .args(["-S", &p])
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                parse_dpkg_search(&String::from_utf8_lossy(&out.stdout))
+            })
         }
         PkgManager::Unknown => None,
     }
@@ -166,13 +184,23 @@ fn parse_dpkg_search(stdout: &str) -> Option<String> {
 /// checksum mismatch for `path`.
 fn verify_output_flags_path(output: &str, path: &str) -> bool {
     output.lines().any(|line| {
+        let line = line.trim_end();
         let Some(flags) = line.split_whitespace().next() else {
             return false;
         };
-        let Some(last) = line.split_whitespace().last() else {
+        // Compare the tail, not the last whitespace token: paths may contain
+        // spaces. The character before the path must be whitespace.
+        let Some(prefix) = line.strip_suffix(path) else {
             return false;
         };
-        last == path && (flags.chars().nth(2) == Some('5') || flags.starts_with("missing"))
+        // What precedes the path must be exactly the flag field plus an
+        // optional one-letter attribute (`c`, `d`, `g`, ...).
+        let mut head = prefix.split_whitespace();
+        let whole = prefix.ends_with(char::is_whitespace)
+            && head.next() == Some(flags)
+            && head.next().is_none_or(|a| a.len() == 1)
+            && head.next().is_none();
+        whole && (flags.chars().nth(2) == Some('5') || flags == "missing")
     })
 }
 
@@ -182,7 +210,7 @@ pub struct PkgVerifier {
     /// Package manager this verifier targets.
     pm: PkgManager,
     /// Per-package verify output, cached to avoid repeat invocations.
-    cache: RefCell<HashMap<String, String>>,
+    cache: RefCell<HashMap<String, Option<String>>>,
 }
 
 impl PkgVerifier {
@@ -217,22 +245,26 @@ impl PkgVerifier {
         let output = cache
             .entry(pkg.clone())
             .or_insert_with(|| self.verify(&pkg));
-        !verify_output_flags_path(output, &path_str)
+        // A verify that could not run proves nothing: fail closed.
+        output
+            .as_deref()
+            .is_some_and(|out| !verify_output_flags_path(out, &path_str))
     }
 
-    /// Run the package manager's verify command for one package.
-    fn verify(&self, pkg: &str) -> String {
+    /// Run the package manager's verify command for one package. `None` when
+    /// the command could not be run.
+    fn verify(&self, pkg: &str) -> Option<String> {
         let (bin, args): (&str, Vec<&str>) = match self.pm {
             PkgManager::Rpm => ("rpm", vec!["-V", pkg]),
             PkgManager::Dpkg => ("dpkg", vec!["--verify", pkg]),
-            PkgManager::Unknown => return String::new(),
+            PkgManager::Unknown => return None,
         };
         Command::new(bin)
             .args(&args)
             .stderr(Stdio::null())
             .output()
+            .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
     }
 }
 
@@ -309,6 +341,16 @@ mod tests {
             "/usr/share/roundcubemail/index.php"
         ));
         assert!(!verify_output_flags_path(rpm, "/etc/foo"));
+    }
+
+    #[test]
+    fn paths_with_spaces_are_matched_whole() {
+        let out = "..5......   /var/www/html/my shop/index.php\n";
+        assert!(verify_output_flags_path(
+            out,
+            "/var/www/html/my shop/index.php"
+        ));
+        assert!(!verify_output_flags_path(out, "shop/index.php"));
     }
 
     #[test]

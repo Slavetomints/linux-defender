@@ -38,7 +38,18 @@ const C2_PORTS: &[u16] = &[
 
 /// Process names that are legitimate owners of port-53 connections.
 /// Port 53 is only suspicious when held by something other than a DNS daemon.
-const KNOWN_DNS_PROCS: &[&str] = &["named", "dnsmasq", "systemd-resolved", "unbound", "bind"];
+const KNOWN_DNS_PROCS: &[&str] = &[
+    "named",
+    "dnsmasq",
+    "systemd-resolve",
+    "systemd-resolved",
+    "unbound",
+    "bind",
+    // directory/auth daemons do their own SRV lookups against the AD DNS
+    "sssd",
+    "sssd_be",
+    "winbindd",
+];
 
 /// Temp directories from which running executables are suspicious when deleted.
 const TEMP_DIRS: &[&str] = &["/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/"];
@@ -109,6 +120,8 @@ fn fmt_cmdline(args: &[String]) -> String {
 /// An established TCP connection read from `/proc/net/tcp[6]`.
 #[derive(Debug)]
 struct Conn {
+    /// Local port (used to tell inbound clients from outbound calls).
+    local_port: u16,
     /// Remote IP address.
     remote_addr: IpAddr,
     /// Remote port number.
@@ -165,9 +178,14 @@ fn parse_c2_connections(contents: &str, is_v6: bool) -> Vec<Conn> {
         } else {
             parse_hex_addr_v4(fields[2])
         };
-        if !C2_PORTS.contains(&remote_port) {
+        if !C2_PORTS.contains(&remote_port) || remote_addr.is_loopback() {
             continue;
         }
+        let local_port = fields[1]
+            .rsplit(':')
+            .next()
+            .and_then(|p| u16::from_str_radix(p, 16).ok())
+            .unwrap_or(0);
         let Ok(inode) = fields[9].parse::<u64>() else {
             continue;
         };
@@ -175,6 +193,7 @@ fn parse_c2_connections(contents: &str, is_v6: bool) -> Vec<Conn> {
             continue;
         }
         out.push(Conn {
+            local_port,
             remote_addr,
             remote_port,
             inode,
@@ -362,6 +381,11 @@ fn check_c2_ports(ctx: &DefenderContext) {
         }
     }
 
+    // Only connections this host started: a client connecting *to* us from
+    // its ephemeral port 4444 is not a beacon.
+    let listening = crate::core::procnet::listen_ports(&crate::core::procnet::all_sockets());
+    conns.retain(|c| !listening.contains(&c.local_port));
+
     if conns.is_empty() {
         ctx.log_msg("[✓] No connections to C2 signature ports found");
         return;
@@ -496,22 +520,26 @@ fn check_go_binaries(ctx: &DefenderContext) {
             continue;
         }
 
-        // Read up to GO_SCAN_LIMIT bytes of the binary
-        let bytes = match std::fs::read(&exe_path) {
-            Ok(b) => b,
-            Err(_) => {
-                // Try reading via /proc/<pid>/exe fd (may fail for deleted binaries)
-                match std::fs::read(format!("/proc/{}/exe", pid)) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                }
+        // Read the first GO_SCAN_LIMIT bytes of the *running* image through
+        // /proc/<pid>/exe (the path may have been swapped or deleted since),
+        // never the whole file: splunkd and java binaries are huge.
+        let mut bytes = Vec::with_capacity(GO_SCAN_LIMIT);
+        let opened = std::fs::File::open(format!("/proc/{}/exe", pid))
+            .or_else(|_| std::fs::File::open(&exe_path));
+        let Ok(file) = opened else {
+            continue;
+        };
+        {
+            use std::io::Read;
+            if file
+                .take(GO_SCAN_LIMIT as u64)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                continue;
             }
-        };
-        let slice = if bytes.len() > GO_SCAN_LIMIT {
-            &bytes[..GO_SCAN_LIMIT]
-        } else {
-            &bytes
-        };
+        }
+        let slice = &bytes[..];
 
         // Search for Go runtime strings
         let found_go = GO_BINARY_STRINGS

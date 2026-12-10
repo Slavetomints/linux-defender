@@ -53,6 +53,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub port_map: bool,
 
+    /// Audit PHP extensions for unpackaged or modified .so files
+    #[arg(long)]
+    pub php_modules: bool,
+
     /// Scan for hidden ELF binaries in web roots and temp directories
     #[arg(long)]
     pub hidden_elf: bool,
@@ -172,96 +176,61 @@ pub struct CliArgs {
 
 /// Run each requested monitoring check, reporting failures without aborting the run.
 pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
-    if args.all || args.auth_log_analysis {
-        run_module("auth_log", ctx)?;
-    }
-    if args.port_map {
-        run_module("port_map", ctx)?;
-    }
-    if args.all || args.hidden_elf {
-        run_module("hidden_elf", ctx)?;
-    }
-    if args.all || args.deleted_binaries {
-        run_module("deleted_binaries", ctx)?;
-    }
-    if args.all || args.process_tree {
-        run_module("process_tree", ctx)?;
-    }
-    if args.all || args.recently_modified {
-        run_module("recently_modified", ctx)?;
-    }
-    if args.all || args.suspicious_services {
-        run_module("suspicious_services", ctx)?;
-    }
-    if args.all || args.world_writable {
-        run_module("world_writable", ctx)?;
-    }
-    if args.all || args.outbound_connections {
-        run_module("outbound_connections", ctx)?;
-    }
-    if args.all || args.fail2ban_status {
-        run_module("fail2ban", ctx)?;
-    }
-    if args.all || args.ai_artifacts {
-        run_module("ai_artifacts", ctx)?;
-    }
-    if args.all || args.elf_disguise {
-        run_module("elf_disguise", ctx)?;
-    }
-    if args.all || args.perm_anomalies {
-        run_module("perm_anomalies", ctx)?;
-    }
-    if args.all || args.attacker_tools {
-        run_module("attacker_tools", ctx)?;
-    }
-    if args.all || args.c2_detection {
-        run_module("c2_detection", ctx)?;
-    }
-    if args.all || args.rootkit_cross_check {
-        run_module("rootkit_cross_check", ctx)?;
-    }
-    if args.all || args.hidden_pids {
-        run_module("hidden_pids", ctx)?;
-    }
-    if args.all || args.keyloggers {
-        run_module("keyloggers", ctx)?;
-    }
-    if args.all || args.malicious_binaries {
-        run_module("malicious_binaries", ctx)?;
-    }
-    if args.all || args.proc_maps {
-        run_module("proc_maps", ctx)?;
-    }
-    if args.all || args.binary_integrity {
-        run_module("binary_integrity", ctx)?;
-    }
-    if args.all || args.git_hooks {
-        run_module("git_hooks", ctx)?;
-    }
-    if args.all || args.webserver_config {
-        run_module("webserver_config", ctx)?;
-    }
-    if args.all || args.apt_sources {
-        run_module("apt_sources", ctx)?;
-    }
-    if args.all || args.bind_mounts {
-        run_module("bind_mounts", ctx)?;
-    }
+    let wanted: &[(&str, bool)] = &[
+        ("auth_log", args.all || args.auth_log_analysis),
+        ("port_map", args.all || args.port_map),
+        ("php_modules", args.all || args.php_modules),
+        // Covered by elf_disguise (hidden ELF, wrong extension, web roots)
+        // and attacker_tools (temp dirs); kept for an explicit request.
+        ("hidden_elf", args.hidden_elf),
+        ("deleted_binaries", args.all || args.deleted_binaries),
+        ("process_tree", args.all || args.process_tree),
+        ("recently_modified", args.all || args.recently_modified),
+        ("suspicious_services", args.all || args.suspicious_services),
+        ("world_writable", args.all || args.world_writable),
+        (
+            "outbound_connections",
+            args.all || args.outbound_connections,
+        ),
+        ("fail2ban", args.all || args.fail2ban_status),
+        ("ai_artifacts", args.all || args.ai_artifacts),
+        ("elf_disguise", args.all || args.elf_disguise),
+        ("perm_anomalies", args.all || args.perm_anomalies),
+        ("attacker_tools", args.all || args.attacker_tools),
+        ("c2_detection", args.all || args.c2_detection),
+        ("rootkit_cross_check", args.all || args.rootkit_cross_check),
+        ("hidden_pids", args.all || args.hidden_pids),
+        ("keyloggers", args.all || args.keyloggers),
+        ("malicious_binaries", args.all || args.malicious_binaries),
+        ("proc_maps", args.all || args.proc_maps),
+        ("binary_integrity", args.all || args.binary_integrity),
+        ("git_hooks", args.all || args.git_hooks),
+        ("webserver_config", args.all || args.webserver_config),
+        ("apt_sources", args.all || args.apt_sources),
+        ("bind_mounts", args.all || args.bind_mounts),
+        ("access_log", args.all || args.access_log),
+        ("error_log", args.all || args.error_log),
+        ("auth_log_watch", args.all || args.auth_log),
+        // Point-in-time snapshots, only on request.
+        ("pspy", args.pspy),
+        ("network_watch", args.network),
+    ];
 
-    if args.all || args.access_log {
-        run_module("access_log", ctx)?;
-    }
-    if args.all || args.error_log {
-        run_module("error_log", ctx)?;
-    }
-    if args.all || args.auth_log {
-        run_module("auth_log_watch", ctx)?;
-    }
-    if args.pspy {
-        run_module("pspy", ctx)?;
-    }
-    if args.network {
-        run_module("network_watch", ctx)?;
+    for (name, enabled) in wanted {
+        if !enabled {
+            continue;
+        }
+        // One failing module (a tool missing, not root) must not stop the
+        // rest, the same as anti_persistence::run.
+        if let Err(e) = run_module(name, ctx) {
+            ctx.emit(crate::core::Finding::new(
+                crate::core::Severity::Medium,
+                "monitoring",
+                format!("{} module failed: {}", name, e),
+                "",
+            ));
+            let _ = ctx.log(&format!("[fail] {}: {}", name, e));
+        }
     }
 
     Ok(())
@@ -273,6 +242,7 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "auth_log" => auth_log::run(ctx),
         "port_map" => port_map::run(ctx),
         "hidden_elf" => hidden_elf::run(ctx),
+        "php_modules" => php_modules::run(ctx),
         "deleted_binaries" => deleted_binaries::run(ctx),
         "process_tree" => process_tree::run(ctx),
         "recently_modified" => recently_modified::run(ctx),

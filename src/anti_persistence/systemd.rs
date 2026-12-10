@@ -113,7 +113,12 @@ fn parse_services(output: &str) -> Vec<Service> {
     let mut services = Vec::new();
 
     for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().skip_while(|p| *p == "●").collect();
+        // The first column may be a status glyph: ● × ○ in UTF-8 locales, `*`
+        // in the C locale. A unit name always contains a '.'.
+        let parts: Vec<&str> = line
+            .split_whitespace()
+            .skip_while(|p| !p.contains('.'))
+            .collect();
 
         if parts.len() < 4 {
             continue;
@@ -186,16 +191,72 @@ fn get_fragment_path(name: &str) -> Option<String> {
     }
 }
 
-/// Return the first `ExecStart=` value found in a unit file's text.
-fn extract_exec_start(unit_content: &str) -> Option<String> {
+/// Every command a unit runs: `ExecStart`, `ExecStartPre`, `ExecStartPost`,
+/// `ExecReload`, `ExecStop`, `ExecStopPost` and `ExecCondition`. An implant
+/// in `ExecStartPre=` of an otherwise normal unit runs on every start.
+fn extract_exec_lines(unit_content: &str) -> Vec<String> {
+    const KEYS: &[&str] = &[
+        "ExecStart=",
+        "ExecStartPre=",
+        "ExecStartPost=",
+        "ExecReload=",
+        "ExecStop=",
+        "ExecStopPost=",
+        "ExecCondition=",
+    ];
     unit_content
         .lines()
-        .find_map(|l| l.trim().strip_prefix("ExecStart=").map(str::to_string))
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+        .filter_map(|l| {
+            KEYS.iter()
+                .find_map(|k| l.strip_prefix(k))
+                .map(|v| v.trim().to_string())
+        })
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
-/// True when the ExecStart path points into a temp/volatile directory.
+/// The unit file plus every drop-in (`*.service.d/*.conf`), as systemd
+/// reports them, concatenated. A drop-in can replace ExecStart of a clean
+/// vendor unit without touching the unit file.
+fn unit_text_with_dropins(name: &str, fragment: &str) -> Option<String> {
+    let mut text = crate::core::scan::read_text_lossy(Path::new(fragment))?;
+    let out = Command::new("systemctl")
+        .args(["show", "--property=DropInPaths", "--value", name])
+        .output()
+        .ok();
+    if let Some(o) = out {
+        for p in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+            if let Some(extra) = crate::core::scan::read_text_lossy(Path::new(p)) {
+                text.push('\n');
+                text.push_str(&extra);
+            }
+        }
+    }
+    Some(text)
+}
+
+/// True when the program an `ExecStart=` runs lives in a temp/volatile or
+/// hidden library directory. Arguments are not judged (a unit that writes
+/// `--pidfile /tmp/x.pid` is not running anything from /tmp), except the
+/// payload of a `sh -c '...'` wrapper, which is itself a command line.
 fn is_suspicious_exec(exec_start: &str) -> bool {
-    SUSPICIOUS_EXEC_PATHS.iter().any(|p| exec_start.contains(p))
+    let bad = |w: &str| SUSPICIOUS_EXEC_PATHS.iter().any(|p| w.starts_with(p));
+    let binary = exec_binary(exec_start);
+    if bad(binary) {
+        return true;
+    }
+    let base = binary.rsplit('/').next().unwrap_or(binary);
+    if matches!(base, "sh" | "bash" | "dash" | "zsh" | "ksh")
+        && let Some((_, payload)) = exec_start.split_once(" -c ")
+    {
+        let payload = payload.trim().trim_matches(|c| c == '\'' || c == '"');
+        return crate::core::scan::command_words(payload, &|_| false)
+            .iter()
+            .any(|w| bad(w));
+    }
+    false
 }
 
 /// The executable an `ExecStart=` value runs, without systemd's special
@@ -224,10 +285,16 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
             continue;
         };
         let unit_path = Path::new(&unit_path_str);
-        let Ok(content) = std::fs::read_to_string(unit_path) else {
+        let Some(content) = unit_text_with_dropins(&service.name, &unit_path_str) else {
             continue;
         };
-        let Some(exec_start) = extract_exec_start(&content) else {
+        let execs = extract_exec_lines(&content);
+        let Some(exec_start) = execs
+            .iter()
+            .find(|e| is_suspicious_exec(e))
+            .or_else(|| execs.first())
+            .cloned()
+        else {
             continue;
         };
         if !is_suspicious_exec(&exec_start) {
@@ -311,10 +378,39 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
             continue;
         }
 
+        // A unit file shipped by a package and unchanged since install is not
+        // something an attacker planted; report it instead of deleting it.
+        if crate::core::pkg::PkgVerifier::new().is_pristine(unit_path) {
+            ctx.emit(
+                Finding::new(
+                    Severity::High,
+                    "systemd",
+                    format!(
+                        "Package-owned unit {} runs from a volatile path (left in place)",
+                        service.name
+                    ),
+                    format!(
+                        "unit: {}\nexec_start: {}\nunit_path: {}\nremoved: false (package-owned, unmodified)",
+                        service.name, exec_start, unit_path_str
+                    ),
+                )
+                .with_path(unit_path.to_path_buf())
+                .with_verdict(
+                    Verdict::Investigate,
+                    "The unit file is owned by a package and matches the package database, \
+                     so it was not removed. Check whether a drop-in or the binary it runs was \
+                     tampered with.",
+                ),
+            );
+            continue;
+        }
+
         // Stop and disable before removing the file.
         ctx.run_remediation(&["systemctl", "stop", &service.name]);
         ctx.run_remediation(&["systemctl", "disable", &service.name]);
         let removed = ctx.remove_path_logged(unit_path);
+        // systemd keeps the old definition loaded until told to re-read.
+        ctx.run_remediation(&["systemctl", "daemon-reload"]);
 
         ctx.emit(
             Finding::new(
@@ -329,9 +425,22 @@ fn check_suspicious_units(ctx: &DefenderContext, services: &[Service]) -> Result
                     service.name, exec_start, unit_path_str
                 ),
             )
+            .with_path(unit_path.to_path_buf())
             .with_context("removed", removed.to_string())
             .with_context("unit_path", unit_path_str)
-            .with_context("exec_start", exec_start),
+            .with_context("exec_start", exec_start)
+            .with_verdict(
+                if removed {
+                    Verdict::Remove
+                } else {
+                    Verdict::Investigate
+                },
+                if removed {
+                    "Unit stopped, disabled and moved to quarantine; systemd reloaded."
+                } else {
+                    "Unit stopped and disabled but the file could not be quarantined — remove it by hand."
+                },
+            ),
         );
     }
     Ok(())
@@ -349,12 +458,17 @@ fn check_unit_content_patterns(ctx: &DefenderContext, services: &[Service]) -> R
             continue;
         };
         let unit_path = Path::new(&unit_path_str);
-        let Ok(content) = std::fs::read_to_string(unit_path) else {
+        let Some(content) = unit_text_with_dropins(&service.name, &unit_path_str) else {
             continue;
         };
 
+        // Only directives count: a Description or a comment mentioning curl
+        // is not a behaviour.
         let hits: Vec<&'static str> = content
             .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && !l.starts_with(';'))
+            .filter(|l| !l.starts_with("Description=") && !l.starts_with("Documentation="))
             .flat_map(|line| suspicious_matches(line).into_iter())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -366,9 +480,10 @@ fn check_unit_content_patterns(ctx: &DefenderContext, services: &[Service]) -> R
             continue;
         }
 
-        // Skip units already handled by check_suspicious_units (ExecStart path check).
-        if let Some(exec_start) = extract_exec_start(&content)
-            && is_suspicious_exec(&exec_start)
+        // Skip units already handled by check_suspicious_units (Exec path check).
+        if extract_exec_lines(&content)
+            .iter()
+            .any(|e| is_suspicious_exec(e))
         {
             continue;
         }
@@ -437,6 +552,33 @@ mod tests {
         assert!(is_suspicious_exec("/tmp/.x/implant --daemon"));
         assert!(is_suspicious_exec("/bin/sh -c /dev/shm/run.sh"));
         assert!(is_suspicious_exec("/usr/lib/.cache/svc"));
+    }
+
+    #[test]
+    fn arguments_in_tmp_do_not_make_a_unit_removable() {
+        assert!(!is_suspicious_exec(
+            "/usr/sbin/daemon --pidfile /tmp/daemon.pid"
+        ));
+        assert!(!is_suspicious_exec(
+            "/usr/bin/foo -c /etc/foo.conf --tmp /var/tmp/foo/"
+        ));
+        assert!(is_suspicious_exec("/bin/bash -c '/tmp/.x/beacon'"));
+    }
+
+    #[test]
+    fn exec_start_pre_and_post_are_read() {
+        let unit = "[Service]\nExecStartPre=-/tmp/.x/hook\nExecStart=/usr/sbin/sshd -D\n# ExecStop=/tmp/no\n";
+        let execs = extract_exec_lines(unit);
+        assert_eq!(execs.len(), 2);
+        assert!(execs.iter().any(|e| is_suspicious_exec(e)));
+    }
+
+    #[test]
+    fn c_locale_bullet_is_not_taken_as_the_unit_name() {
+        let s = parse_services("* broken.service loaded failed failed Broken");
+        assert_eq!(s[0].name, "broken.service");
+        let s = parse_services("× dead.service loaded failed failed Dead");
+        assert_eq!(s[0].name, "dead.service");
     }
 
     #[test]

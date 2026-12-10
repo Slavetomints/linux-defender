@@ -493,12 +493,38 @@ fn harden_cron(ctx: &DefenderContext) {
     }
 }
 
+/// Restrict `at` to root, the same way as cron. Without /etc/at.allow any
+/// user can queue a job, and at jobs were a favourite place to park a
+/// payload that fires later.
+fn harden_at(ctx: &DefenderContext) {
+    let allow = Path::new("/etc/at.allow");
+    if allow.exists() {
+        ctx.emit(Finding::new(
+            Severity::Info,
+            "configs",
+            "/etc/at.allow already exists — no change made",
+            "Review it so only expected users are listed.",
+        ));
+        return;
+    }
+    match std::fs::write(allow, "root\n") {
+        Ok(()) => ctx.emit(Finding::new(
+            Severity::High,
+            "configs",
+            "Created /etc/at.allow — only root may queue at jobs",
+            "When at.allow exists, only listed users can use at/batch.",
+        )),
+        Err(e) => ctx.log_msg(&format!("[!] Failed to write /etc/at.allow: {}", e)),
+    }
+}
+
 /// Deploy hardened configurations for SSH, sysctl, and cron.
 pub fn run(ctx: &DefenderContext) -> Result {
     ctx.log_msg("[+] Deploying hardened configurations...");
     harden_sshd(ctx);
     harden_sysctl(ctx);
     harden_cron(ctx);
+    harden_at(ctx);
     ctx.log_msg("[✓] Configuration hardening complete");
     Ok(())
 }

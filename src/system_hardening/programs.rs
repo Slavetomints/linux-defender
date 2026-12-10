@@ -19,7 +19,6 @@
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::core::pkg::{PkgManager, detect_package_manager, is_package_owned};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity};
@@ -187,21 +186,22 @@ fn restrict_binary(ctx: &DefenderContext, path: &Path, pm: PkgManager) {
     );
 }
 
-/// Locate a binary using `which` and return its path, or `None` if not found.
+/// Locate a binary in the standard system directories (not via `which`,
+/// which may be missing, aliased, or replaced). Follows symlinks to the real
+/// file, since chmod on the link target is what restricts it.
 fn which(tool: &str) -> Option<PathBuf> {
-    Command::new("which")
-        .arg(tool)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(s))
-            }
-        })
+    const DIRS: &[&str] = &[
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ];
+    DIRS.iter()
+        .map(|d| Path::new(d).join(tool))
+        .find(|p| p.is_file())
+        .map(|p| p.canonicalize().unwrap_or(p))
 }
 
 /// Restrict each tool in `tools` that is installed. `done` holds the real

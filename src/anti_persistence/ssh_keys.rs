@@ -35,86 +35,108 @@ pub fn run(ctx: &DefenderContext) -> Result {
     ctx.log_msg("[+] Checking SSH authorized_keys...");
 
     for account in collect_accounts()? {
-        let keyfile = authorized_keys_path(&account);
-        ctx.debug(&format!("Checking {}", keyfile.display()));
+        for keyfile in authorized_keys_paths(&account) {
+            ctx.debug(&format!("Checking {}", keyfile.display()));
 
-        if !keyfile.exists() {
-            continue;
-        }
+            // symlink_metadata: a dangling or looping symlink is still a file sshd
+            // may try to read, and an attacker artifact either way.
+            if std::fs::symlink_metadata(&keyfile).is_err() {
+                continue;
+            }
 
-        let contents = crate::core::scan::read_text_file(&keyfile).unwrap_or_default();
-        let keys = parse_authorized_keys(&contents);
-        if keys.is_empty() {
-            continue;
-        }
+            // Lossy: one invalid byte in a comment must not hide every key in the
+            // file (sshd reads it fine).
+            let Some(contents) = crate::core::scan::read_text_lossy(&keyfile) else {
+                ctx.emit(
+                    Finding::new(
+                        Severity::High,
+                        "ssh_keys",
+                        format!("{} exists but could not be read", keyfile.display()),
+                        format!(
+                            "account: {}\npath: {}\nNot a regular readable file (FIFO, \
+                         directory, permissions). sshd may still honour it.",
+                            account.name,
+                            keyfile.display()
+                        ),
+                    )
+                    .with_path(keyfile.clone())
+                    .with_verdict(
+                        Verdict::Investigate,
+                        "Inspect it with `ls -la` and `stat`; remove it by hand if unexpected.",
+                    ),
+                );
+                continue;
+            };
+            let keys = parse_authorized_keys(&contents);
+            if keys.is_empty() {
+                continue;
+            }
 
-        let mtime_label = keyfile
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .map(|t| ctx.mtime_label(t))
-            .unwrap_or_else(|| "unknown".into());
+            let mtime_label = keyfile
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| ctx.mtime_label(t))
+                .unwrap_or_else(|| "unknown".into());
 
-        ctx.log_msg(&format!(
-            "[!] {} authorized key(s) found in {} — auto-removing",
-            keys.len(),
-            keyfile.display(),
-        ));
-
-        // Phase 1: log evidence (key summaries + raw file)
-        for key in &keys {
-            ctx.log_evidence_line(&keyfile.display().to_string(), key);
-        }
-        ctx.log_evidence_file(&keyfile);
-
-        // Phase 2: clear any immutable flag, then delete the entire file
-        try_clear_immutable(&keyfile);
-        let removed = ctx.remove_path_logged(&keyfile);
-
-        let mut finding = Finding::new(
-            Severity::High,
-            "ssh_keys",
-            format!(
-                "{} authorized_keys REMOVED: {} key(s) (removed: {})",
-                account.name,
+            ctx.log_msg(&format!(
+                "[!] {} authorized key(s) found in {} — auto-removing",
                 keys.len(),
-                removed,
-            ),
-            format!(
-                "account: {}\npath: {}\nkeys: {}\nremoved: {}",
-                account.name,
                 keyfile.display(),
-                keys.join(", "),
-                removed,
-            ),
-        )
-        .with_path(keyfile.clone())
-        .with_context("account", account.name.clone())
-        .with_context("path", keyfile.display().to_string())
-        .with_context("key count", keys.len().to_string())
-        .with_context("mtime", mtime_label)
-        .with_context("removed", removed.to_string())
-        .with_verdict(
-            Verdict::Remove,
-            if removed {
-                "Authorized keys were deleted. Evidence and proof logged. \
+            ));
+
+            // Phase 1: log evidence (key summaries + raw file)
+            for key in &keys {
+                ctx.log_evidence_line(&keyfile.display().to_string(), key);
+            }
+            ctx.log_evidence_file(&keyfile);
+
+            // Phase 2: clear any immutable flag, then delete the entire file
+            try_clear_immutable(&keyfile);
+            let removed = ctx.remove_path_logged(&keyfile);
+
+            let mut finding = Finding::new(
+                Severity::High,
+                "ssh_keys",
+                format!(
+                    "{} authorized_keys REMOVED: {} key(s) (removed: {})",
+                    account.name,
+                    keys.len(),
+                    removed,
+                ),
+                format!(
+                    "account: {}\npath: {}\nkeys: {}\nremoved: {}",
+                    account.name,
+                    keyfile.display(),
+                    keys.join(", "),
+                    removed,
+                ),
+            )
+            .with_path(keyfile.clone())
+            .with_context("account", account.name.clone())
+            .with_context("path", keyfile.display().to_string())
+            .with_context("key count", keys.len().to_string())
+            .with_context("mtime", mtime_label)
+            .with_context("removed", removed.to_string())
+            .with_verdict(
+                Verdict::Remove,
+                if removed {
+                    "Authorized keys were deleted. Evidence and proof logged. \
                  In CCDC all authorized_keys are red team backdoors — they survive \
                  password changes and must be purged."
-                    .to_string()
-            } else {
-                "Authorized keys were found but deletion failed — check the log and \
+                        .to_string()
+                } else {
+                    "Authorized keys were found but deletion failed — check the log and \
                  remove manually."
-                    .to_string()
-            },
-        );
-
-        for (i, key) in keys.iter().enumerate() {
-            finding = finding.with_context(
-                Box::leak(format!("key {}", i + 1).into_boxed_str()),
-                key.clone(),
+                        .to_string()
+                },
             );
+
+            // One context row with every key; the old per-key labels leaked a
+            // heap string per key on every scan.
+            finding = finding.with_context("keys", keys.join("\n"));
+            ctx.emit(finding);
         }
-        ctx.emit(finding);
     }
 
     Ok(())
@@ -124,6 +146,15 @@ pub fn run(ctx: &DefenderContext) -> Result {
 /// `/etc/passwd` actually assigns rather than assuming `/home/<user>`.
 fn authorized_keys_path(account: &UserAccount) -> PathBuf {
     account.home.join(".ssh").join("authorized_keys")
+}
+
+/// Every key file sshd may read for `account`: `authorized_keys` and the
+/// legacy `authorized_keys2`, which stock OpenSSH still honours.
+fn authorized_keys_paths(account: &UserAccount) -> Vec<PathBuf> {
+    vec![
+        authorized_keys_path(account),
+        account.home.join(".ssh").join("authorized_keys2"),
+    ]
 }
 
 /// Summarise each key as `<type> <comment>`, dropping the key body so the

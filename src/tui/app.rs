@@ -56,7 +56,6 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("pspy", "Process spy"),
     ("network_watch", "Network snapshot"),
     ("auth_log", "Auth log brute-force analysis"),
-    ("hidden_elf", "Hidden ELF binaries"),
     ("deleted_binaries", "Deleted running binaries"),
     ("process_tree", "Process tree anomalies"),
     ("recently_modified", "Recently-modified binaries"),
@@ -76,7 +75,8 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("binary_integrity", "Binary integrity baseline"),
     ("git_hooks", "Malicious git hooks"),
     ("webserver_config", "Webserver config audit"),
-    ("apt_sources", "APT source integrity"),
+    ("php_modules", "PHP extension audit"),
+    ("apt_sources", "Package source integrity (apt/dnf)"),
     ("bind_mounts", "Bind/overlay mount detection"),
 ];
 
@@ -91,6 +91,7 @@ const BACKUP_STEPS: &[(&str, &str)] = &[
 
 /// Service restore operations: (id, display label).
 const RESTORE_SERVICES: &[(&str, &str)] = &[
+    ("ssh", "OpenSSH server"),
     ("postfix", "Postfix (SMTP)"),
     ("dovecot", "Dovecot (IMAP/POP3)"),
     ("roundcube", "Roundcube (Webmail)"),
@@ -250,12 +251,6 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     ),
     // ── Monitoring ─────────────────────────────────────────────────────────
     (
-        "hidden_elf",
-        "Hidden ELF binaries",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
         "deleted_binaries",
         "Deleted running binaries",
         false,
@@ -372,7 +367,7 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     ),
     (
         "apt_sources",
-        "APT source integrity",
+        "Package source integrity (apt/dnf)",
         false,
         ScanInterval::Frequent,
     ),
@@ -385,6 +380,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     (
         "malicious_binaries",
         "Malicious/modified binaries",
+        false,
+        ScanInterval::OnDemand,
+    ),
+    (
+        "php_modules",
+        "PHP extension audit",
         false,
         ScanInterval::OnDemand,
     ),
@@ -873,6 +874,11 @@ pub struct App {
     pub box_type: BoxType,
     pub tab: Tab,
     pub findings: Vec<Finding>,
+    /// Index into `findings` by [`Finding::identity`], so a re-scan updates
+    /// a finding instead of adding a copy.
+    finding_index: HashMap<FindingKey, usize>,
+    /// Diagnostic `ctx.log_msg` lines from scan workers, capped.
+    pub scan_log: std::collections::VecDeque<String>,
     /// Scored-service check histories (latency, uptime %, last result).
     pub services: Vec<ServiceHistory>,
     pub log_dashboard: LogDash,
@@ -895,6 +901,12 @@ pub struct App {
     pub action_feedback: Option<String>,
     /// Generated nftables config from nftbuild (not yet applied).
     pub nft_config: Option<String>,
+    /// When `x` was first pressed on a finding whose action changes the
+    /// system, and which finding; a second press within
+    /// [`NFTBUILD_CONFIRM_WINDOW`] runs it.
+    action_confirm: Option<(usize, Instant)>,
+    /// When `q` was pressed while a job was running.
+    quit_confirm_at: Option<Instant>,
     /// When `r` was first pressed on nftbuild; a second press within
     /// [`NFTBUILD_CONFIRM_WINDOW`] applies the rules.
     nftbuild_confirm_at: Option<Instant>,
@@ -902,8 +914,9 @@ pub struct App {
     pub download_status: Option<String>,
     /// Receives the result string from a background download thread.
     download_result_rx: Receiver<String>,
-    /// Receives the result from a background nftbuild thread (Ok=config, Err=message).
-    nftbuild_result_rx: Receiver<Result<String, String>>,
+    /// Receives the result from a background nftbuild thread
+    /// (Ok=(config, summary), Err=message).
+    nftbuild_result_rx: Receiver<Result<(String, String), String>>,
     /// Flat cursor in the Tools tab (binaries first, then wizards).
     pub tools_cursor: usize,
     /// Currently open TUI wizard overlay, if any.
@@ -924,8 +937,10 @@ pub struct App {
     auto_scan_done_rx: Receiver<&'static str>,
     /// Automatically restart scored services that go down.
     pub watchdog_enabled: bool,
-    /// How many times we have already restarted each service this session.
+    /// Consecutive restart attempts per service since it was last seen up.
     pub watchdog_restart_count: HashMap<&'static str, u32>,
+    /// When each service was last restarted by the watchdog.
+    watchdog_last_restart: HashMap<&'static str, Instant>,
     /// Usernames that are permitted to be logged in (not flagged in Sessions pane).
     pub authorized_users: Vec<String>,
     /// True while the "add authorized user" text-input overlay is showing.
@@ -1013,6 +1028,10 @@ pub struct App {
     pub(crate) router_active_step: Option<&'static str>,
     /// CliArgs of the currently active router background run.
     pub(crate) router_active_args: Option<crate::router::CliArgs>,
+    /// When the active router run started (fallback countdown anchor).
+    router_started_at: Option<Instant>,
+    /// When VyOS reported starting its commit-confirm timer.
+    router_commit_at: Option<Instant>,
 }
 
 /// State for tracking a pending VyOS commit-confirm rollback window.
@@ -1047,14 +1066,18 @@ impl App {
         let (router_progress_tx, router_progress_rx) = mpsc::channel::<String>();
         let (_download_result_tx_placeholder, download_result_rx) = mpsc::channel::<String>();
         let (_nftbuild_result_tx_placeholder, nftbuild_result_rx) =
-            mpsc::channel::<Result<String, String>>();
-        let scan_selected = vec![true; SCAN_MODULES.len()];
+            mpsc::channel::<Result<(String, String), String>>();
+        // Modules that change the system start unticked: one `s` must never
+        // wipe every authorized_keys file or crontab. Tick them on purpose.
+        let scan_selected = default_scan_selection();
         let authorized_users = vec!["root".to_string()];
         let sessions = poll_sessions(&authorized_users);
         Self {
             box_type,
             tab: Tab::Dashboard,
             findings: Vec::new(),
+            finding_index: HashMap::new(),
+            scan_log: std::collections::VecDeque::new(),
             services,
             log_dashboard,
             finding_tx,
@@ -1073,6 +1096,8 @@ impl App {
             action_feedback: None,
             nft_config,
             nftbuild_confirm_at: None,
+            action_confirm: None,
+            quit_confirm_at: None,
             download_status: None,
             download_result_rx,
             nftbuild_result_rx,
@@ -1087,6 +1112,7 @@ impl App {
             auto_scan_done_rx,
             watchdog_enabled: false,
             watchdog_restart_count: HashMap::new(),
+            watchdog_last_restart: HashMap::new(),
             authorized_users,
             user_input_active: false,
             user_input_buf: String::new(),
@@ -1128,6 +1154,8 @@ impl App {
             router_pending_confirm: None,
             router_active_step: None,
             router_active_args: None,
+            router_started_at: None,
+            router_commit_at: None,
         }
     }
 
@@ -1161,22 +1189,30 @@ impl App {
         self.findings.iter().filter(|f| f.module != "log").collect()
     }
 
+    /// Add a finding, or update the existing copy of it.
+    ///
+    /// Diagnostic "log" lines go to [`App::scan_log`] (capped), not the
+    /// findings list. A repeat of a known finding bumps its count and time;
+    /// if it had been resolved it is reopened, since it came back.
+    fn add_finding(&mut self, f: Finding) {
+        merge_finding(
+            &mut self.findings,
+            &mut self.finding_index,
+            &mut self.scan_log,
+            f,
+        );
+    }
+
+    /// Forget every finding (a fresh manual scan).
+    fn clear_findings(&mut self) {
+        self.findings.clear();
+        self.finding_index.clear();
+    }
+
     /// Process all pending channel messages and trigger periodic service/session polling.
     fn tick(&mut self) {
         while let Ok(f) = self.finding_rx.try_recv() {
-            let is_dup = self.findings.iter().rev().take(50).any(|existing| {
-                existing.module == f.module
-                    && existing.summary == f.summary
-                    && existing
-                        .timestamp
-                        .signed_duration_since(f.timestamp)
-                        .num_seconds()
-                        .abs()
-                        < 120
-            });
-            if !is_dup {
-                self.findings.push(f);
-            }
+            self.add_finding(f);
         }
         let display_len = self.display_findings().len();
         if display_len > 0 && self.findings_cursor >= display_len {
@@ -1203,6 +1239,11 @@ impl App {
                 f.module,
                 f.summary
             )));
+            // Findings the operator can act on (a service offered for
+            // disabling) also go to the Scan findings list, where `x` works.
+            if f.actions.iter().any(|a| a.changes_system()) {
+                self.add_finding(f);
+            }
         }
         // Drain hardening progress: empty string = done, non-empty = step label.
         while let Ok(p) = self.hardening_progress_rx.try_recv() {
@@ -1241,7 +1282,9 @@ impl App {
         }
         // Drain router progress: sentinels = done, non-empty = log line.
         while let Ok(p) = self.router_progress_rx.try_recv() {
-            if p == crate::router::ROUTER_PROGRESS_DONE_OK {
+            if p == crate::router::ROUTER_PROGRESS_COMMIT_STARTED {
+                self.router_commit_at = Some(Instant::now());
+            } else if p == crate::router::ROUTER_PROGRESS_DONE_OK {
                 self.router_running = false;
                 self.handle_router_completion(true);
             } else if p == crate::router::ROUTER_PROGRESS_DONE_ERROR {
@@ -1274,9 +1317,9 @@ impl App {
         // Pick up nftbuild result when the background thread finishes.
         if let Ok(result) = self.nftbuild_result_rx.try_recv() {
             match result {
-                Ok(config) => {
+                Ok((config, summary)) => {
                     self.nft_config = Some(config);
-                    self.action_feedback = Some("nftbuild applied — ruleset is now active".into());
+                    self.action_feedback = Some(summary);
                 }
                 Err(e) => {
                     self.action_feedback = Some(format!("nftbuild failed: {}", e));
@@ -1321,20 +1364,40 @@ impl App {
     /// Restart scored services that the latest poll found down (at most three
     /// attempts each), when the watchdog is enabled.
     fn run_watchdog(&mut self) {
-        if self.watchdog_enabled {
-            let down: Vec<crate::score_check::ServiceCheck> = self
-                .services
-                .iter()
-                .filter(|h| !h.is_up())
-                .map(|h| h.check.clone())
-                .collect();
-            for check in down {
-                let name = check.name;
-                let count = self.watchdog_restart_count.get(name).copied().unwrap_or(0);
-                if count < 3 {
+        if !self.watchdog_enabled {
+            return;
+        }
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        for h in &self.services {
+            let name = h.check.name;
+            let decision = watchdog_decision(
+                h.is_up(),
+                self.watchdog_restart_count.get(name).copied().unwrap_or(0),
+                self.watchdog_last_restart.get(name).map(|t| now - *t),
+            );
+            actions.push((name, decision, h.check.clone()));
+        }
+        for (name, decision, check) in actions {
+            match decision {
+                WatchdogDecision::Reset => {
+                    self.watchdog_restart_count.remove(name);
+                }
+                WatchdogDecision::Wait => {}
+                WatchdogDecision::GiveUp => {
+                    // Bump past the limit so this is reported once.
+                    self.watchdog_restart_count
+                        .insert(name, WATCHDOG_MAX_ATTEMPTS + 1);
+                    self.action_feedback = Some(format!(
+                        "Watchdog: {} still down after {} restarts — fix it by hand",
+                        name, WATCHDOG_MAX_ATTEMPTS
+                    ));
+                }
+                WatchdogDecision::Restart => {
                     *self.watchdog_restart_count.entry(name).or_insert(0) += 1;
-                    // `name` is a display label; restart the systemd
-                    // unit(s) that actually provide the service.
+                    self.watchdog_last_restart.insert(name, now);
+                    // `name` is a display label; restart the systemd unit(s)
+                    // that actually provide the service.
                     self.action_feedback = Some(format!(
                         "Watchdog: {} is down — restarting {}…",
                         name,
@@ -1409,7 +1472,7 @@ impl App {
         }
 
         self.scan_running = true;
-        self.findings.clear();
+        self.clear_findings();
         self.findings_cursor = 0;
         self.show_finding_detail = false;
         self.action_feedback = None;
@@ -1669,9 +1732,11 @@ impl App {
 
         self.router_active_step = Some(step_id);
         self.router_active_args = Some(args.clone());
+        self.router_started_at = Some(Instant::now());
+        self.router_commit_at = None;
 
         std::thread::spawn(move || {
-            let report = PathBuf::from("/tmp/defender-router.log");
+            let report = crate::core::log_path("router.log");
             let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
             if let Err(e) = crate::router::run(&ctx, &args) {
                 let _ = progress_tx.send(format!("ERROR: {}", e));
@@ -1698,7 +1763,14 @@ impl App {
                     .and_then(|a| a.commit_timeout)
                     .unwrap_or(crate::router::DEFAULT_COMMIT_TIMEOUT_MINUTES);
                 let duration = Duration::from_secs(u64::from(timeout_mins) * 60);
-                let deadline = Instant::now() + duration;
+                // VyOS started its timer at commit time, not when the script
+                // finished. Count from the commit line, or from the start of
+                // the run if it was not seen (shows less time, never more).
+                let anchor = self
+                    .router_commit_at
+                    .or(self.router_started_at)
+                    .unwrap_or_else(Instant::now);
+                let deadline = anchor + duration;
                 self.router_pending_confirm = Some(RouterPendingConfirm {
                     deadline,
                     modal_open: true,
@@ -1720,14 +1792,22 @@ impl App {
         let ts = now.format("%Y%m%d_%H%M%S").to_string();
 
         let path = if nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let dir = std::path::Path::new("/etc/linux-defender/reports");
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir failed: {}", e))?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("mkdir failed: {}", e))?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             dir.join(format!("ir-report-{}.txt", ts))
         } else {
             std::path::PathBuf::from(format!("ir-report-{}.txt", ts))
         };
 
-        let active: Vec<&Finding> = self.findings.iter().filter(|f| !f.resolved).collect();
+        // Every finding goes in, resolved ones included: an incident the team
+        // already cleaned up is exactly what the IR report has to describe.
+        let active: Vec<&Finding> = self.findings.iter().collect();
         let crit = active
             .iter()
             .filter(|f| f.severity == Severity::Critical)
@@ -1770,8 +1850,9 @@ impl App {
         r.push_str("  EXECUTIVE SUMMARY\n");
         r.push_str(&format!("{div2}\n\n"));
         r.push_str(&format!(
-            "  Total active findings : {}\n  Critical : {}  High : {}  Medium : {}  Info : {}\n\n",
+            "  Total findings : {} ({} resolved)\n  Critical : {}  High : {}  Medium : {}  Info : {}\n\n",
             active.len(),
+            active.iter().filter(|f| f.resolved).count(),
             crit,
             high,
             med,
@@ -1796,6 +1877,15 @@ impl App {
             for (i, f) in section.iter().enumerate() {
                 r.push_str(&format!("  [{:02}] Module  : {}\n", i + 1, f.module));
                 r.push_str(&format!("       Verdict : {}\n", f.verdict.label()));
+                r.push_str(&format!(
+                    "       Status  : {}\n       Seen    : {} time(s), last {}\n",
+                    if f.resolved { "RESOLVED" } else { "OPEN" },
+                    f.seen,
+                    f.timestamp.format("%Y-%m-%d %H:%M:%S")
+                ));
+                if !f.recommendation.is_empty() {
+                    r.push_str(&format!("       Advice  : {}\n", f.recommendation));
+                }
                 r.push_str(&format!("       Summary : {}\n", f.summary));
                 if let Some(ref p) = f.path {
                     r.push_str(&format!("       Path    : {}\n", p.display()));
@@ -1813,7 +1903,19 @@ impl App {
         r.push_str(&format!("{div}\n  END OF REPORT\n{div}\n"));
 
         let path_str = path.to_string_lossy().to_string();
-        std::fs::write(&path, r).map_err(|e| format!("write failed: {}", e))?;
+        // Evidence (hostnames, users, paths) for the IR report: owner-only.
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("write failed: {}", e))?;
+            file.write_all(r.as_bytes())
+                .map_err(|e| format!("write failed: {}", e))?;
+        }
         Ok(path_str)
     }
 }
@@ -1845,6 +1947,82 @@ pub fn run() -> anyhow::Result<()> {
     terminal.show_cursor().ok();
 
     result
+}
+
+/// Restarts in a row the watchdog makes before leaving a service to a human.
+const WATCHDOG_MAX_ATTEMPTS: u32 = 3;
+/// Minimum gap between two restarts of the same service, so a slow start
+/// (Splunk takes a minute) is not hit again before it finishes.
+const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// What the watchdog should do about one service on this poll.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogDecision {
+    /// Up: forget earlier attempts, so a later outage gets fresh retries.
+    Reset,
+    /// Down: restart now.
+    Restart,
+    /// Down, but restarted too recently (or already gave up quietly).
+    Wait,
+    /// Down and out of attempts.
+    GiveUp,
+}
+
+/// Decide the watchdog action for one service.
+fn watchdog_decision(up: bool, attempts: u32, since_last: Option<Duration>) -> WatchdogDecision {
+    if up {
+        return WatchdogDecision::Reset;
+    }
+    if since_last.is_some_and(|d| d < WATCHDOG_COOLDOWN) {
+        return WatchdogDecision::Wait;
+    }
+    if attempts >= WATCHDOG_MAX_ATTEMPTS {
+        return if attempts == WATCHDOG_MAX_ATTEMPTS {
+            WatchdogDecision::GiveUp
+        } else {
+            WatchdogDecision::Wait
+        };
+    }
+    WatchdogDecision::Restart
+}
+
+/// Identity of a finding, see [`Finding::identity`].
+type FindingKey = (&'static str, String, Option<PathBuf>);
+
+/// Merge `f` into `findings`. See [`App::add_finding`] for the rules.
+fn merge_finding(
+    findings: &mut Vec<Finding>,
+    index: &mut HashMap<FindingKey, usize>,
+    scan_log: &mut std::collections::VecDeque<String>,
+    f: Finding,
+) {
+    const SCAN_LOG_CAP: usize = 2000;
+    if f.module == "log" {
+        if scan_log.len() >= SCAN_LOG_CAP {
+            scan_log.pop_front();
+        }
+        scan_log.push_back(f.summary);
+        return;
+    }
+    let key = f.identity();
+    if let Some(&i) = index.get(&key)
+        && let Some(existing) = findings.get_mut(i)
+    {
+        existing.seen = existing.seen.saturating_add(1);
+        existing.timestamp = f.timestamp;
+        existing.resolved = false;
+        return;
+    }
+    index.insert(key, findings.len());
+    findings.push(f);
+}
+
+/// Initial Scan tab selection: every read-only module, no remediating ones.
+fn default_scan_selection() -> Vec<bool> {
+    SCAN_MODULES
+        .iter()
+        .map(|(id, ..)| !REMEDIATING_MODULES.contains(id))
+        .collect()
 }
 
 /// Scan modules that modify the system when they find something. They must
@@ -1883,14 +2061,24 @@ fn run_scan_module(id: &'static str, is_anti_persistence: bool, ctx: &DefenderCo
             crate::monitoring::run_module(id, ctx)
         }
     }));
-    if outcome.is_err() {
-        ctx.emit(Finding::new(
+    match outcome {
+        Err(_) => ctx.emit(Finding::new(
             Severity::Medium,
             "scan",
             format!("Module {} crashed while scanning and was skipped", id),
             "The module panicked on its input. Its results for this run are incomplete; \
              treat that as suspicious and inspect the data it reads by hand.",
-        ));
+        )),
+        // A module that could not run (not root, a tool missing) produced no
+        // findings. Silence would read as "clean".
+        Ok(Err(e)) => ctx.emit(Finding::new(
+            Severity::Medium,
+            "scan",
+            format!("Module {} did not run: {}", id, e),
+            "No results from this module this run. Fix the cause (run as root, install \
+             the missing tool) and rescan; until then treat this area as unchecked.",
+        )),
+        Ok(Ok(())) => {}
     }
 }
 
@@ -2108,7 +2296,26 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
             }
 
             match key.code {
-                KeyCode::Char('q') => break,
+                KeyCode::Char('q') => {
+                    // Quitting does not stop worker threads cleanly; a restore
+                    // or hardening step cut off halfway can leave a scored
+                    // service broken. Ask for a second q.
+                    let busy = app.restore_running
+                        || app.hardening_running
+                        || app.router_running
+                        || app.backups_running;
+                    let confirmed = app
+                        .quit_confirm_at
+                        .is_some_and(|t| t.elapsed() <= NFTBUILD_CONFIRM_WINDOW);
+                    if !busy || confirmed {
+                        break;
+                    }
+                    app.quit_confirm_at = Some(Instant::now());
+                    app.action_feedback = Some(format!(
+                        "A restore/hardening/backup/router job is still running — press q again within {}s to quit anyway",
+                        NFTBUILD_CONFIRM_WINDOW.as_secs()
+                    ));
+                }
                 KeyCode::Char(d @ '1'..='9') => {
                     if let Some(tab) = Tab::from_digit(d, app.box_type) {
                         app.tab = tab;
@@ -2235,7 +2442,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 KeyCode::Enter => {
                     if app.tab == Tab::Scan
                         && app.scan_focus == ScanFocus::Findings
-                        && !app.findings.is_empty()
+                        && !app.display_findings().is_empty()
                     {
                         app.show_finding_detail = !app.show_finding_detail;
                         app.action_feedback = None;
@@ -2296,27 +2503,46 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     if app.tab == Tab::Scan && app.show_finding_detail {
                         let cursor = app.findings_cursor;
                         // Resolve cursor against display_findings (log findings excluded)
-                        if let Some(action) = app
+                        let action = app
                             .display_findings()
                             .get(cursor)
                             .and_then(|f| f.actions.first())
-                            .cloned()
-                        {
-                            match execute_action(&action) {
-                                Ok(msg) => {
-                                    app.action_feedback = Some(format!("Done: {}", msg));
-                                    // Find and mark the same finding resolved in the full list
-                                    if let Some(f) = app
-                                        .findings
-                                        .iter_mut()
-                                        .filter(|f| f.module != "log")
-                                        .nth(cursor)
-                                    {
-                                        f.resolved = true;
-                                    }
+                            .cloned();
+                        match action {
+                            None => {}
+                            // Nothing to run: show what to do, never mark it resolved.
+                            Some(crate::core::Action::Manual(desc)) => {
+                                app.action_feedback = Some(format!("Do by hand: {}", desc));
+                            }
+                            Some(action) => {
+                                let confirmed = app.action_confirm.is_some_and(|(i, t)| {
+                                    i == cursor && t.elapsed() <= NFTBUILD_CONFIRM_WINDOW
+                                });
+                                if !confirmed {
+                                    app.action_confirm = Some((cursor, Instant::now()));
+                                    app.action_feedback = Some(format!(
+                                        "{} — press x again within {}s to confirm",
+                                        action.description(),
+                                        NFTBUILD_CONFIRM_WINDOW.as_secs()
+                                    ));
+                                    continue;
                                 }
-                                Err(e) => {
-                                    app.action_feedback = Some(format!("Failed: {}", e));
+                                app.action_confirm = None;
+                                match execute_action(&action) {
+                                    Ok(msg) => {
+                                        app.action_feedback = Some(format!("Done: {}", msg));
+                                        if let Some(f) = app
+                                            .findings
+                                            .iter_mut()
+                                            .filter(|f| f.module != "log")
+                                            .nth(cursor)
+                                        {
+                                            f.resolved = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        app.action_feedback = Some(format!("Failed: {}", e));
+                                    }
                                 }
                             }
                         }
@@ -2400,19 +2626,27 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 KeyCode::Char('d') => {
                     if app.tab == Tab::Tools {
                         use crate::tui::tools_view::SelectedTool;
-                        if let SelectedTool::Binary(_) = SelectedTool::from_cursor(app.tools_cursor)
+                        if let SelectedTool::Binary(i) = SelectedTool::from_cursor(app.tools_cursor)
+                            && let Some(tool) = crate::tools::catalog::ALL_TOOLS.get(i)
                         {
-                            use crate::tools::catalog::NFTBUILD;
-                            app.download_status = Some("nftbuild: downloading…".into());
-                            let tool = NFTBUILD.clone();
+                            // Download the tool under the cursor, not always nftbuild.
+                            let tool = (*tool).clone();
+                            app.download_status = Some(format!("{}: downloading…", tool.name));
                             let (dl_tx, dl_rx) = mpsc::channel::<String>();
                             app.download_result_rx = dl_rx;
                             std::thread::spawn(move || {
                                 let msg = match crate::tools::downloader::download(&tool) {
-                                    Ok(result) => {
-                                        format!("nftbuild: downloaded to {}", result.path.display())
-                                    }
-                                    Err(e) => format!("nftbuild: download failed — {}", e),
+                                    Ok(result) => format!(
+                                        "{}: downloaded to {}{}",
+                                        tool.name,
+                                        result.path.display(),
+                                        if result.hash_new {
+                                            " (first download: hash recorded, not verified)"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    Err(e) => format!("{}: download failed — {}", tool.name, e),
                                 };
                                 let _ = dl_tx.send(msg);
                             });
@@ -2423,6 +2657,18 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     if app.tab == Tab::Tools {
                         use crate::tui::tools_view::SelectedTool;
                         match SelectedTool::from_cursor(app.tools_cursor) {
+                            // Only nftbuild has a run action; the others are
+                            // run from a shell.
+                            SelectedTool::Binary(i)
+                                if crate::tools::catalog::ALL_TOOLS
+                                    .get(i)
+                                    .is_some_and(|t| t.name != "nftbuild") =>
+                            {
+                                app.action_feedback = Some(format!(
+                                    "Run {} from a terminal; only nftbuild is applied from here",
+                                    crate::tools::catalog::ALL_TOOLS[i].name
+                                ));
+                            }
                             SelectedTool::Binary(_) => {
                                 // nftbuild applies rules immediately and can cut
                                 // scored services off: require a second press.
@@ -2443,15 +2689,45 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 // Run nftbuild in background — avoids blocking the TUI event loop
                                 let box_type = app.box_type;
                                 let opts = crate::tools::nftbuild::RunOptions::default();
-                                let (nft_tx, nft_rx) = mpsc::channel::<Result<String, String>>();
+                                let checks: Vec<crate::score_check::ServiceCheck> =
+                                    app.services.iter().map(|h| h.check.clone()).collect();
+                                let (nft_tx, nft_rx) =
+                                    mpsc::channel::<Result<(String, String), String>>();
                                 app.nftbuild_result_rx = nft_rx;
-                                app.action_feedback = Some("nftbuild: running…".into());
+                                app.action_feedback = Some(
+                                    "nftbuild: applying, then re-checking scored services (~15s)…"
+                                        .into(),
+                                );
                                 std::thread::spawn(move || {
-                                    let result = match crate::tools::nftbuild::run(box_type, &opts)
-                                    {
-                                        Ok(r) => Ok(r.config),
-                                        Err(e) => Err(e.to_string()),
-                                    };
+                                    let result = crate::tools::nftbuild::apply_with_rollback(
+                                        box_type, &opts, &checks,
+                                    )
+                                    .map(|o| {
+                                        let summary = if o.rolled_back {
+                                            format!(
+                                                "nftbuild ROLLED BACK: {} went down after apply; previous ruleset restored",
+                                                o.regressions.join(", ")
+                                            )
+                                        } else if !o.regressions.is_empty() {
+                                            format!(
+                                                "nftbuild applied but {} went down and rollback FAILED — check nft by hand",
+                                                o.regressions.join(", ")
+                                            )
+                                        } else {
+                                            let kept: Vec<String> = o
+                                                .dependencies
+                                                .iter()
+                                                .map(|d| format!("{}:{}", d.addr, d.port))
+                                                .collect();
+                                            format!(
+                                                "nftbuild applied; kept open: {}; all scored checks still up (list idle peers in {})",
+                                                if kept.is_empty() { "none".to_string() } else { kept.join(", ") },
+                                                crate::tools::nftbuild::DEPENDENCIES_FILE
+                                            )
+                                        };
+                                        (o.config, summary)
+                                    })
+                                    .map_err(|e| e.to_string());
                                     let _ = nft_tx.send(result);
                                 });
                             }
@@ -2466,6 +2742,10 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     }
                 }
                 KeyCode::PageUp | KeyCode::Char('[') => match app.tab {
+                    Tab::Monitor => {
+                        let max = app.monitor_log.len().saturating_sub(1);
+                        app.monitor_log_scroll = (app.monitor_log_scroll + 5).min(max);
+                    }
                     Tab::Router => {
                         let max = app.router_log.len().saturating_sub(1);
                         app.router_log_scroll = (app.router_log_scroll + 5).min(max);
@@ -2485,6 +2765,9 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     _ => {}
                 },
                 KeyCode::PageDown | KeyCode::Char(']') => match app.tab {
+                    Tab::Monitor => {
+                        app.monitor_log_scroll = app.monitor_log_scroll.saturating_sub(5);
+                    }
                     Tab::Router => {
                         app.router_log_scroll = app.router_log_scroll.saturating_sub(5);
                     }
@@ -2882,6 +3165,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 right.extend(kb("↑↓", "select", key_color));
                 right.extend(kb("Enter", "run module", key_color));
             }
+            right.extend(kb("PgUp/PgDn", "scroll", key_color));
         }
         Tab::Tools => {
             right.extend(kb("↑↓", "navigate", key_color));
@@ -2944,7 +3228,14 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // Left: module checklist
     let modules_focused = app.scan_focus == ScanFocus::Modules && !app.show_finding_detail;
     let title = if app.scan_running {
-        format!(" Scan — {} ", app.scan_progress)
+        match app.scan_log.back() {
+            Some(last) => format!(
+                " Scan — {} — {} ",
+                app.scan_progress,
+                crate::core::truncate_chars(last, 40)
+            ),
+            None => format!(" Scan — {} ", app.scan_progress),
+        }
     } else if app.auto_scan_enabled {
         " Scan Modules [AUTO ●30s ◑5m] ".to_string()
     } else {
@@ -2983,8 +3274,17 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::DarkGray)
             };
+            // `!` marks modules that quarantine, rewrite or stop things.
+            let remediates = if REMEDIATING_MODULES.contains(id) {
+                "! "
+            } else {
+                "  "
+            };
             ListItem::new(Line::from(Span::styled(
-                format!("{} {}{}{}", checkbox, label, interval_tag, running_tag),
+                format!(
+                    "{} {}{}{}{}",
+                    checkbox, remediates, label, interval_tag, running_tag
+                ),
                 line_style,
             )))
         })
@@ -3077,7 +3377,14 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
                         format!("{:<7}", finding.verdict.label()),
                         base_style.fg(finding.verdict.color()),
                     ),
-                    Span::styled(format!(" {}{}", resolved_mark, finding.summary), base_style),
+                    Span::styled(
+                        if finding.seen > 1 {
+                            format!(" {}{} ×{}", resolved_mark, finding.summary, finding.seen)
+                        } else {
+                            format!(" {}{}", resolved_mark, finding.summary)
+                        },
+                        base_style,
+                    ),
                 ]);
                 ListItem::new(line)
             })
@@ -4438,6 +4745,53 @@ mod tests {
 #[cfg(test)]
 mod auto_scan_tests {
     use super::*;
+
+    #[test]
+    fn repeated_findings_merge_and_log_lines_stay_out() {
+        let mut findings = Vec::new();
+        let mut index = HashMap::new();
+        let mut log = std::collections::VecDeque::new();
+        let f = || Finding::new(Severity::High, "cron", "bad job", "");
+        merge_finding(&mut findings, &mut index, &mut log, f());
+        findings[0].resolved = true;
+        // Five minutes later the auto-scan reports it again.
+        merge_finding(&mut findings, &mut index, &mut log, f());
+        merge_finding(
+            &mut findings,
+            &mut index,
+            &mut log,
+            Finding::new(Severity::Info, "log", "[+] Running", ""),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].seen, 2);
+        assert!(
+            !findings[0].resolved,
+            "a finding that came back is reopened"
+        );
+        assert_eq!(log.len(), 1);
+    }
+
+    #[test]
+    fn watchdog_resets_after_recovery_and_respects_cooldown() {
+        let long = Some(Duration::from_secs(600));
+        assert_eq!(watchdog_decision(false, 0, None), WatchdogDecision::Restart);
+        assert_eq!(
+            watchdog_decision(false, 1, Some(Duration::from_secs(5))),
+            WatchdogDecision::Wait
+        );
+        assert_eq!(watchdog_decision(false, 2, long), WatchdogDecision::Restart);
+        assert_eq!(watchdog_decision(false, 3, long), WatchdogDecision::GiveUp);
+        assert_eq!(watchdog_decision(false, 4, long), WatchdogDecision::Wait);
+        assert_eq!(watchdog_decision(true, 4, long), WatchdogDecision::Reset);
+    }
+
+    #[test]
+    fn remediating_modules_start_unticked() {
+        let sel = default_scan_selection();
+        for (i, (id, ..)) in SCAN_MODULES.iter().enumerate() {
+            assert_eq!(sel[i], !REMEDIATING_MODULES.contains(id), "{id}");
+        }
+    }
 
     #[test]
     fn remediating_modules_are_never_auto_scanned() {

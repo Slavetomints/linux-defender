@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 
@@ -24,31 +23,27 @@ const SCAN_DIRS: &[&str] = &[
     "/usr/bin",
     "/usr/sbin",
     "/usr/lib",
+    "/usr/lib64",
+    "/usr/libexec",
+    "/lib64",
     "/usr/local/bin",
     "/usr/local/sbin",
 ];
 
 // ── SHA-256 helper ────────────────────────────────────────────────────────────
 
-/// Compute a SHA-256 hex digest of a file using the system `sha256sum` binary.
-/// Returns `None` on I/O error or if sha256sum is unavailable.
+/// SHA-256 of a file, computed in-process. Spawning `sha256sum` per file
+/// was slow (tens of thousands of processes) and trusted a binary an
+/// attacker can replace.
 fn sha256_file(path: &Path) -> Option<String> {
-    let out = Command::new("sha256sum").arg(path).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    // Output format: "<hash>  <path>\n"
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
+    crate::backups::hash::hash_file(path).ok()
 }
 
 /// Compute a SHA-256 hex digest of a byte slice via `sha256sum` on stdin.
 #[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     use std::io::Write;
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
     let mut child = Command::new("sha256sum")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -93,17 +88,25 @@ fn collect_executables(dir: &Path) -> Vec<PathBuf> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_symlink() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
-        if path.is_dir() {
-            // Recurse one level (usr/lib has subdirs).
+        if meta.is_dir() {
             out.extend(collect_executables(&path));
-        } else if let Ok(meta) = path.metadata()
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111 != 0)
-        {
-            out.push(path);
+        } else if meta.is_file() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            // Executables, plus shared objects (PAM modules, libc) which are
+            // not executable but are just as good a hiding place.
+            let shared = name.ends_with(".so") || name.contains(".so.");
+            if meta.permissions().mode() & 0o111 != 0 || shared {
+                out.push(path);
+            }
         }
     }
     out
@@ -112,9 +115,17 @@ fn collect_executables(dir: &Path) -> Vec<PathBuf> {
 /// Hash all executables across all SCAN_DIRS.
 fn scan_all() -> HashMap<String, String> {
     let mut map = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     for dir in SCAN_DIRS {
         let dir_path = Path::new(dir);
-        if !dir_path.exists() {
+        // /bin and /usr/bin are one directory on merged-/usr systems.
+        if !dir_path.exists()
+            || !seen.insert(
+                dir_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| dir_path.to_path_buf()),
+            )
+        {
             continue;
         }
         for path in collect_executables(dir_path) {
@@ -197,6 +208,33 @@ pub fn run(ctx: &DefenderContext) -> Result {
     // Detect deleted and modified binaries (entries in baseline).
     for (path, baseline_hash) in &baseline {
         let p = Path::new(path);
+        // A binary swapped for a symlink (to /tmp/x) is neither missing nor
+        // re-hashed by the scan, which skips symlinks: report it directly.
+        if let Ok(m) = std::fs::symlink_metadata(p)
+            && m.file_type().is_symlink()
+        {
+            let target = std::fs::read_link(p)
+                .map(|t| t.display().to_string())
+                .unwrap_or_default();
+            ctx.emit(
+                Finding::new(
+                    Severity::Critical,
+                    "binary_integrity",
+                    format!(
+                        "system binary REPLACED by a symlink: {} -> {}",
+                        path, target
+                    ),
+                    format!("baseline: regular file\nnow: symlink to {}", target),
+                )
+                .with_path(PathBuf::from(path))
+                .with_verdict(
+                    Verdict::Investigate,
+                    "A recorded binary is now a symlink. Check where it points and restore the \
+                     package that owns it.",
+                ),
+            );
+            continue;
+        }
         if !p.exists() {
             ctx.emit(
                 Finding::new(

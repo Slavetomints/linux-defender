@@ -89,7 +89,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |
 | `--ld-so-conf` | read-only | Loader search directories a non-root user can write to, and unpackaged `ld.so.conf.d` files |
 | `--login-hooks` | read-only | ssh `rc` files, unpackaged `update-motd.d` scripts (run as root), loader variables in `environment.d` / `~/.ssh/environment`, dangerous lines in fish and X session files |
-| `--python-startup` | read-only | Unpackaged `.pth` files that run code, and `sitecustomize` / `usercustomize` modules |
+| `--python-startup` | read-only | Unpackaged `.pth` files that run code, and `sitecustomize` / `usercustomize` modules, in system site dirs and in virtualenvs under `/opt`, `/srv` and `/var/www`; pip-installed files are checked against their RECORD hash |
 | `--rc-local` | prompts | Reports boot commands in `rc.local`, offers to blank them |
 | `--xdg-autostart` | prompts | Lists autostart `.desktop` entries, offers to remove flagged ones |
 | `--immutable` | prompts | Detects immutable/append-only flags on sensitive files |
@@ -140,7 +140,7 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--attacker-tools` | Attacker tools in temp dirs, hidden executables, double-extension files |
 | `--c2-detection` | C2 implants and beacons: memfd execution, deleted-temp exe, C2 ports, Go implants |
 | `--rootkit-cross-check` | Cross-checks `/proc` PID list and listening ports against `ps`/`ss` |
-| `--hidden-pids` | Live PIDs (`kill(pid, 0)`) missing from the `/proc` listing, which `ps` cannot see either |
+| `--hidden-pids` | Live PIDs (`kill(pid, 0)`, then `getpgid` / `getsid` in case `kill` is hooked) missing from the `/proc` listing, which `ps` cannot see either |
 | `--keyloggers` | Processes traced by a `ptrace` tracer other than this tool, and running keystroke/terminal recorders |
 | `--proc-maps` | Anonymous `rwxp` mappings in `/proc/*/maps` (shellcode injection) |
 | `--binary-integrity` | SHA-256 hashes of system binaries against a stored baseline |

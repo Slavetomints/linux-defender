@@ -9,11 +9,18 @@
 //! Two things are reported:
 //!
 //! 1. A search directory that a non-root user can write to, or that lives
-//!    under a world-writable tree such as `/tmp` or `/home`. Anyone who can
+//!    under a world-writable tree such as `/tmp` or `/home`, or one with a
+//!    parent directory a non-root user owns or can write to (they can swap
+//!    the directory out, or create it when it is missing). Anyone who can
 //!    write there can inject a library into root processes.
 //! 2. A config file that no package owns, or that changed since its package
 //!    installed it (a directory appended to `libc.conf`). Admins do add their own (CUDA,
 //!    vendor SDKs), so this is a prompt to look, not proof of compromise.
+//!
+//! Config files are found the way `ldconfig` finds them: `ld.so.conf`, then
+//! every `include` line followed (globs expanded, relative paths taken from
+//! the including file's directory), so an include pointing outside
+//! `ld.so.conf.d` is read too. The stock drop-in directory is always read.
 //!
 //! This is read-only: a wrong edit to the loader path breaks every
 //! dynamically linked program on the box, including the shell used to fix it.
@@ -39,6 +46,10 @@ pub enum DirRisk {
     NotRootOwned(u32),
     /// The directory is group- or world-writable.
     Writable(u32),
+    /// A parent directory is owned by a non-root user, or writable by
+    /// others (without the sticky bit, or with it while the directory is
+    /// missing and anyone may create it).
+    Parent(String, u32, u32),
 }
 
 impl DirRisk {
@@ -48,6 +59,10 @@ impl DirRisk {
             DirRisk::UntrustedTree => "lies under a world-writable directory".to_string(),
             DirRisk::NotRootOwned(uid) => format!("owned by uid {uid}, not root"),
             DirRisk::Writable(mode) => format!("group/world-writable (mode {:o})", mode & 0o7777),
+            DirRisk::Parent(path, uid, mode) => format!(
+                "parent {path} is owned by uid {uid} with mode {:o}",
+                mode & 0o7777
+            ),
         }
     }
 }
@@ -71,7 +86,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
         let dirs = search_dirs(&contents);
 
         for dir in &dirs {
-            let risks = dir_risks(dir, std::fs::metadata(dir).ok().as_ref());
+            let meta = std::fs::metadata(dir).ok();
+            let mut risks = dir_risks(dir, meta.as_ref());
+            risks.extend(parent_risks(dir, meta.is_some(), |p| {
+                std::fs::metadata(p).ok().map(|m| (m.uid(), m.mode()))
+            }));
             if !risks.is_empty() {
                 flagged += 1;
                 report_risky_dir(ctx, file, dir, &risks);
@@ -92,22 +111,102 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// `ld.so.conf` plus every `*.conf` in `ld.so.conf.d`, sorted.
+/// How many files `include` lines may pull in before following stops.
+const MAX_INCLUDED: usize = 256;
+
+/// `ld.so.conf`, every file its `include` lines reach (transitively, each
+/// once), and every `*.conf` in `ld.so.conf.d`.
 fn config_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut queue = Vec::new();
     if Path::new(LD_SO_CONF).is_file() {
-        files.push(PathBuf::from(LD_SO_CONF));
+        queue.push(PathBuf::from(LD_SO_CONF));
     }
-    let mut dropins: Vec<PathBuf> = std::fs::read_dir(LD_SO_CONF_D)
+    let mut dropins = glob_files(&format!("{LD_SO_CONF_D}/*.conf"));
+    dropins.reverse();
+    queue.extend(dropins);
+    queue.reverse();
+    while let Some(file) = queue.pop() {
+        if files.contains(&file) || files.len() >= MAX_INCLUDED {
+            continue;
+        }
+        let text = read_text_file(&file).unwrap_or_default();
+        let base = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        files.push(file);
+        for pattern in include_patterns(&text) {
+            let pattern = if pattern.starts_with('/') {
+                pattern
+            } else {
+                base.join(&pattern).display().to_string()
+            };
+            let mut found = glob_files(&pattern);
+            found.reverse();
+            queue.extend(found);
+        }
+    }
+    files
+}
+
+/// The patterns named by `include` lines.
+pub fn include_patterns(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .filter_map(effective_line)
+        .filter_map(|l| l.strip_prefix("include"))
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .flat_map(str::split_whitespace)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Regular files matching `pattern`, sorted. Wildcards (`*`, `?`) are
+/// honoured in the last path component only, which is all `ld.so.conf`
+/// uses in practice.
+fn glob_files(pattern: &str) -> Vec<PathBuf> {
+    let path = Path::new(pattern);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| wildcard_match(name, &e.file_name().to_string_lossy()))
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "conf") && p.is_file())
+        .filter(|p| p.is_file())
         .collect();
-    dropins.sort();
-    files.extend(dropins);
-    files
+    found.sort();
+    found
+}
+
+/// Whether `name` matches a shell wildcard `pattern` of `*` and `?`.
+pub fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 /// Library search directories named in one loader config file.
@@ -142,6 +241,34 @@ pub fn dir_risks(dir: &str, meta: Option<&std::fs::Metadata>) -> Vec<DirRisk> {
         if meta.mode() & 0o022 != 0 {
             risks.push(DirRisk::Writable(meta.mode()));
         }
+    }
+    risks
+}
+
+/// Risks from the parents of `dir`. `exists` says whether `dir` itself
+/// exists; `owner_mode` gives (uid, mode) of a path. A parent owned by a
+/// non-root user, or writable by others without the sticky bit, lets them
+/// swap the directory out. A sticky world-writable parent only matters
+/// while `dir` (or the part of it below that parent) is missing, since
+/// then anyone may create it.
+pub fn parent_risks(
+    dir: &str,
+    exists: bool,
+    owner_mode: impl Fn(&Path) -> Option<(u32, u32)>,
+) -> Vec<DirRisk> {
+    let mut missing_below = !exists;
+    let mut risks = Vec::new();
+    for parent in Path::new(dir).ancestors().skip(1) {
+        let Some((uid, mode)) = owner_mode(parent) else {
+            missing_below = true;
+            continue;
+        };
+        let writable = mode & 0o022 != 0;
+        let sticky = mode & 0o1000 != 0;
+        if uid != 0 || (writable && (!sticky || missing_below)) {
+            risks.push(DirRisk::Parent(parent.display().to_string(), uid, mode));
+        }
+        missing_below = false;
     }
     risks
 }
@@ -256,6 +383,38 @@ mod tests {
     fn a_system_dir_path_alone_is_not_risky() {
         assert!(dir_risks("/usr/local/lib", None).is_empty());
         assert!(dir_risks("/usr/lib/x86_64-linux-gnu", None).is_empty());
+    }
+
+    #[test]
+    fn includes_are_read_and_globs_match() {
+        let top =
+            "include /etc/ld.so.conf.d/*.conf\ninclude  extra/*.conf more.conf\n# include /x\n";
+        assert_eq!(
+            include_patterns(top),
+            vec!["/etc/ld.so.conf.d/*.conf", "extra/*.conf", "more.conf"]
+        );
+        assert!(wildcard_match("*.conf", "libc.conf"));
+        assert!(wildcard_match("x86_64-*.conf", "x86_64-linux-gnu.conf"));
+        assert!(!wildcard_match("*.conf", "libc.conf.dpkg-old"));
+        assert!(wildcard_match("a?c", "abc") && !wildcard_match("a?c", "ac"));
+    }
+
+    #[test]
+    fn writable_parents_are_risky() {
+        let meta = |p: &Path| match p.to_str()? {
+            "/" | "/opt" => Some((0, 0o40755)),
+            "/opt/vendor" => Some((1000, 0o40755)),
+            "/srv" => Some((0, 0o41777)),
+            _ => None,
+        };
+        let risks = parent_risks("/opt/vendor/lib", true, meta);
+        assert_eq!(
+            risks,
+            vec![DirRisk::Parent("/opt/vendor".into(), 1000, 0o40755)]
+        );
+        assert!(parent_risks("/srv/lib", true, |p| meta(p).or(Some((0, 0o40755)))).is_empty());
+        assert_eq!(parent_risks("/srv/lib", false, meta).len(), 1);
+        assert!(parent_risks("/opt/lib", false, meta).is_empty());
     }
 
     #[test]

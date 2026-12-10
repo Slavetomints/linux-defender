@@ -19,6 +19,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::core::pkg::{PkgManager, detect_package_manager, is_package_owned};
 use crate::core::{Action, DefenderContext, Finding, Result, Severity};

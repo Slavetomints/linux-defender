@@ -65,6 +65,68 @@ pub struct Proc {
     pub uid: u32,
     /// Command line, arguments joined by spaces.
     pub cmdline: String,
+    /// Start time in clock ticks since boot (field 22 of `stat`). With the
+    /// pid it names one process for good: a recycled pid starts later.
+    pub starttime: Option<u64>,
+}
+
+impl Proc {
+    /// `SIGKILL` this process, provided its pid still names it.
+    ///
+    /// The snapshot may be minutes old by the time the operator answers a
+    /// prompt, and a pid freed meanwhile can be handed to anything. A pidfd
+    /// is opened first, which pins whatever process holds the pid now; its
+    /// start time is then compared with the snapshot's and the signal goes
+    /// through the pidfd, so the process checked is the process signalled.
+    /// Kernels before 5.3 have no pidfd: there the start time is checked
+    /// and `kill(2)` sent straight after, which narrows the race to
+    /// microseconds instead of closing it.
+    pub fn kill(&self) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let expected = self
+            .starttime
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "start time unknown, not killing"))?;
+        let same = || match read_text_file(Path::new(&format!("/proc/{}/stat", self.pid)))
+            .and_then(|s| parse_stat(&s))
+        {
+            Some(now) if now.starttime == Some(expected) => Ok(()),
+            Some(_) => Err(Error::other("pid reused by another process")),
+            None => Err(Error::from_raw_os_error(libc::ESRCH)),
+        };
+        let pid = self.pid as libc::pid_t;
+        // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+        if fd < 0 {
+            let err = Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(err);
+            }
+            same()?;
+            // SAFETY: plain kill(2); fails with ESRCH if the process is gone.
+            return match unsafe { libc::kill(pid, libc::SIGKILL) } {
+                0 => Ok(()),
+                _ => Err(Error::last_os_error()),
+            };
+        }
+        // SAFETY: fd was just returned by pidfd_open and is owned here alone.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        same()?;
+        // SAFETY: fd is a valid pidfd; a null siginfo means a plain kill.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
 }
 
 /// What makes a process part of someone else's session.
@@ -232,7 +294,8 @@ pub fn parse_stat(stat: &str) -> Option<Proc> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let pid = stat[..open].trim().parse().ok()?;
-    // After the name: state ppid pgrp session tty_nr ...
+    // After the name: state ppid pgrp session tty_nr ..., so field N of
+    // proc(5) is f[N - 3].
     let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
     if f.len() < 5 {
         return None;
@@ -245,6 +308,7 @@ pub fn parse_stat(stat: &str) -> Option<Proc> {
         comm: stat[open + 1..close].to_string(),
         uid: 0,
         cmdline: String::new(),
+        starttime: f.get(19).and_then(|s| s.parse().ok()),
     })
 }
 
@@ -324,13 +388,14 @@ pub fn classify(p: &Proc, own_ttys: &HashSet<u32>) -> Option<Kind> {
 fn kill(ctx: &DefenderContext, session: &Session) -> bool {
     let mut all = true;
     for p in &session.procs {
-        // SAFETY: plain kill(2) on a pid read from /proc moments ago. If it
-        // exited meanwhile the call fails with ESRCH and nothing happens.
-        let ok = unsafe { libc::kill(p.pid as i32, libc::SIGKILL) } == 0;
-        all &= ok;
+        let outcome = p.kill();
+        all &= outcome.is_ok();
         let msg = format!(
             "{} session {} pid {} ({}, uid {}): {}",
-            if ok { "Killed" } else { "FAILED to kill" },
+            match &outcome {
+                Ok(()) => "Killed".to_string(),
+                Err(e) => format!("FAILED to kill ({e})"),
+            },
             session.sid,
             p.pid,
             p.comm,
@@ -399,6 +464,7 @@ mod tests {
             comm: comm.to_string(),
             uid,
             cmdline: cmd.to_string(),
+            starttime: None,
         }
     }
 
@@ -416,6 +482,26 @@ mod tests {
         assert_eq!(p.ppid, 1);
         assert_eq!(p.sid, 4242);
         assert_eq!(p.tty, 34819);
+        assert_eq!(p.starttime, None, "too short to hold field 22");
+    }
+
+    #[test]
+    fn starttime_is_field_22() {
+        // A real stat line: starttime is 8123456.
+        let stat = "777 (sshd) S 1 777 777 0 -1 4194560 2000 0 3 0 1 2 0 0 20 0 1 0 \
+                    8123456 18000000 2000 18446744073709551615 1 1 0 0 0 0 0 4096 81926";
+        assert_eq!(parse_stat(stat).unwrap().starttime, Some(8_123_456));
+    }
+
+    #[test]
+    fn a_proc_with_a_changed_start_time_is_not_killed() {
+        // Our own pid, but a start time it never had: the kill must refuse
+        // rather than signal (and end) the test runner.
+        let mut me = read_proc(std::process::id()).unwrap();
+        me.starttime = me.starttime.map(|t| t + 1);
+        assert!(me.kill().is_err());
+        me.starttime = None;
+        assert!(me.kill().is_err());
     }
 
     #[test]

@@ -12,7 +12,10 @@
 //!   `/dev/shm`, `/home` or `/run/user`, and not packaged.
 //!
 //! A deleted binary a package owns just means an upgrade replaced it; the
-//! process only needs a restart and is reported as such. This run's own
+//! process only needs a restart and is reported as such. runc's own memfd
+//! re-exec on container hosts is skipped (see [`is_runc_clone`]). Each kill
+//! re-checks the process's start time first, since the pid may have been
+//! reused while the prompt waited. This run's own
 //! tree, session and ancestors, and running package tools, are never
 //! touched. Each kill needs an explicit yes; without root or a terminal
 //! (the TUI) the processes are reported.
@@ -65,6 +68,19 @@ pub fn classify(exe: &str) -> Option<(Origin, &str)> {
     deleted.then_some((Origin::Deleted, path))
 }
 
+/// Whether a memfd process is runc re-executing itself from a sealed copy
+/// (its CVE-2019-5736 fix), which every container start on a Docker or
+/// containerd host does. The memfd name alone is attacker-chosen, so the
+/// process must also call itself runc (`runc` or `runc:[2:INIT]`) and its
+/// parent must be runc, a containerd shim or podman's conmon.
+pub fn is_runc_clone(exe: &str, comm: &str, parent: Option<&str>) -> bool {
+    exe.starts_with("/memfd:runc_cloned:")
+        && comm.starts_with("runc")
+        && parent.is_some_and(|c| {
+            c.starts_with("runc") || c.starts_with("containerd-shim") || c == "conmon"
+        })
+}
+
 /// Offer to kill each process no package explains.
 pub fn run(ctx: &DefenderContext) -> Result {
     let procs = snapshot();
@@ -87,6 +103,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
         let Some((origin, path)) = classify(&exe) else {
             continue;
         };
+        let parent = procs
+            .iter()
+            .find(|q| q.pid == p.ppid)
+            .map(|q| q.comm.as_str());
+        if origin == Origin::Memfd && is_runc_clone(&exe, &p.comm, parent) {
+            ctx.debug(&format!("pid {} is runc's memfd re-exec, skipped", p.pid));
+            continue;
+        }
         // memfd has no path. An unknown package manager counts as owning a
         // deleted binary (crate convention), but never a writable-dir one:
         // no package installs there.
@@ -112,9 +136,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 p.uid,
                 p.cmdline
             ))?;
-        // SAFETY: kill(2) on a pid read from /proc moments ago; if it exited
-        // meanwhile the call fails with ESRCH.
-        if approved && unsafe { libc::kill(p.pid as i32, libc::SIGKILL) } == 0 {
+        let outcome = approved.then(|| p.kill());
+        if let Some(Err(e)) = &outcome {
+            ctx.log_msg(&format!("[!] Did not kill pid {}: {e}", p.pid));
+        }
+        if matches!(outcome, Some(Ok(()))) {
             killed += 1;
             let msg = format!(
                 "Killed {} pid {} ({exe}): {}",
@@ -200,5 +226,16 @@ mod tests {
         );
         assert_eq!(classify("/usr/bin/bash"), None);
         assert_eq!(classify("/tmpfoo/x"), None, "prefix needs the slash");
+    }
+
+    #[test]
+    fn runc_reexec_is_allowed_only_under_a_container_runtime() {
+        let exe = "/memfd:runc_cloned:/proc/self/exe (deleted)";
+        assert!(is_runc_clone(exe, "runc:[2:INIT]", Some("containerd-shim")));
+        assert!(is_runc_clone(exe, "runc", Some("runc")));
+        assert!(!is_runc_clone(exe, "runc", Some("bash")), "wrong parent");
+        assert!(!is_runc_clone(exe, "kworker", Some("runc")), "wrong comm");
+        assert!(!is_runc_clone(exe, "runc", None));
+        assert!(!is_runc_clone("/memfd:x (deleted)", "runc", Some("runc")));
     }
 }

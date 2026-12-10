@@ -83,13 +83,13 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--systemd-timers` | prompts | Scans systemd timer units for suspicious intervals or malicious `ExecStart` |
 | `--users` | prompts | Reviews every account in `/etc/passwd`, `userdel`s ones you flag |
 | `--ssh-keys` | prompts | Finds `authorized_keys` per account, removes on confirmation |
-| `--apt-hooks` | prompts | Unpackaged apt hooks (`Pre-Invoke`, `Post-Invoke`, `DPkg::Tools::Options`), offers to quarantine; reports unpackaged signing keys |
+| `--apt-hooks` | prompts | Unpackaged or modified apt hooks (`Pre-Invoke`, `Post-Invoke`, `DPkg::Tools::Options`), offers to quarantine; reports unpackaged or modified signing keys |
 | `--at-jobs` | prompts | Reviews `atq` jobs, `atrm`s flagged ones |
 | `--webshells` | prompts | Scores files under `/var/www/html` against webshell primitives |
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |
-| `--ld-so-conf` | read-only | Loader search directories a non-root user can write to, and unpackaged `ld.so.conf.d` files |
-| `--login-hooks` | read-only | ssh `rc` files, unpackaged `update-motd.d` scripts (run as root), loader variables in `environment.d` / `~/.ssh/environment`, dangerous lines in fish and X session files |
-| `--python-startup` | read-only | Unpackaged `.pth` files that run code, and `sitecustomize` / `usercustomize` modules, in system site dirs and in virtualenvs under `/opt`, `/srv` and `/var/www`; pip-installed files are checked against their RECORD hash |
+| `--ld-so-conf` | read-only | Loader search directories a non-root user can write to, and unpackaged or modified `ld.so.conf` files |
+| `--login-hooks` | read-only | ssh `rc` files, unpackaged or modified `update-motd.d` scripts (run as root), loader variables in `environment.d` / `~/.ssh/environment`, dangerous lines in fish and X session files |
+| `--python-startup` | read-only | Unpackaged or modified `.pth` files that run code, and `sitecustomize` / `usercustomize` modules, in system site dirs and in virtualenvs under `/opt`, `/srv` and `/var/www`; pip-installed files are checked against their RECORD hash, and a RECORD only clears a file when root owns it and no one else can write to it |
 | `--rc-local` | prompts | Reports boot commands in `rc.local`, offers to blank them |
 | `--xdg-autostart` | prompts | Lists autostart `.desktop` entries, offers to remove flagged ones |
 | `--immutable` | prompts | Detects immutable/append-only flags on sensitive files |
@@ -98,12 +98,12 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--shell-aliases` | read-only | Detects malicious shell aliases in global and per-user dotfiles |
 | `--polkit` | read-only | Audits polkit rules and pkla files for unconditional privilege grants |
 | `--pam` | read-only | Finds PAM directives shaped like an auth backdoor |
-| `--pam-modules` | read-only | Unpackaged files in PAM module directories, modules `pam.d` names that are missing, locally diverted modules, `pam_tty_audit` |
+| `--pam-modules` | read-only | Unpackaged or modified files in PAM module directories (a trojaned `pam_unix.so` keeps its owner), modules `pam.d` names that are missing, locally diverted modules, `pam_tty_audit` |
 | `--startup-scripts` | read-only | Scans system and per-user shell dotfiles for dangerous lines |
 | `--udev` | read-only | Finds admin-managed udev rules that execute a program |
 | `--logrotate` | read-only | Finds logrotate script blocks (run as root on a timer) |
 | `--grub` | read-only | Checks kernel parameters and `/etc/grub.d` scripts |
-| `--kernel-modules` | read-only | Loaded modules with no file on disk or no owning package, modules hidden from `lsmod`, kernel taint flags, eBPF program count, plus boot-load config |
+| `--kernel-modules` | read-only | Loaded modules with no file on disk, no owning package or a checksum that no longer matches it, modules hidden from `lsmod`, kernel taint flags, eBPF program count, plus boot-load config |
 | `--initramfs` | read-only | Custom initramfs hooks, and images newer than their kernel |
 | `--capabilities` | read-only | Files carrying dangerous Linux capabilities (slow: sweeps `/`) |
 | `--suid` | read-only | Lists SUID binaries (slow: sweeps `/`) |
@@ -164,20 +164,20 @@ Applies hardening in one shot. Steps that require root say so and exit cleanly i
 | `--configs` | no | Hardens `sshd_config`, writes `/etc/sysctl.d/zz-defender-hardening.conf` (34 kernel and network keys, read back after applying; IP forwarding is reported, not changed) and disables core dumps, locks cron to root only |
 | `--package-integrity` | yes | Verifies login, privilege, core-tool and boot packages with `dpkg --verify`/`rpm -V` (conffiles excluded), flags packages whose `md5sums` were deleted, and asks before reinstalling the failing ones, then verifies again |
 | `--verify-signed-packages` | no | Downloads the installed version of each critical package through apt's signed chain and compares every shipped file byte for byte with the disk, catching a binary whose local checksums were rewritten too. dpkg only; needs the mirror |
-| `--change-passwords` | yes | Changes root's and the invoking user's passwords: checks for keystroke capture first, reads each password twice from the terminal with echo off and feeds it to `chpasswd` on stdin, never argv or the log. CLI only |
+| `--change-passwords` | yes | Changes root's and the invoking user's passwords: sessions run first if `--kill-sessions` is also given; checks for keystroke capture (ancestor tracers and recorders included), the PAM `password` stack and `chpasswd` itself first, runs `/usr/sbin/chpasswd` by absolute path, reads each password twice from the terminal with echo off and feeds it to `chpasswd` on stdin, never argv or the log. CLI only |
 | `--purge-schedulers` | yes | Archives every cron line, `at` job body, timer and lingering user to `~root/scheduled_jobs_archive/<timestamp>/` (0700), then, each on its own yes, stops and masks cron/at/anacron, masks timers outside a keep list (logrotate, tmpfiles, fstrim, certbot) and deletes the job files. Nothing changes if the archive fails |
 | `--reset-shell-profiles` | yes | For root and regular accounts, replaces `.bashrc`/`.profile`/`.bash_logout` that differ from `/etc/skel` and removes `.bash_profile`, `.bash_login`, `.bash_aliases`, `.inputrc` and `.pam_environment`, quarantining the originals; never copies a skel file dpkg reports modified. Also offers to reduce `/etc/environment` to its `PATH` line. Asks per account |
-| `--purge-remote-tools` | yes | Purges installed telnet, rsh, inetd, TFTP/FTP, netcat, socat, tmate, VNC, xrdp, Cockpit, Webmin, Samba, NFS, SNMP, OpenVPN, TeamViewer and AnyDesk packages, one yes each; refused if `apt-get -s` shows it would also remove a scored package. dpkg only |
-| `--remove-snap` | yes | Removes every snap, purges snapd, then holds and pins it; refused while a scored service runs as a snap. dpkg only |
+| `--purge-remote-tools` | yes | Purges installed telnet, rsh, inetd, TFTP/FTP, netcat, socat, tmate, VNC, xrdp, Cockpit, Webmin, Samba, NFS, SNMP, OpenVPN, TeamViewer and AnyDesk packages, one yes each. A package that ships a scored or currently running service is reported, not offered, and a purge is refused if `apt-get -s` shows it would also remove a scored package. dpkg only |
+| `--remove-snap` | yes | Removes every snap, purges snapd, then holds and pins it; refused while a scored service runs as a snap, or when `apt-get -s purge snapd` would also remove a scored package. dpkg only |
 | `--security-upgrade` | yes | Installs pending `-security` updates for kernel, OpenSSH, OpenSSL, sudo, polkit, libc, systemd, PAM and the mail/web stacks with `--only-upgrade`, and lists the rest. dpkg only |
 | `--block-lpe-modules` | yes | Blocks kernel modules with known local privilege escalations (`algif_aead`, `esp4`/`esp6`, `rxrpc`, `rds`, `act_pedit`, `ah6`, `tun`, `pppoe`, `ksmbd`, `sctp`) and nested KVM through `/run/modprobe.d` until reboot, verified with `modprobe -n -v`; leaves VPN and PPP modules alone on a router box. Asks before blocking and before each unload |
-| `--stop-memory-only` | yes | Finds processes whose executable is a memfd, deleted, or an unpackaged file under `/tmp`, `/var/tmp`, `/dev/shm`, `/home` or `/run/user`, and asks before killing each; a packaged binary replaced by an upgrade is only reported for restart, and runc's own memfd re-exec on container hosts is skipped |
+| `--stop-memory-only` | yes | Finds processes whose executable is a memfd, deleted, or an unpackaged file under `/tmp`, `/var/tmp`, `/dev/shm`, `/home` or `/run/user`, and asks before killing each, saving `/proc/<pid>/exe`, `maps`, `cmdline` and `environ` to the quarantine first. A deleted packaged binary is only reported for restart when a new file is back at its path and its package changed after the process started; runc's memfd re-exec is reported at Info when its parent is the packaged, unmodified container runtime |
 | `--clean-temp` | yes | Quarantines the contents of `/tmp`, `/var/tmp`, `/dev/shm`, `/var/crash` and `/root/.cache`, one yes per directory, keeping open or mapped files, Unix sockets, service sandboxes and session sockets |
 | `--mounts` | yes | Remounts `/tmp`, `/var/tmp` and `/dev/shm` `noexec,nosuid,nodev` and `/proc` `hidepid=2`, then adds fstab lines for the ones fstab does not define; asks before each change, and the TUI only reports |
-| `--kill-sessions` | yes | Finds other login sessions in `/proc` (terminals, ttyless sshd sessions, user tmux/screen servers, outbound `ssh` tunnels) and asks before killing each; the TUI only reports them |
+| `--kill-sessions` | yes | Finds other login sessions in `/proc` (terminals, ttyless `sshd`/`sshd-session` sessions, user tmux/screen servers, outbound `ssh` tunnels including root's) and asks before killing each, showing its tty, start time and ssh source address; the TUI only reports them |
 | `--install-tools` | — | Downloads the team's `nftbuild` firewall script |
 
-`--kill-sessions` and `--stop-memory-only` check each process's start time again before killing it, since its pid may have been reused while the prompt waited. Steps that run apt wait up to two minutes for the dpkg lock (unattended-upgrades often holds it after first boot) instead of failing at once.
+`--kill-sessions` and `--stop-memory-only` check each process's start time again before killing it, since its pid may have been reused while the prompt waited. Both exempt running package tools only when their executable is the packaged, unmodified binary, never by process name. Steps that run apt wait up to two minutes for the dpkg lock (unattended-upgrades often holds it after first boot) instead of failing at once.
 
 ### `backups`
 

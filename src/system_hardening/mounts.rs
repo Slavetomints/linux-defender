@@ -9,16 +9,29 @@
 //! Each change is applied only on an explicit yes:
 //!
 //! 1. **Live remount** of each directory missing an option. A directory that
-//!    is not a mountpoint is first bind-mounted onto itself.
-//! 2. **fstab lines** for `/dev/shm`, `/tmp` and `/proc` where fstab defines
-//!    none, so the options survive a reboot. `/tmp` becomes a tmpfs then,
-//!    emptied at every boot. `/var/tmp` gets no line: it must keep its files
-//!    across reboots.
+//!    is not a mountpoint is first bind-mounted onto itself. The prompt lists
+//!    the processes running code mapped from that directory right now: they
+//!    keep running, but cannot be started again from there, and they are
+//!    worth a look on their own.
+//! 2. **`hidepid=2,gid=proc`** on `/proc`. Members of the `proc` group (made
+//!    if missing, with `polkitd` added) still see every process, so polkit
+//!    keeps authorising.
+//! 3. **fstab lines** for `/dev/shm`, `/tmp`, `/var/tmp` and `/proc` where
+//!    fstab defines none, so the options survive a reboot. `/tmp` becomes a
+//!    tmpfs then, emptied at every boot; `/var/tmp` is bind-mounted onto
+//!    itself, so it keeps its files. fstab is replaced atomically (a temp
+//!    file renamed over it), never left half written.
+//!
+//! Once `/tmp` is `noexec`, debconf's `apt-extracttemplates` can no longer
+//! run package config scripts from it, so apt is pointed at a root-only
+//! directory instead (`APT::ExtractTemplates::TempDir`).
 //!
 //! Without a terminal to prompt on (the TUI), or without root, the gaps are
 //! reported with the commands to close them.
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use crate::core::scan::read_text_file;
@@ -38,6 +51,16 @@ const MOUNTS: &str = "/proc/self/mounts";
 const FSTAB: &str = "/etc/fstab";
 /// Copy of fstab taken before it is first changed.
 const FSTAB_BACKUP: &str = "/etc/fstab.defender-bak";
+/// Where the new fstab is written before it is renamed over the old one.
+const FSTAB_NEW: &str = "/etc/fstab.defender-new";
+/// Group whose members still see every process under `hidepid=2`.
+const PROC_GROUP: &str = "proc";
+/// Service accounts that need to see other users' processes.
+const PROC_GROUP_MEMBERS: &[&str] = &["polkitd"];
+/// apt drop-in that moves debconf's template extraction off `/tmp`.
+const EXTRACT_CONF: &str = "/etc/apt/apt.conf.d/50linux-defender-extracttemplates";
+/// The root-only directory it points at.
+const EXTRACT_DIR: &str = "/var/cache/apt/defender-templates";
 
 /// Report and, interactively, close mount-option gaps.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -59,10 +82,19 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
         gaps += 1;
         let commands = remount_commands(dir, opts.is_some());
+        let running = exec_mappings(dir);
+        let running_note = if running.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n    Running code from {dir} now (keeps running, cannot restart):\n      {}\n   ",
+                running.join("\n      ")
+            )
+        };
         let approved = can_change
             && prompt_yes(&format!(
                 "[?] Remount {dir} with {} now? Programs that run code from {dir} \
-                 will fail. (y/N)",
+                 will fail.{running_note} (y/N)",
                 missing.join(",")
             ))?;
         if !(approved && apply(ctx, &commands) && verify_tmp(dir)) {
@@ -73,26 +105,45 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let mounts = read_text_file(Path::new(MOUNTS)).unwrap_or_default();
     if !mount_options(&mounts, "/proc").is_some_and(|o| hides_pids(&o)) {
         gaps += 1;
-        let command = vec!["mount", "-o", "remount,hidepid=2", "/proc"];
         let approved = can_change
-            && prompt_yes(
+            && prompt_yes(&format!(
                 "[?] Remount /proc with hidepid=2 now? Other users stop seeing \
-                 each other's processes; some desktop and monitoring tools may \
+                 each other's processes; members of group {PROC_GROUP} (made if \
+                 missing, {} added) still do. Some desktop and monitoring tools may \
                  misbehave. (y/N)",
-            )?;
-        if !(approved && apply(ctx, std::slice::from_ref(&command)) && verify_proc()) {
+                PROC_GROUP_MEMBERS.join(", ")
+            ))?;
+        let applied = approved && {
+            ensure_proc_group(ctx);
+            let opts = format!("remount,{}", proc_options(group_gid(PROC_GROUP)));
+            apply(ctx, &[vec!["mount", "-o", &opts, "/proc"]]) && verify_proc()
+        };
+        if !applied {
             report_proc(ctx);
         }
     }
 
+    if tmp_is_noexec() && !Path::new(EXTRACT_CONF).exists() {
+        gaps += 1;
+        let approved = can_change
+            && prompt_yes(&format!(
+                "[?] /tmp is noexec, which breaks debconf's package config scripts. \
+                 Point apt at {EXTRACT_DIR} instead? (y/N)"
+            ))?;
+        if !(approved && write_extract_conf(ctx)) {
+            report_extract(ctx);
+        }
+    }
+
     let fstab = read_text_file(Path::new(FSTAB)).unwrap_or_default();
-    let lines = fstab_additions(&fstab);
+    let lines = fstab_additions(&fstab, &proc_options(group_gid(PROC_GROUP)));
     if !lines.is_empty() {
         gaps += 1;
         let approved = can_change
             && prompt_yes(&format!(
                 "[?] Append to {FSTAB} so this survives a reboot?\n    {}\n    \
-                 /tmp becomes a tmpfs, emptied at each boot. (y/N)",
+                 /tmp becomes a tmpfs, emptied at each boot; /var/tmp keeps its \
+                 files. (y/N)",
                 lines.join("\n    ")
             ))?;
         if !(approved && append_fstab(ctx, &fstab, &lines)) {
@@ -130,6 +181,116 @@ pub fn missing_options(opts: &[String]) -> Vec<&'static str> {
 pub fn hides_pids(opts: &[String]) -> bool {
     opts.iter()
         .any(|o| o == "hidepid=2" || o == "hidepid=invisible")
+}
+
+/// `/proc` mount options: `hidepid=2`, plus `gid=` when the exempt group
+/// exists.
+pub fn proc_options(gid: Option<u32>) -> String {
+    match gid {
+        Some(gid) => format!("{HIDEPID},gid={gid}"),
+        None => HIDEPID.to_string(),
+    }
+}
+
+/// The gid of `name` in `/etc/group`.
+fn group_gid(name: &str) -> Option<u32> {
+    let groups = read_text_file(Path::new("/etc/group"))?;
+    gid_in(&groups, name)
+}
+
+/// The gid of `name` in `/etc/group` text.
+pub fn gid_in(groups: &str, name: &str) -> Option<u32> {
+    groups.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == name).then_some(())?;
+        f.nth(1)?.parse().ok()
+    })
+}
+
+/// Make [`PROC_GROUP`] if missing and add the [`PROC_GROUP_MEMBERS`] that
+/// exist on this box.
+fn ensure_proc_group(ctx: &DefenderContext) {
+    if group_gid(PROC_GROUP).is_none() {
+        ctx.run_remediation(&["groupadd", "--system", PROC_GROUP]);
+    }
+    let passwd = read_text_file(Path::new("/etc/passwd")).unwrap_or_default();
+    for user in PROC_GROUP_MEMBERS {
+        if passwd.lines().any(|l| l.split(':').next() == Some(user)) {
+            ctx.run_remediation(&["usermod", "-aG", PROC_GROUP, user]);
+        }
+    }
+}
+
+/// Whether `/tmp` is mounted `noexec` now.
+fn tmp_is_noexec() -> bool {
+    let mounts = read_text_file(Path::new(MOUNTS)).unwrap_or_default();
+    mount_options(&mounts, "/tmp").is_some_and(|o| o.iter().any(|x| x == "noexec"))
+}
+
+/// Create [`EXTRACT_DIR`] (root only) and point apt's template extraction
+/// at it.
+fn write_extract_conf(ctx: &DefenderContext) -> bool {
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(EXTRACT_DIR);
+    let result = made.and_then(|()| {
+        std::fs::write(
+            EXTRACT_CONF,
+            format!(
+                "// linux-defender: /tmp is noexec, so debconf extracts here.\n\
+                 APT::ExtractTemplates::TempDir \"{EXTRACT_DIR}\";\n"
+            ),
+        )
+    });
+    match result {
+        Ok(()) => {
+            ctx.log_msg(&format!("[+] Wrote {EXTRACT_CONF}"));
+            true
+        }
+        Err(e) => {
+            ctx.log_msg(&format!("[!] Could not write {EXTRACT_CONF}: {e}"));
+            false
+        }
+    }
+}
+
+/// Processes running code mapped from under `dir`: `pid (comm) path`.
+fn exec_mappings(dir: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let Ok(maps) = std::fs::read_to_string(entry.path().join("maps")) else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        for path in exec_paths_under(&maps, dir) {
+            found.push(format!("{pid} ({}) {path}", comm.trim()));
+        }
+    }
+    found
+}
+
+/// Distinct files under `dir` mapped executable in `/proc/<pid>/maps` text.
+pub fn exec_paths_under(maps: &str, dir: &str) -> Vec<String> {
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    let mut paths: Vec<String> = maps
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let perms = f.nth(1)?;
+            let path = f.nth(3)?;
+            (perms.contains('x') && path.starts_with(&prefix)).then(|| path.to_string())
+        })
+        .collect();
+    paths.dedup();
+    paths
 }
 
 /// Commands that give `dir` [`TMP_OPTIONS`]. A directory that is not a
@@ -194,20 +355,27 @@ fn fstab_mountpoints(fstab: &str) -> HashSet<&str> {
         .collect()
 }
 
-/// fstab lines to add for mountpoints it does not define yet. Existing
-/// entries are never rewritten: their device or filesystem may matter.
-pub fn fstab_additions(fstab: &str) -> Vec<&'static str> {
+/// fstab lines to add for mountpoints it does not define yet, with
+/// `proc_opts` for `/proc`. Existing entries are never rewritten: their
+/// device or filesystem may matter. `/var/tmp` is a bind mount onto itself
+/// (util-linux applies the flags to a bind since 2.27), so it keeps its
+/// files across reboots.
+pub fn fstab_additions(fstab: &str, proc_opts: &str) -> Vec<String> {
     let defined = fstab_mountpoints(fstab);
     [
         (
             "/dev/shm",
-            "tmpfs /dev/shm tmpfs defaults,noexec,nosuid,nodev 0 0",
+            "tmpfs /dev/shm tmpfs defaults,noexec,nosuid,nodev 0 0".to_string(),
         ),
         (
             "/tmp",
-            "tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev,mode=1777 0 0",
+            "tmpfs /tmp tmpfs defaults,noexec,nosuid,nodev,mode=1777 0 0".to_string(),
         ),
-        ("/proc", "proc /proc proc defaults,hidepid=2 0 0"),
+        (
+            "/var/tmp",
+            "/var/tmp /var/tmp none bind,noexec,nosuid,nodev 0 0".to_string(),
+        ),
+        ("/proc", format!("proc /proc proc defaults,{proc_opts} 0 0")),
     ]
     .into_iter()
     .filter(|(mp, _)| !defined.contains(mp))
@@ -215,8 +383,10 @@ pub fn fstab_additions(fstab: &str) -> Vec<&'static str> {
     .collect()
 }
 
-/// Back up fstab once, then append `lines` under a marker comment.
-fn append_fstab(ctx: &DefenderContext, fstab: &str, lines: &[&str]) -> bool {
+/// Back up fstab once, then append `lines` under a marker comment. The new
+/// fstab is written to a fresh file, synced, and renamed over the old one,
+/// so a crash leaves either the old table or the new one.
+fn append_fstab(ctx: &DefenderContext, fstab: &str, lines: &[String]) -> bool {
     ctx.log_evidence_file(Path::new(FSTAB));
     if !Path::new(FSTAB_BACKUP).exists()
         && let Err(e) = std::fs::copy(FSTAB, FSTAB_BACKUP)
@@ -235,7 +405,7 @@ fn append_fstab(ctx: &DefenderContext, fstab: &str, lines: &[&str]) -> bool {
         "{fstab}{sep}# linux-defender mount hardening\n{}\n",
         lines.join("\n")
     );
-    match std::fs::write(FSTAB, new) {
+    match write_atomically(FSTAB_NEW, FSTAB, &new) {
         Ok(()) => {
             let msg = format!(
                 "Appended {} line(s) to {FSTAB} (backup at {FSTAB_BACKUP})",
@@ -250,6 +420,40 @@ fn append_fstab(ctx: &DefenderContext, fstab: &str, lines: &[&str]) -> bool {
             false
         }
     }
+}
+
+/// Write `text` to `tmp` (created fresh, mode 0644, never through a link),
+/// sync it, and rename it over `dest`.
+fn write_atomically(tmp: &str, dest: &str, text: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(tmp, dest)
+}
+
+/// Emit a finding for a noexec `/tmp` with debconf still extracting there.
+fn report_extract(ctx: &DefenderContext) {
+    ctx.emit(
+        Finding::new(
+            Severity::Info,
+            "mounts",
+            "debconf still extracts package scripts to a noexec /tmp",
+            format!("missing: {EXTRACT_CONF}"),
+        )
+        .with_verdict(
+            Verdict::Investigate,
+            "Package installs that ask debconf questions fail their config step \
+             while /tmp is noexec. Point apt's template extraction elsewhere.",
+        )
+        .with_action(Action::Manual(format!(
+            "install -d -m 700 {EXTRACT_DIR} && echo 'APT::ExtractTemplates::TempDir \"{EXTRACT_DIR}\";' > {EXTRACT_CONF}"
+        ))),
+    );
 }
 
 /// Render commands as one shell line.
@@ -295,16 +499,18 @@ fn report_proc(ctx: &DefenderContext) {
         .with_verdict(
             Verdict::Investigate,
             "Any account can see every command line root runs, passwords passed \
-             as arguments included. Remount /proc with hidepid=2.",
+             as arguments included. Remount /proc with hidepid=2, with a gid= \
+             group for services such as polkit that must see every process.",
         )
-        .with_action(Action::Manual(
-            "mount -o remount,hidepid=2 /proc".to_string(),
-        )),
+        .with_action(Action::Manual(format!(
+            "groupadd -f --system {PROC_GROUP} && usermod -aG {PROC_GROUP} polkitd ; \
+             mount -o remount,hidepid=2,gid=$(getent group {PROC_GROUP} | cut -d: -f3) /proc"
+        ))),
     );
 }
 
 /// Emit a finding for fstab lines not added.
-fn report_fstab(ctx: &DefenderContext, lines: &[&str]) {
+fn report_fstab(ctx: &DefenderContext, lines: &[String]) {
     ctx.emit(
         Finding::new(
             Severity::Info,
@@ -383,18 +589,42 @@ UUID=abc / ext4 defaults 0 1
 # tmpfs /tmp tmpfs defaults 0 0
 tmpfs /dev/shm tmpfs defaults 0 0
 ";
-        let add = fstab_additions(fstab);
-        assert_eq!(add.len(), 2);
+        let add = fstab_additions(fstab, &proc_options(Some(998)));
+        assert_eq!(add.len(), 3);
         assert!(
             add[0].starts_with("tmpfs /tmp "),
             "a commented line does not count"
         );
-        assert!(add[1].contains("hidepid=2"));
+        assert!(add[1].starts_with("/var/tmp /var/tmp none bind,noexec"));
+        assert!(add[2].contains("hidepid=2,gid=998"));
         assert!(
             fstab_additions(
-                "proc /proc proc defaults 0 0\ntmpfs /tmp tmpfs x 0 0\nnone /dev/shm tmpfs x 0 0\n"
+                "proc /proc proc defaults 0 0\ntmpfs /tmp tmpfs x 0 0\n\
+                 none /dev/shm tmpfs x 0 0\n/var/tmp /var/tmp none bind 0 0\n",
+                HIDEPID
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn proc_group_gid_is_read_and_used() {
+        let groups = "root:x:0:\nproc:x:998:polkitd\nprocmail:x:30:\n";
+        assert_eq!(gid_in(groups, "proc"), Some(998));
+        assert_eq!(gid_in(groups, "nope"), None);
+        assert_eq!(proc_options(None), "hidepid=2");
+        assert_eq!(proc_options(Some(998)), "hidepid=2,gid=998");
+    }
+
+    #[test]
+    fn executable_mappings_under_a_dir_are_found() {
+        let maps = "\
+55d0-55d1 r-xp 00000000 08:01 1234 /tmp/.x/miner
+55d1-55d2 r--p 00001000 08:01 1234 /tmp/.x/miner
+7f00-7f01 r-xp 00000000 08:01 99 /usr/lib/x86_64-linux-gnu/libc.so.6
+7f01-7f02 r-xp 00000000 08:01 77 /tmpfoo/not-under
+7f02-7f03 rw-p 00000000 00:00 0
+";
+        assert_eq!(exec_paths_under(maps, "/tmp"), vec!["/tmp/.x/miner"]);
     }
 }

@@ -102,6 +102,27 @@ Each tab lives in its own module under `src/tui/views/`. `app.rs` keeps only the
 list, global keys, the active modal and the message bar. Tabs return an `Action`
 (start job, open modal, notify, confirm) instead of mutating `App` fields directly.
 
+**As built (step 4).** The views live in `src/tui/app/views/`, one module per tab,
+plus `modals.rs` for the dialogs that take keys first and draw on top. The trait is
+smaller than sketched:
+
+```rust
+trait View: Sync {
+    fn handle_key(&self, app: &mut App, key: KeyCode);
+    fn render(&self, f: &mut Frame, area: Rect, app: &mut App);
+}
+```
+
+Tab state stays in `App`, and views mutate it directly instead of returning an
+`Action`. Jobs, the notice bar and the confirm gate are shared across tabs, so moving
+state into each view would only have added plumbing. `tick` stays on `App` because
+the jobs and pollers it drains are not owned by any one tab. Hardening, Monitor,
+Backups and Service Restore are a single `JobTabView` configured four ways. Router
+and those four tabs all keep their cursor, output and job in one `JobTab`, which
+caps the output at 5000 lines and gives every output pane the same scroll keys and
+line colors. Adding a tab takes a module, an impl of `View` and one arm in
+`views::view`.
+
 ### 6. Performance
 
 - **Event-driven loop.** Keys, job events, log lines and a slow timer share one
@@ -112,6 +133,17 @@ list, global keys, the active modal and the message bar. Tabs return an `Action`
 - **Pollers off the main thread** (extends the existing `poll_rx` pattern).
 
 Measure before and after; don't assume.
+
+**As built (step 4).** There is no single channel. `tick()` reports whether anything
+changed: findings, log lines, job events, poll results or an expired router
+deadline. The loop redraws only on a change, a key, a resize or a 1 s heartbeat (for
+the clock and the commit-confirm countdown). Input is still polled every 100 ms, so
+an idle TUI ticks 10 times a second and draws once a second instead of 10 times.
+While a wizard is open the loop draws every tick, because wizards update from their
+own threads. `tick` no longer builds the `display_findings` Vec just to count it.
+Collapsing the job and tail channels into one event channel would let the loop block
+instead of polling, but it needs `JobSlot` and `LogPane` to share a sender. That is
+left for later: what is left of the idle cost is ten `try_recv` sweeps a second.
 
 ### 7. Testability
 
@@ -127,5 +159,6 @@ Each step ships on its own and fixes real findings along the way.
 1. `sanitize()` and the log ingestion layer.
 2. Job runner; migrate Router first, then the other tabs one at a time.
 3. Shared widgets and `Confirm`; swap them in on every tab.
-4. Split tabs into modules behind `View`; single event channel and redraw on change.
+4. Split tabs into modules behind `View`; redraw on change. (Done; see the
+   "as built" notes in sections 5 and 6.)
 5. Remaining logic findings (4, 7, 8) with tests.

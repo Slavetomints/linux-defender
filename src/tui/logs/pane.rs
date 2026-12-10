@@ -91,11 +91,14 @@ impl LogPane {
         }
     }
 
-    pub fn drain(&mut self) {
+    /// Move new lines from the tail into the pane. Returns true if any arrived.
+    pub fn drain(&mut self) -> bool {
         if self.paused {
-            return;
+            return false;
         }
+        let mut changed = false;
         while let Ok(raw) = self.rx.try_recv() {
+            changed = true;
             if !self.source.filters.is_empty() {
                 let lower = raw.to_lowercase();
                 if !self
@@ -118,6 +121,7 @@ impl LogPane {
             }
             self.scroll = self.scroll.min(self.lines.len());
         }
+        changed
     }
 
     /// One line back in time.

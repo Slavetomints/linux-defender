@@ -117,7 +117,8 @@ pub struct CliArgs {
     #[arg(long)]
     pub hidden_pids: bool,
 
-    /// Find ptrace tracers attached to other processes and running keystroke recorders
+    /// Find ptrace tracers attached to other processes, running keystroke recorders, and
+    /// unexpected readers of /dev/input devices
     #[arg(long)]
     pub keyloggers: bool,
 

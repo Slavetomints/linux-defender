@@ -113,7 +113,8 @@ pub struct CliArgs {
     /// Check initramfs for injected scripts
     #[arg(long)]
     pub initramfs: bool,
-    /// Find unpackaged apt hooks (Pre-Invoke, Post-Invoke, ...) and signing keys
+    /// Find unpackaged or modified apt hooks (Pre-Invoke, Post-Invoke, Dir::Bin, #include ...),
+    /// signing keys, and apt.conf options or inline keys that bypass signature checks
     #[arg(long)]
     pub apt_hooks: bool,
     /// Review pending at(1) jobs

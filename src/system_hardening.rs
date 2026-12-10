@@ -59,7 +59,8 @@ pub struct CliArgs {
     #[arg(long)]
     pub purge_schedulers: bool,
 
-    /// Reset account shell startup files to /etc/skel and /etc/environment to PATH, asking first
+    /// Reset account shell startup files to their packaged defaults (skel, or base-files for root)
+    /// and /etc/environment to a root-only PATH, asking first
     #[arg(long)]
     pub reset_shell_profiles: bool,
 
@@ -87,7 +88,8 @@ pub struct CliArgs {
     #[arg(long)]
     pub block_lpe_modules: bool,
 
-    /// Mount /tmp, /var/tmp and /dev/shm noexec,nosuid,nodev and /proc hidepid=2, asking first
+    /// Mount /tmp, /var/tmp and /dev/shm noexec,nosuid,nodev and /proc hidepid=2,gid=proc, keep
+    /// debconf working and persist it in fstab, asking first
     #[arg(long)]
     pub mounts: bool,
 

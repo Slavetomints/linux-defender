@@ -124,9 +124,14 @@ pub fn prompt_yes(question: &str) -> Result<bool> {
 ///
 /// Uses `/dev/tty` rather than stdin so nothing redirected can supply or
 /// capture the answer. Returns `None` when there is no terminal or on EOF.
-/// Echo is restored before returning.
+///
+/// The terminal is put in non-canonical mode with echo and signal keys off,
+/// and the line is edited here (see [`HiddenLine`]). With signal keys on, a
+/// Ctrl-C would kill the process before echo came back, leaving the shell
+/// blind. Instead ^C restores the terminal first and then raises `SIGINT`,
+/// so the process ends exactly as it would have.
 pub fn prompt_hidden(prompt: &str) -> Option<String> {
-    use std::io::BufRead;
+    use std::io::Read;
     use std::os::fd::AsRawFd;
 
     let mut tty = fs::OpenOptions::new()
@@ -142,20 +147,67 @@ pub fn prompt_hidden(prompt: &str) -> Option<String> {
     let have = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
     if have {
         let mut quiet = old;
-        quiet.c_lflag &= !libc::ECHO;
+        quiet.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        quiet.c_cc[libc::VMIN] = 1;
+        quiet.c_cc[libc::VTIME] = 0;
         // SAFETY: fd is the open tty; quiet is a valid termios copy.
         unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
     }
-    let mut line = String::new();
-    let read = io::BufReader::new(&tty).read_line(&mut line);
+    // Unbuffered on purpose: a buffer would swallow keys typed after Enter,
+    // which belong to whatever reads the terminal next.
+    #[allow(clippy::unbuffered_bytes)]
+    let bytes = (&tty).bytes().map_while(|b| b.ok());
+    let outcome = read_hidden_line(bytes, old.c_cc[libc::VERASE]);
     if have {
         // SAFETY: restores the attributes read above on the same fd.
         unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
     }
     let _ = writeln!(tty);
-    read.ok()
-        .filter(|n| *n > 0)
-        .map(|_| line.trim_end_matches(['\n', '\r']).to_string())
+    match outcome {
+        HiddenLine::Line(line) => Some(line),
+        HiddenLine::Eof => None,
+        HiddenLine::Interrupt => {
+            // SAFETY: raise(3) delivers SIGINT to this process, which then
+            // behaves as if ^C had reached it with the terminal intact.
+            unsafe { libc::raise(libc::SIGINT) };
+            None
+        }
+    }
+}
+
+/// How reading a hidden line ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HiddenLine {
+    /// Enter was pressed; the line without its terminator.
+    Line(String),
+    /// ^C was pressed.
+    Interrupt,
+    /// ^D on an empty line, or the terminal closed.
+    Eof,
+}
+
+/// Edit one line from raw terminal bytes: Enter ends it, `erase` (the
+/// terminal's VERASE, usually DEL) and ^H delete the last character, ^U
+/// clears the line, ^C interrupts and ^D on an empty line is end of input.
+pub fn read_hidden_line(bytes: impl IntoIterator<Item = u8>, erase: u8) -> HiddenLine {
+    let mut buf: Vec<u8> = Vec::new();
+    for b in bytes {
+        match b {
+            b'\r' | b'\n' => return HiddenLine::Line(String::from_utf8_lossy(&buf).into_owned()),
+            0x03 => return HiddenLine::Interrupt,
+            0x04 if buf.is_empty() => return HiddenLine::Eof,
+            // Mid-line ^D is ignored rather than typed into a password.
+            0x04 => {}
+            0x15 => buf.clear(),
+            b if b == erase || b == 0x08 || b == 0x7f => {
+                // Drop UTF-8 continuation bytes, then the lead byte, so a
+                // multibyte character goes in one keypress.
+                while buf.pop().is_some_and(|c| c & 0xC0 == 0x80) {}
+            }
+            b => buf.push(b),
+        }
+    }
+    HiddenLine::Eof
 }
 
 /// Ask the operator for a free-form string value.
@@ -284,6 +336,34 @@ pub fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hidden(input: &[u8]) -> HiddenLine {
+        read_hidden_line(input.iter().copied(), 0x7f)
+    }
+
+    #[test]
+    fn hidden_line_ends_at_enter() {
+        assert_eq!(hidden(b"hunter2\r"), HiddenLine::Line("hunter2".into()));
+        assert_eq!(hidden(b"a b\n"), HiddenLine::Line("a b".into()));
+    }
+
+    #[test]
+    fn hidden_line_edits_like_a_terminal() {
+        assert_eq!(hidden(b"abx\x7fc\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"abx\x08c\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"junk\x15ok\r"), HiddenLine::Line("ok".into()));
+        // "é" is two bytes; one erase removes both.
+        assert_eq!(hidden("aé\x7f\r".as_bytes()), HiddenLine::Line("a".into()));
+        assert_eq!(hidden(b"\x7f\x7fx\r"), HiddenLine::Line("x".into()));
+    }
+
+    #[test]
+    fn hidden_line_interrupt_and_eof() {
+        assert_eq!(hidden(b"pass\x03word\r"), HiddenLine::Interrupt);
+        assert_eq!(hidden(b"\x04"), HiddenLine::Eof);
+        assert_eq!(hidden(b"ab\x04c\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"no newline"), HiddenLine::Eof);
+    }
 
     const SAMPLE: &str = "\
 root:x:0:0:root:/root:/bin/bash

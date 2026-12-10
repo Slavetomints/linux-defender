@@ -5,6 +5,11 @@
 //! a loaded module with no backing file in the kernel's module tree, a module
 //! file no package installed, and the config that would reload one at boot.
 //!
+//! A module name can have several files in the tree: depmod prefers
+//! `updates/` and `extra/` over `kernel/`, so a file planted there shadows
+//! the real one. Every file for a loaded module's name is checked, not just
+//! the first one the walk happens to find.
+//!
 //! The kernel's taint flags record that an unsigned, out-of-tree, proprietary
 //! or force-loaded module has been loaded since boot, even after it unloads or
 //! hides. They are reported as context: DKMS drivers set some of them too.
@@ -79,7 +84,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 fn report_untracked(
     ctx: &DefenderContext,
     modules: &[Module],
-) -> Result<Option<HashMap<String, PathBuf>>> {
+) -> Result<Option<HashMap<String, Vec<PathBuf>>>> {
     let Some(release) = kernel_release() else {
         ctx.emit(Finding::new(
             Severity::Medium,
@@ -150,10 +155,15 @@ fn report_untracked(
 /// reported too: a rootkit swapped in for an in-tree `.ko` keeps the owner.
 /// The verify runs once per package (`linux-modules-$(uname -r)` covers every
 /// in-tree module), so this stays cheap.
-fn report_unowned(ctx: &DefenderContext, modules: &[Module], files: &HashMap<String, PathBuf>) {
+fn report_unowned(
+    ctx: &DefenderContext,
+    modules: &[Module],
+    files: &HashMap<String, Vec<PathBuf>>,
+) {
     let loaded: Vec<&PathBuf> = modules
         .iter()
         .filter_map(|m| files.get(&normalise(&m.name)))
+        .flatten()
         .collect();
     let verifier = PkgVerifier::new();
     verifier.prime(&loaded);
@@ -268,6 +278,28 @@ fn report_ebpf(ctx: &DefenderContext) {
         ctx.debug("bpftool not available — eBPF program count skipped");
         return;
     };
+    // Ubuntu's /usr/sbin/bpftool is a wrapper that fails when the
+    // linux-tools package for the running kernel is missing: no output then
+    // means "not checked", not "no programs".
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        ctx.emit(
+            Finding::new(
+                Severity::Info,
+                "kernel_modules",
+                "eBPF programs not checked: bpftool failed",
+                err.lines().next().unwrap_or("no error output").to_string(),
+            )
+            .with_verdict(
+                Verdict::Investigate,
+                "eBPF rootkits hook syscalls without a kernel module. Install the \
+                 bpftool for this kernel (linux-tools-$(uname -r) on Ubuntu) and list \
+                 the programs.",
+            )
+            .with_action(Action::Manual("bpftool prog show".to_string())),
+        );
+        return;
+    }
     let count = count_bpf_programs(&String::from_utf8_lossy(&out.stdout));
     if count == 0 {
         return;
@@ -425,17 +457,36 @@ fn kernel_release() -> Option<String> {
     (!release.is_empty()).then_some(release)
 }
 
-/// Walk the kernel module tree and map each normalised module name to its file.
-fn available_modules(tree: &Path) -> HashMap<String, PathBuf> {
-    walkdir::WalkDir::new(tree)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter_map(|entry| {
-            let name = entry.path().file_name()?.to_str()?;
-            let stem = module_stem(name).map(normalise)?;
-            Some((stem, entry.into_path()))
-        })
-        .collect()
+/// Walk the kernel module tree and map each normalised module name to every
+/// file with that name (a file in `updates/` or `extra/` shadows the one in
+/// `kernel/`, so all of them matter).
+fn available_modules(tree: &Path) -> HashMap<String, Vec<PathBuf>> {
+    group_modules(
+        walkdir::WalkDir::new(tree)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .map(|e| e.into_path()),
+    )
+}
+
+/// Group module files by normalised module name, sorted per name.
+pub fn group_modules(paths: impl Iterator<Item = PathBuf>) -> HashMap<String, Vec<PathBuf>> {
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in paths {
+        let Some(stem) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(module_stem)
+            .map(normalise)
+        else {
+            continue;
+        };
+        map.entry(stem).or_default().push(path);
+    }
+    for files in map.values_mut() {
+        files.sort();
+    }
+    map
 }
 
 /// Strip compression and `.ko` suffixes from a module filename, returning the bare stem.
@@ -627,6 +678,24 @@ snd_hda_intel 57344 3 snd_hda_codec,snd_hwdep Live 0x0000000000000000
     fn module_stem_rejects_metadata_files() {
         assert_eq!(module_stem("modules.dep"), None);
         assert_eq!(module_stem("modules.alias.bin"), None);
+    }
+
+    #[test]
+    fn a_shadowing_module_file_is_kept_beside_the_real_one() {
+        let tree = "/lib/modules/6.8.0";
+        let map = group_modules(
+            [
+                format!("{tree}/kernel/fs/ext4/ext4.ko.zst"),
+                format!("{tree}/updates/ext4.ko"),
+                format!("{tree}/modules.dep"),
+                format!("{tree}/kernel/drivers/usb-storage.ko"),
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+        assert_eq!(map["ext4"].len(), 2, "{map:?}");
+        assert!(map.contains_key("usb_storage"));
+        assert_eq!(map.len(), 2);
     }
 
     #[test]

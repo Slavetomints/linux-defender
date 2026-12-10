@@ -32,7 +32,7 @@ use std::os::unix::fs::{DirBuilderExt, chown};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::anti_persistence::apt_hooks::signature_bypasses;
+use crate::anti_persistence::apt_hooks::verification_disabled;
 use crate::core::pkg::{APT_LOCK_WAIT, PkgManager, detect_package_manager, parse_verify_line};
 use crate::core::scan::read_text_file;
 use crate::core::{
@@ -249,11 +249,7 @@ pub fn run_signed(ctx: &DefenderContext) -> Result {
         ctx.log_msg("[!] Signed package comparison needs dpkg and apt — skipped");
         return Ok(());
     }
-    let disabling: Vec<String> = signature_bypasses()
-        .into_iter()
-        .filter(|b| b.disables)
-        .map(|b| format!("{}: {}", b.path.display(), b.what))
-        .collect();
+    let disabling = verification_disabled();
     if !disabling.is_empty() {
         ctx.emit(
             Finding::new(
@@ -265,7 +261,8 @@ pub fn run_signed(ctx: &DefenderContext) -> Result {
             .with_verdict(
                 Verdict::Investigate,
                 "apt is told to accept unsigned or unchecked packages, so a download \
-                 proves nothing. Remove these settings (see --apt-hooks) and run \
+                 proves nothing. Remove these settings (see --apt-sources and \
+                 --apt-hooks) and run \
                  --verify-signed-packages again.",
             ),
         );

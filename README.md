@@ -83,7 +83,7 @@ Hunts for Red Team persistence mechanisms. Every destructive action prompts `y/N
 | `--systemd-timers` | prompts | Scans systemd timer units for suspicious intervals or malicious `ExecStart` |
 | `--users` | prompts | Reviews every account in `/etc/passwd`, `userdel`s ones you flag |
 | `--ssh-keys` | prompts | Finds `authorized_keys` per account, removes on confirmation |
-| `--apt-hooks` | prompts | Unpackaged or modified apt hooks (`Pre-Invoke`, `Post-Invoke`, `DPkg::Tools::Options`, `Dir::Bin::*`), matched on the full option path so nested scopes count and shown whole; follows `#include`; offers to quarantine. Reports unpackaged or modified signing keys and signature bypasses (`[trusted=yes]`, `Trusted: yes`, `Allow-*`, `AllowUnauthenticated`, inline `Signed-By` keys) |
+| `--apt-hooks` | prompts | Unpackaged or modified apt hooks (`Pre-Invoke`, `Post-Invoke`, `DPkg::Tools::Options`, `Dir::Bin::*`), matched on the full option path so nested scopes count and shown whole; follows `#include`; offers to quarantine. Reports unpackaged or modified signing keys, apt.conf options that turn signature checks off (`AllowUnauthenticated`, `AllowInsecureRepositories`, ...) and deb822 sources with an inline `Signed-By` key (per-source `[trusted=yes]` and friends are `--apt-sources`'s) |
 | `--at-jobs` | prompts | Reviews `atq` jobs, `atrm`s flagged ones |
 | `--webshells` | prompts | Scores files under `/var/www/html` against webshell primitives |
 | `--ld-preload` | prompts | Checks `/etc/ld.so.preload` and `$LD_PRELOAD` for loader hijacking |
@@ -146,7 +146,7 @@ Scans the live system for attacker activity and anomalies. All checks are read-o
 | `--binary-integrity` | SHA-256 hashes of system binaries against a stored baseline |
 | `--malicious-binaries` | Critical package files whose checksums no longer match, and unpackaged PHP extension `.so` files |
 | `--git-hooks` | Git repositories with malicious hook scripts |
-| `--apt-sources` | apt sources pointing at untrusted mirrors or disabling signature verification |
+| `--apt-sources` | apt sources pointing at untrusted mirrors or disabling signature verification (`trusted=yes`, `allow-insecure`, `allow-weak`, `allow-downgrade-to-insecure`, one-line or deb822) |
 | `--webserver-config` | nginx, Apache, and PHP config for webshell enablers |
 | `--bind-mounts` | Bind mounts and overlay/tmpfs hiding system paths |
 | `--ai-artifacts` | Scripts and executables for AI-generation tells |

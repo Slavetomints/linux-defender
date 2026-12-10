@@ -20,11 +20,12 @@
 //! the line naming the key.
 //!
 //! Settings that turn off or route around apt's signature checks are
-//! reported wherever they are: `[trusted=yes]` and its `allow-*` siblings in
-//! one-line sources, `Trusted: yes` and friends in deb822 `.sources`, an
-//! inline `Signed-By:` key block, and `AllowUnauthenticated` /
-//! `AllowInsecureRepositories` style options. `--verify-signed-packages`
-//! relies on that chain, so it uses [`signature_bypasses`] too.
+//! reported here when they live in apt's config (`AllowUnauthenticated`,
+//! `AllowInsecureRepositories` and the like) or embed a key in a deb822
+//! source (`Signed-By:` with a key block, which no keyring audit sees).
+//! `[trusted=yes]` and the other per-source options are `--apt-sources`'s to
+//! report; [`verification_disabled`] joins both for `--verify-signed-packages`,
+//! which relies on the chain.
 //!
 //! Interactive runs offer to quarantine each hook file (apt stops reading
 //! it). Elsewhere the finding carries the same action for the operator.
@@ -36,6 +37,7 @@ use crate::core::scan::{read_text_file, suspicious_matches};
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
 };
+use crate::monitoring::apt_sources::verification_off_entries;
 
 /// The top-level apt config file.
 const APT_CONF: &str = "/etc/apt/apt.conf";
@@ -63,24 +65,8 @@ const HOOK_KEYS: &[&str] = &[
 const BIN_PREFIX: &str = "dir::bin";
 /// How many config files `#include` may pull in before following stops.
 const MAX_INCLUDED: usize = 64;
-/// One-line sources and deb822 `.sources` files.
-const SOURCES_LIST: &str = "/etc/apt/sources.list";
-/// Drop-in directory for sources.
+/// deb822 source files, checked for inline keys.
 const SOURCES_D: &str = "/etc/apt/sources.list.d";
-/// One-line source options (lower case) that weaken signature checking.
-const LIST_BYPASSES: &[&str] = &[
-    "trusted=yes",
-    "allow-insecure=yes",
-    "allow-weak=yes",
-    "allow-downgrade-to-insecure=yes",
-];
-/// deb822 fields (lower case) that weaken signature checking when `yes`.
-const DEB822_BYPASSES: &[&str] = &[
-    "trusted",
-    "allow-insecure",
-    "allow-weak",
-    "allow-downgrade-to-insecure",
-];
 /// apt.conf options (full path, lower case) that weaken signature checking
 /// when true.
 const CONF_BYPASSES: &[&str] = &[
@@ -414,26 +400,25 @@ pub struct Bypass {
     pub disables: bool,
 }
 
-/// Every signature bypass in apt's sources and config.
+/// Signature bypasses this module reports: apt.conf options that turn
+/// checking off, and deb822 sources with an inline key. Per-source options
+/// such as `[trusted=yes]` are reported by `--apt-sources`.
 pub fn signature_bypasses() -> Vec<Bypass> {
     let mut found = Vec::new();
-    let mut sources = vec![PathBuf::from(SOURCES_LIST)];
-    sources.extend(files_in(Path::new(SOURCES_D)));
-    for path in sources {
+    for path in files_in(Path::new(SOURCES_D)) {
+        if !path.extension().is_some_and(|e| e == "sources") {
+            continue;
+        }
         let Some(text) = read_text_file(&path) else {
             continue;
         };
-        let deb822 = path.extension().is_some_and(|e| e == "sources");
-        let hits = if deb822 {
-            deb822_bypasses(&text)
-        } else {
-            list_bypasses(&text)
-        };
-        found.extend(hits.into_iter().map(|(what, disables)| Bypass {
-            path: path.clone(),
-            what,
-            disables,
-        }));
+        if has_inline_key(&text) {
+            found.push(Bypass {
+                path,
+                what: "Signed-By: inline key block".to_string(),
+                disables: false,
+            });
+        }
     }
     let mut configs = vec![PathBuf::from(APT_CONF)];
     configs.extend(files_in(Path::new(APT_CONF_D)));
@@ -450,47 +435,38 @@ pub fn signature_bypasses() -> Vec<Bypass> {
     found
 }
 
-/// Bypassing options in one-line sources (`deb [trusted=yes] ...`).
-pub fn list_bypasses(text: &str) -> Vec<(String, bool)> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("deb"))
-        .filter_map(|l| {
-            let opts = l.split_once('[')?.1.split_once(']')?.0.to_ascii_lowercase();
-            opts.split_whitespace()
-                .any(|o| LIST_BYPASSES.contains(&o))
-                .then(|| (l.to_string(), true))
-        })
-        .collect()
+/// Every setting that turns apt signature checking off, wherever it is:
+/// per-source options (parsed by `apt_sources`) and apt.conf options. For
+/// callers about to trust a download, as `file: setting` lines.
+pub fn verification_disabled() -> Vec<String> {
+    let sources = verification_off_entries()
+        .into_iter()
+        .map(|(file, what)| format!("{}: {what}", file.display()));
+    let conf = signature_bypasses()
+        .into_iter()
+        .filter(|b| b.disables)
+        .map(|b| format!("{}: {}", b.path.display(), b.what));
+    sources.chain(conf).collect()
 }
 
-/// Bypassing fields in deb822 `.sources` text: `Trusted: yes` and the
-/// `Allow-*` fields, and a `Signed-By:` that embeds a key block.
-pub fn deb822_bypasses(text: &str) -> Vec<(String, bool)> {
-    let mut found = Vec::new();
-    let mut field = String::new();
+/// Whether deb822 source text has a `Signed-By:` field holding a key block
+/// (on the field line or its continuation lines).
+pub fn has_inline_key(text: &str) -> bool {
+    let mut in_signed_by = false;
     for line in text.lines() {
         if line.starts_with([' ', '\t']) {
-            if field == "signed-by" && line.contains(INLINE_KEY) {
-                found.push(("Signed-By: inline key block".to_string(), false));
+            if in_signed_by && line.contains(INLINE_KEY) {
+                return true;
             }
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
-            field.clear();
-            continue;
-        };
-        field = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if DEB822_BYPASSES.contains(&field.as_str()) && value.eq_ignore_ascii_case("yes") {
-            found.push((line.trim().to_string(), true));
-        }
-        if field == "signed-by" && value.contains(INLINE_KEY) {
-            found.push(("Signed-By: inline key block".to_string(), false));
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        in_signed_by = name.trim().eq_ignore_ascii_case("signed-by");
+        if in_signed_by && value.contains(INLINE_KEY) {
+            return true;
         }
     }
-    found.dedup();
-    found
+    false
 }
 
 /// apt.conf options that turn signature checking off.
@@ -741,14 +717,12 @@ APT::Periodic::Update-Package-Lists "1";
 
     #[test]
     fn signature_bypasses_are_found_in_every_format() {
-        let list = "deb [arch=amd64 trusted=yes] http://evil/ ./\n\
-                    deb [signed-by=/etc/apt/keyrings/x.gpg] http://ok/ stable main\n";
-        assert_eq!(list_bypasses(list).len(), 1);
-        let deb822 = "Types: deb\nURIs: http://evil/\nTrusted: yes\nSigned-By:\n \
+        let deb822 = "Types: deb\nURIs: http://evil/\nSigned-By:\n \
                       -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n mQINB\n";
-        let found = deb822_bypasses(deb822);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].1 && !found[1].1);
+        assert!(has_inline_key(deb822));
+        assert!(!has_inline_key(
+            "Types: deb\nSigned-By: /etc/apt/keyrings/x.gpg\nX-Note:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        ));
         let conf = "APT { Get { AllowUnauthenticated \"true\"; }; };\n\
                     Acquire::AllowInsecureRepositories \"false\";\n";
         assert_eq!(

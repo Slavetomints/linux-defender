@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod dashboard;
+pub(crate) mod jobs;
 pub mod logs;
 pub mod text;
 pub mod tools_view;

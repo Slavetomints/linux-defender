@@ -12,11 +12,20 @@
 //!    body, timer and lingering user, written while the daemons still run,
 //!    and copies of every scheduler file with their paths kept. Nothing
 //!    else happens if the archive cannot be written.
-//! 2. **Stop** and mask the cron, `at` and anacron daemons.
+//! 2. **Stop** and mask the cron, `at` and anacron daemons, one unit at a
+//!    time (a unit missing on this box does not stop the rest), and check
+//!    each one is no longer active.
 //! 3. **Mask timers** other than a short keep list (log rotation, tmpfiles
 //!    cleanup, fstrim, certificate renewal), which the prompt shows.
-//! 4. **Delete** the job files, custom timer units and linger flags; they
-//!    are in the archive.
+//! 4. **Delete** the job files, locally defined `.timer` and `.path` units
+//!    (a path unit starts a service whenever a file changes) and linger
+//!    flags; they are in the archive. Only files go: the cron and spool
+//!    directories stay, since packages and `crontab` expect them, and a file
+//!    a package installed unchanged (`/etc/cron.daily/logrotate`, ...)
+//!    stays too, inert once the daemons are masked.
+//!
+//! User units are looked for under every home in `/etc/passwd`, not just
+//! `/home`.
 //!
 //! Without root or a terminal (the TUI), what would be removed is reported.
 
@@ -24,10 +33,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::core::pkg::PkgVerifier;
 use crate::core::scan::read_text_file;
 use crate::core::{
     Action, DefenderContext, Finding, Result, Severity, Verdict, prompt_yes, require_root,
 };
+use crate::system_hardening::services::check_active;
 
 /// Scheduler configuration and spool paths, archived then deleted.
 const SCHED_PATHS: &[&str] = &[
@@ -86,6 +97,11 @@ const LOCAL_UNIT_DIRS: &[&str] = &[
     "/etc/systemd/user",
     "/usr/local/lib/systemd/system",
 ];
+/// Unit types that start a service by themselves: on a schedule, or when a
+/// watched path changes.
+const TRIGGER_UNITS: &[&str] = &["timer", "path"];
+/// Per-user unit directories, relative to a home.
+const USER_UNIT_DIRS: &[&str] = &[".config/systemd/user", ".local/share/systemd/user"];
 /// Per-user lingering flags: a lingering user's timers run without a login.
 const LINGER: &str = "/var/lib/systemd/linger";
 
@@ -98,8 +114,8 @@ struct Inventory {
     at_jobs: Vec<String>,
     /// Timer units that would be masked.
     timers: Vec<String>,
-    /// Locally defined `.timer` files.
-    custom_timers: Vec<PathBuf>,
+    /// Locally defined `.timer` and `.path` files.
+    custom_units: Vec<PathBuf>,
     /// Lingering users.
     lingering: Vec<String>,
     /// Scheduler daemons present.
@@ -112,7 +128,7 @@ impl Inventory {
         self.cron_lines.is_empty()
             && self.at_jobs.is_empty()
             && self.timers.is_empty()
-            && self.custom_timers.is_empty()
+            && self.custom_units.is_empty()
             && self.lingering.is_empty()
             && self.daemons.is_empty()
     }
@@ -127,11 +143,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
     println!(
         "[+] {} cron line(s), {} at job(s), {} timer(s) outside the keep list, \
-         {} custom timer file(s), {} lingering user(s)",
+         {} custom timer/path unit(s), {} lingering user(s)",
         inv.cron_lines.len(),
         inv.at_jobs.len(),
         inv.timers.len(),
-        inv.custom_timers.len(),
+        inv.custom_units.len(),
         inv.lingering.len()
     );
 
@@ -176,10 +192,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
         mask(ctx, &names);
     }
 
-    let doomed = deletable(&inv);
+    let doomed = deletable(&inv, &PkgVerifier::new());
     if !doomed.is_empty()
         && prompt_yes(&format!(
-            "[?] Delete {} job file(s), custom timer(s) and linger flag(s)? Copies are in {}. (y/N)",
+            "[?] Delete {} job file(s), custom timer/path unit(s) and linger flag(s)? \
+             Packaged files that are unchanged stay. Copies are in {}. (y/N)",
             doomed.len(),
             archive.display()
         ))?
@@ -244,17 +261,17 @@ fn inventory() -> Inventory {
     );
     let timers = timers_to_mask(&listed);
 
-    let mut custom_timers = Vec::new();
+    let mut custom_units = Vec::new();
     let mut unit_dirs: Vec<PathBuf> = LOCAL_UNIT_DIRS.iter().map(PathBuf::from).collect();
     unit_dirs.extend(user_unit_dirs());
     for dir in unit_dirs {
-        custom_timers.extend(
+        custom_units.extend(
             walkdir::WalkDir::new(dir)
                 .into_iter()
                 .flatten()
                 .filter(|e| e.file_type().is_file())
                 .map(|e| e.into_path())
-                .filter(|p| p.extension().is_some_and(|x| x == "timer")),
+                .filter(|p| is_trigger_unit(p)),
         );
     }
 
@@ -283,7 +300,7 @@ fn inventory() -> Inventory {
         cron_lines,
         at_jobs,
         timers,
-        custom_timers,
+        custom_units,
         lingering,
         daemons,
     }
@@ -323,9 +340,19 @@ pub fn timers_to_mask(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// `~/.config/systemd/user` of root and every home under `/home`.
+/// Whether `path` is a `.timer` or `.path` unit file.
+pub fn is_trigger_unit(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| TRIGGER_UNITS.contains(&x))
+}
+
+/// The per-user unit directories of every home in `/etc/passwd`, `/home/*`
+/// included for accounts that live elsewhere (LDAP, SSSD).
 fn user_unit_dirs() -> Vec<PathBuf> {
-    let mut homes = vec![root_home()];
+    let passwd = read_text_file(Path::new("/etc/passwd")).unwrap_or_default();
+    let mut homes: BTreeSet<PathBuf> = passwd_homes(&passwd).into_iter().collect();
+    homes.insert(root_home());
     homes.extend(
         std::fs::read_dir("/home")
             .into_iter()
@@ -335,7 +362,18 @@ fn user_unit_dirs() -> Vec<PathBuf> {
     );
     homes
         .into_iter()
-        .map(|h| h.join(".config/systemd/user"))
+        .flat_map(|h| USER_UNIT_DIRS.iter().map(move |d| h.join(d)))
+        .collect()
+}
+
+/// Home directories in `/etc/passwd` text, except `/` and the nonexistent
+/// placeholders service accounts use.
+pub fn passwd_homes(passwd: &str) -> Vec<PathBuf> {
+    passwd
+        .lines()
+        .filter_map(|l| l.split(':').nth(5))
+        .filter(|h| h.starts_with('/') && *h != "/" && *h != "/nonexistent")
+        .map(PathBuf::from)
         .collect()
 }
 
@@ -396,7 +434,7 @@ fn write_archive(ctx: &DefenderContext, inv: &Inventory) -> Option<PathBuf> {
         &["list-timers", "--all", "--no-pager"],
     ));
     summary.push_str("\n== custom timer files ==\n");
-    for t in &inv.custom_timers {
+    for t in &inv.custom_units {
         summary.push_str(&format!("{}\n", t.display()));
     }
     summary.push_str("\n== lingering users ==\n");
@@ -410,7 +448,7 @@ fn write_archive(ctx: &DefenderContext, inv: &Inventory) -> Option<PathBuf> {
 
     let mut copy: Vec<PathBuf> = SCHED_PATHS.iter().map(PathBuf::from).collect();
     copy.push(PathBuf::from(LINGER));
-    for t in &inv.custom_timers {
+    for t in &inv.custom_units {
         copy.push(t.clone());
         copy.push(t.with_extension("service"));
     }
@@ -442,24 +480,39 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         .write_all(text.as_bytes())
 }
 
-/// `systemctl disable --now` then `mask` the given units.
+/// `systemctl disable --now` then `mask` each unit on its own, so one
+/// missing unit does not stop the rest, and say which are still active.
 fn mask(ctx: &DefenderContext, units: &[&str]) {
-    let mut disable = vec!["systemctl", "disable", "--now"];
-    disable.extend(units);
-    ctx.run_remediation(&disable);
-    let mut mask = vec!["systemctl", "mask"];
-    mask.extend(units);
-    ctx.run_remediation(&mask);
+    for unit in units {
+        ctx.run_remediation(&["systemctl", "disable", "--now", unit]);
+        ctx.run_remediation(&["systemctl", "mask", unit]);
+        if check_active(unit) {
+            ctx.log_msg(&format!("[!] {unit} is still active after masking"));
+        }
+    }
 }
 
-/// Paths removed in the last stage.
-fn deletable(inv: &Inventory) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = SCHED_PATHS
+/// Files removed in the last stage: every file (not directory) under
+/// [`SCHED_PATHS`] except unchanged packaged ones, plus custom units and
+/// linger flags.
+fn deletable(inv: &Inventory, verifier: &PkgVerifier) -> Vec<PathBuf> {
+    let files: Vec<PathBuf> = SCHED_PATHS
         .iter()
-        .map(PathBuf::from)
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .flat_map(|p| {
+            walkdir::WalkDir::new(p)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .filter(|e| !e.file_type().is_dir())
+                .map(|e| e.into_path())
+        })
         .collect();
-    paths.extend(inv.custom_timers.iter().cloned());
+    verifier.prime(&files);
+    let mut paths: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| !(p.is_file() && verifier.is_pristine(p)))
+        .collect();
+    paths.extend(inv.custom_units.iter().cloned());
     paths.extend(inv.lingering.iter().map(|u| Path::new(LINGER).join(u)));
     paths
 }
@@ -471,9 +524,9 @@ fn report(ctx: &DefenderContext, inv: &Inventory) {
     detail.extend(inv.at_jobs.iter().map(|j| format!("at: {j}")));
     detail.extend(inv.timers.iter().map(|t| format!("timer: {t}")));
     detail.extend(
-        inv.custom_timers
+        inv.custom_units
             .iter()
-            .map(|t| format!("custom timer: {}", t.display())),
+            .map(|t| format!("custom unit: {}", t.display())),
     );
     detail.extend(inv.lingering.iter().map(|u| format!("lingering: {u}")));
     ctx.emit(
@@ -529,6 +582,26 @@ anacron.timer enabled enabled
             timers_to_mask(listing),
             vec!["apt-daily.timer", "evil.timer"]
         );
+    }
+
+    #[test]
+    fn homes_come_from_passwd_and_path_units_count() {
+        let passwd = "root:x:0:0::/root:/bin/bash\n\
+                      daemon:x:1:1::/usr/sbin:/usr/sbin/nologin\n\
+                      nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n\
+                      svc:x:999:999::/:/bin/false\n\
+                      alice:x:1001:1001::/srv/alice:/bin/bash\n";
+        assert_eq!(
+            passwd_homes(passwd),
+            vec![
+                PathBuf::from("/root"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/srv/alice")
+            ]
+        );
+        assert!(is_trigger_unit(Path::new("/etc/systemd/system/x.path")));
+        assert!(is_trigger_unit(Path::new("/etc/systemd/system/x.timer")));
+        assert!(!is_trigger_unit(Path::new("/etc/systemd/system/x.service")));
     }
 
     #[test]

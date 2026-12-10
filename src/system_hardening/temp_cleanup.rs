@@ -9,15 +9,21 @@
 //! - anything a process has open or mapped (POSIX shared memory and
 //!   semaphores in `/dev/shm` live this way);
 //! - Unix sockets, whose listeners hold them by inode rather than by path;
-//! - `systemd-private-*` service sandboxes, the X11/ICE socket directories,
-//!   `tmux-*`/`screen` and `ssh-*` agent directories, and package-tool
-//!   scratch (`dpkg*`, `apt*`, `mkinitramfs*`, `needrestart*`).
+//! - session and service entries, matched by their exact shape and owner
+//!   rather than a name prefix (a payload called `apt-helper` or `ssh-x` is
+//!   not spared): root's `systemd-private-<32 hex>-<unit>-<6>` sandboxes,
+//!   root's `.X11-unix`-style socket directories, `tmux-<uid>` owned by that
+//!   uid, `ssh-<random>` agent directories, and root's package-tool scratch
+//!   (`apt-dpkg-install-*`, `apt.conf.*`, `apt-key-gpghome.*`,
+//!   `mkinitramfs*`, `dpkg*`, `needrestart*`).
 //!
-//! One explicit yes per directory, showing what would go. Without root or a
-//! terminal (the TUI), the counts are reported.
+//! One explicit yes per directory, showing what would go and what is kept
+//! and why. Entries kept only because a process has them open are reported
+//! on their own: a payload running from `/tmp` is exactly that. Without root
+//! or a terminal (the TUI), the counts are reported.
 
 use std::collections::HashSet;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::core::{
@@ -28,22 +34,38 @@ use crate::core::{
 const TEMP_DIRS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm", "/var/crash"];
 /// Root's cache, removed as a whole.
 const ROOT_CACHE: &str = "/root/.cache";
-/// Name prefixes kept in every directory.
-const KEEP_PREFIXES: &[&str] = &[
-    "systemd-private-",
+/// Root-owned X11/ICE-style socket directories, kept by exact name.
+const SOCKET_DIRS: &[&str] = &[
     ".X11-unix",
     ".ICE-unix",
     ".XIM-unix",
     ".font-unix",
     ".Test-unix",
-    "tmux-",
-    "screen",
-    "ssh-",
+];
+/// Root-owned package-tool scratch, kept by prefix: these tools run as root
+/// only, so a non-root file with the name is not theirs.
+const ROOT_TOOL_PREFIXES: &[&str] = &[
+    "apt-dpkg-install-",
+    "apt.conf.",
+    "apt-key-gpghome.",
     "mkinitramfs",
     "dpkg",
-    "apt",
     "needrestart",
 ];
+
+/// A directory, the entries to remove from it, and those kept with why.
+type DirPlan = (PathBuf, Vec<PathBuf>, Vec<(String, Kept)>);
+
+/// Why an entry is left in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// A session or service entry of a known shape.
+    Known(&'static str),
+    /// A Unix socket, held by inode.
+    Socket,
+    /// Open or mapped by a process.
+    InUse,
+}
 
 /// Quarantine temp entries, one explicit yes per directory.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -51,31 +73,54 @@ pub fn run(ctx: &DefenderContext) -> Result {
     if ctx.interactive() && !can_change {
         println!("[!] Not running as root — temp contents are listed, not removed.");
     }
-    let mut dirs: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut dirs: Vec<DirPlan> = Vec::new();
     for dir in TEMP_DIRS {
         let in_use = open_entries(dir);
-        let doomed = removable(Path::new(dir), &in_use);
+        let (doomed, kept) = sort_entries(Path::new(dir), &in_use);
+        let busy: Vec<&str> = kept
+            .iter()
+            .filter(|(_, k)| *k == Kept::InUse)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !busy.is_empty() {
+            report_in_use(ctx, dir, &busy);
+        }
         if !doomed.is_empty() {
-            dirs.push((PathBuf::from(dir), doomed));
+            dirs.push((PathBuf::from(dir), doomed, kept));
         }
     }
     if Path::new(ROOT_CACHE).is_dir() {
-        dirs.push((PathBuf::from(ROOT_CACHE), vec![PathBuf::from(ROOT_CACHE)]));
+        dirs.push((
+            PathBuf::from(ROOT_CACHE),
+            vec![PathBuf::from(ROOT_CACHE)],
+            Vec::new(),
+        ));
     }
     if dirs.is_empty() {
         ctx.log_msg("[✓] Temp directories hold nothing to remove");
         return Ok(());
     }
 
-    for (dir, doomed) in dirs {
+    for (dir, doomed, kept) in dirs {
         let sample: Vec<String> = doomed
             .iter()
             .take(10)
             .map(|p| p.display().to_string())
             .collect();
+        let kept_note = if kept.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n    Kept:\n      {}",
+                kept.iter()
+                    .map(|(n, k)| format!("{n} ({})", k.reason()))
+                    .collect::<Vec<_>>()
+                    .join("\n      ")
+            )
+        };
         let approved = can_change
             && prompt_yes(&format!(
-                "[?] Quarantine {} entr{} in {}?\n    {}{}\n    (y/N)",
+                "[?] Quarantine {} entr{} in {}?\n    {}{}{kept_note}\n    (y/N)",
                 doomed.len(),
                 if doomed.len() == 1 { "y" } else { "ies" },
                 dir.display(),
@@ -116,26 +161,95 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// Entries of `dir` to remove: not kept by name, not a socket, not in use.
-fn removable(dir: &Path, in_use: &HashSet<String>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let socket = e.file_type().is_ok_and(|t| t.is_socket());
-            !socket && !keep_name(&name) && !in_use.contains(&name)
-        })
-        .map(|e| e.path())
-        .collect();
-    out.sort();
-    out
+impl Kept {
+    /// How the reason is shown.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Kept::Known(what) => what,
+            Kept::Socket => "socket",
+            Kept::InUse => "open by a process",
+        }
+    }
 }
 
-/// Whether an entry name is on the keep list.
-pub fn keep_name(name: &str) -> bool {
-    KEEP_PREFIXES.iter().any(|k| name.starts_with(k))
+/// Entries of `dir` split into (to remove, kept with why), each sorted.
+fn sort_entries(dir: &Path, in_use: &HashSet<String>) -> (Vec<PathBuf>, Vec<(String, Kept)>) {
+    let mut doomed = Vec::new();
+    let mut kept = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        let why = if meta.file_type().is_socket() {
+            Some(Kept::Socket)
+        } else if let Some(what) = known_entry(&name, meta.uid()) {
+            Some(Kept::Known(what))
+        } else if in_use.contains(&name) {
+            Some(Kept::InUse)
+        } else {
+            None
+        };
+        match why {
+            Some(k) => kept.push((name, k)),
+            None => doomed.push(e.path()),
+        }
+    }
+    doomed.sort();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    (doomed, kept)
+}
+
+/// What a session or service entry named `name`, owned by `uid`, is, if it
+/// has the exact shape and owner of one.
+pub fn known_entry(name: &str, uid: u32) -> Option<&'static str> {
+    let alnum =
+        |s: &str, min: usize| s.len() >= min && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(rest) = name.strip_prefix("systemd-private-") {
+        let (hex, rest) = rest.split_at_checked(32)?;
+        let (unit, suffix) = rest.strip_prefix('-')?.rsplit_once('-')?;
+        let ok = uid == 0
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && !unit.is_empty()
+            && alnum(suffix, 6);
+        return ok.then_some("systemd service sandbox");
+    }
+    if SOCKET_DIRS.contains(&name) {
+        return (uid == 0).then_some("X11/ICE socket directory");
+    }
+    if let Some(n) = name.strip_prefix("tmux-") {
+        return (n.parse() == Ok(uid)).then_some("tmux sessions");
+    }
+    if let Some(r) = name.strip_prefix("ssh-") {
+        return alnum(r, 6).then_some("ssh agent");
+    }
+    if uid == 0 && ROOT_TOOL_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return Some("package tool scratch");
+    }
+    None
+}
+
+/// Emit a finding for entries kept only because a process has them open.
+fn report_in_use(ctx: &DefenderContext, dir: &str, names: &[&str]) {
+    ctx.emit(
+        Finding::new(
+            Severity::Medium,
+            "temp_cleanup",
+            format!(
+                "{} entr(ies) in {dir} are in use and were kept",
+                names.len()
+            ),
+            names.join("\n"),
+        )
+        .with_path(PathBuf::from(dir))
+        .with_verdict(
+            Verdict::Investigate,
+            "Something running has these open or mapped. Shared memory and service \
+             files live this way, but so does a payload running from a temp \
+             directory. Find the process with `fuser -v` or `lsof +D` and check it.",
+        )
+        .with_action(Action::Manual(format!("lsof +D {dir}"))),
+    );
 }
 
 /// The first component under `dir` of `path`, if `path` is inside it. The
@@ -217,18 +331,28 @@ mod tests {
     }
 
     #[test]
-    fn session_and_package_entries_are_kept() {
-        for n in [
-            "systemd-private-abc-sshd",
-            ".X11-unix",
-            "tmux-1000",
-            "ssh-XYZ",
-            "apt-dpkg-install-1",
+    fn only_exact_shapes_and_owners_are_kept() {
+        let sandbox = "systemd-private-0123456789abcdef0123456789abcdef-sshd.service-AbC123";
+        for (n, uid) in [
+            (sandbox, 0),
+            (".X11-unix", 0),
+            ("tmux-1000", 1000),
+            ("ssh-XYZabc1234", 1000),
+            ("apt-dpkg-install-aB3dE9", 0),
         ] {
-            assert!(keep_name(n), "{n}");
+            assert!(known_entry(n, uid).is_some(), "{n}");
         }
-        for n in [".x", "kworker", "linpeas.sh"] {
-            assert!(!keep_name(n), "{n}");
+        for (n, uid) in [
+            ("systemd-private-abc-sshd", 0),
+            (sandbox, 1000),
+            (".X11-unix", 1000),
+            ("tmux-0", 1000),
+            ("ssh-x", 0),
+            ("apt-helper", 1000),
+            (".x", 0),
+            ("linpeas.sh", 0),
+        ] {
+            assert!(known_entry(n, uid).is_none(), "{n}");
         }
     }
 
@@ -240,9 +364,15 @@ mod tests {
         std::fs::create_dir(dir.path().join("tmux-0")).unwrap();
         let _sock = std::os::unix::net::UnixListener::bind(dir.path().join("svc.sock")).unwrap();
         let in_use = HashSet::from(["shm.live".to_string()]);
-        assert_eq!(
-            removable(dir.path(), &in_use),
-            vec![dir.path().join("payload")]
-        );
+        // tmux-0 is a real tmux directory only when uid 0 owns it.
+        let root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
+        let (doomed, kept) = sort_entries(dir.path(), &in_use);
+        let mut expected = vec![dir.path().join("payload")];
+        if !root {
+            expected.push(dir.path().join("tmux-0"));
+        }
+        assert_eq!(doomed, expected);
+        assert!(kept.contains(&("shm.live".to_string(), Kept::InUse)));
+        assert!(kept.contains(&("svc.sock".to_string(), Kept::Socket)));
     }
 }

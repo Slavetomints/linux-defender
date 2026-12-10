@@ -130,6 +130,10 @@ pub fn prompt_yes(question: &str) -> Result<bool> {
 /// Ctrl-C would kill the process before echo came back, leaving the shell
 /// blind. Instead ^C restores the terminal first and then raises `SIGINT`,
 /// so the process ends exactly as it would have.
+///
+/// An entry with an arrow, Tab or other control key in it is refused and
+/// asked for again (see [`HiddenLine::ControlKeys`]): those bytes would
+/// otherwise become part of a password nobody can type at a login prompt.
 pub fn prompt_hidden(prompt: &str) -> Option<String> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -140,8 +144,6 @@ pub fn prompt_hidden(prompt: &str) -> Option<String> {
         .open("/dev/tty")
         .ok()?;
     let fd = tty.as_raw_fd();
-    let _ = write!(tty, "{prompt}");
-    let _ = tty.flush();
     // SAFETY: termios is plain data; tcgetattr fills it or fails.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
     let have = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
@@ -153,11 +155,23 @@ pub fn prompt_hidden(prompt: &str) -> Option<String> {
         // SAFETY: fd is the open tty; quiet is a valid termios copy.
         unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
     }
-    // Unbuffered on purpose: a buffer would swallow keys typed after Enter,
-    // which belong to whatever reads the terminal next.
-    #[allow(clippy::unbuffered_bytes)]
-    let bytes = (&tty).bytes().map_while(|b| b.ok());
-    let outcome = read_hidden_line(bytes, old.c_cc[libc::VERASE]);
+    let outcome = loop {
+        let _ = write!(tty, "{prompt}");
+        let _ = tty.flush();
+        // Unbuffered on purpose: a buffer would swallow keys typed after
+        // Enter, which belong to whatever reads the terminal next.
+        #[allow(clippy::unbuffered_bytes)]
+        let bytes = (&tty).bytes().map_while(|b| b.ok());
+        match read_hidden_line(bytes, old.c_cc[libc::VERASE]) {
+            HiddenLine::ControlKeys => {
+                let _ = writeln!(
+                    tty,
+                    "\n[!] Arrow, Tab or other control keys are not allowed here. Try again."
+                );
+            }
+            other => break other,
+        }
+    };
     if have {
         // SAFETY: restores the attributes read above on the same fd.
         unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
@@ -165,7 +179,7 @@ pub fn prompt_hidden(prompt: &str) -> Option<String> {
     let _ = writeln!(tty);
     match outcome {
         HiddenLine::Line(line) => Some(line),
-        HiddenLine::Eof => None,
+        HiddenLine::Eof | HiddenLine::ControlKeys => None,
         HiddenLine::Interrupt => {
             // SAFETY: raise(3) delivers SIGINT to this process, which then
             // behaves as if ^C had reached it with the terminal intact.
@@ -184,26 +198,76 @@ pub enum HiddenLine {
     Interrupt,
     /// ^D on an empty line, or the terminal closed.
     Eof,
+    /// Enter was pressed, but a control key or escape sequence (an arrow
+    /// key's `ESC [ A`, Tab, ^Z, ...) was typed on the way. The bytes were not
+    /// kept, so the line is not what the operator thinks they typed: it is
+    /// refused rather than returned.
+    ControlKeys,
 }
 
 /// Edit one line from raw terminal bytes: Enter ends it, `erase` (the
 /// terminal's VERASE, usually DEL) and ^H delete the last character, ^U
 /// clears the line, ^C interrupts and ^D on an empty line is end of input.
+///
+/// Any other byte below 0x20, and every escape sequence (CSI `ESC [ ... final`,
+/// SS3 `ESC O x`, or `ESC x` from Alt), is swallowed whole and makes the
+/// result [`HiddenLine::ControlKeys`].
 pub fn read_hidden_line(bytes: impl IntoIterator<Item = u8>, erase: u8) -> HiddenLine {
+    /// Where the reader is inside an escape sequence.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Esc {
+        /// Not in one.
+        None,
+        /// Just read ESC.
+        Start,
+        /// In `ESC [`: parameters until a final byte 0x40..=0x7e.
+        Csi,
+        /// In `ESC O`: exactly one more byte.
+        Ss3,
+    }
     let mut buf: Vec<u8> = Vec::new();
+    let mut esc = Esc::None;
+    let mut garbled = false;
     for b in bytes {
+        match esc {
+            Esc::Start => {
+                esc = match b {
+                    b'[' => Esc::Csi,
+                    b'O' => Esc::Ss3,
+                    _ => Esc::None,
+                };
+                continue;
+            }
+            Esc::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    esc = Esc::None;
+                }
+                continue;
+            }
+            Esc::Ss3 => {
+                esc = Esc::None;
+                continue;
+            }
+            Esc::None => {}
+        }
         match b {
+            b'\r' | b'\n' if garbled => return HiddenLine::ControlKeys,
             b'\r' | b'\n' => return HiddenLine::Line(String::from_utf8_lossy(&buf).into_owned()),
             0x03 => return HiddenLine::Interrupt,
-            0x04 if buf.is_empty() => return HiddenLine::Eof,
-            // Mid-line ^D is ignored rather than typed into a password.
-            0x04 => {}
+            0x04 if buf.is_empty() && !garbled => return HiddenLine::Eof,
             0x15 => buf.clear(),
             b if b == erase || b == 0x08 || b == 0x7f => {
                 // Drop UTF-8 continuation bytes, then the lead byte, so a
                 // multibyte character goes in one keypress.
                 while buf.pop().is_some_and(|c| c & 0xC0 == 0x80) {}
             }
+            0x1b => {
+                esc = Esc::Start;
+                garbled = true;
+            }
+            // Tab, ^Z, ^\, mid-line ^D and the rest of C0: never typed into
+            // a password.
+            0x00..=0x1f => garbled = true,
             b => buf.push(b),
         }
     }
@@ -361,8 +425,31 @@ mod tests {
     fn hidden_line_interrupt_and_eof() {
         assert_eq!(hidden(b"pass\x03word\r"), HiddenLine::Interrupt);
         assert_eq!(hidden(b"\x04"), HiddenLine::Eof);
-        assert_eq!(hidden(b"ab\x04c\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"ab\x04c\r"), HiddenLine::ControlKeys);
         assert_eq!(hidden(b"no newline"), HiddenLine::Eof);
+    }
+
+    #[test]
+    fn hidden_line_refuses_arrows_and_control_keys() {
+        // An arrow key tapped mid-password: ESC [ A must not end up in it.
+        assert_eq!(hidden(b"pa\x1b[Ass\r"), HiddenLine::ControlKeys);
+        assert_eq!(
+            hidden(b"pa\x1bOAss\r"),
+            HiddenLine::ControlKeys,
+            "SS3 arrow"
+        );
+        assert_eq!(
+            hidden(b"pa\x1b[1;5Css\r"),
+            HiddenLine::ControlKeys,
+            "Ctrl-Right"
+        );
+        assert_eq!(hidden(b"\x1bxpass\r"), HiddenLine::ControlKeys, "Alt-x");
+        for key in [b'\t', 0x1a, 0x1c, 0x00] {
+            assert_eq!(hidden(&[b'a', key, b'b', b'\r']), HiddenLine::ControlKeys);
+        }
+        // ^C still interrupts, and erasing a typed key does not flag anything.
+        assert_eq!(hidden(b"a\x1b[A\x03"), HiddenLine::Interrupt);
+        assert_eq!(hidden(b"ab\x7f\r"), HiddenLine::Line("a".into()));
     }
 
     const SAMPLE: &str = "\

@@ -22,6 +22,10 @@ const SSH_SETTINGS: &[(&str, &str)] = &[
 /// `sysctl` ignores a failure to set it, and the read-back skips it when
 /// absent.
 ///
+/// `log_martians` is left off too: on a network full of spoofed traffic it
+/// fills the kernel ring buffer and journal, drowning out the messages
+/// (module loads, segfaults) the monitoring checks read.
+///
 /// IP forwarding is deliberately absent: routers, Docker and VPN hosts need
 /// it, and turning it off takes their scored services down. It is reported
 /// instead, see [`forwarding_finding`].
@@ -39,7 +43,6 @@ net.ipv6.conf.all.accept_redirects = 0
 net.ipv6.conf.default.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
 net.ipv4.conf.default.send_redirects = 0
-net.ipv4.conf.all.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
 kernel.randomize_va_space = 2

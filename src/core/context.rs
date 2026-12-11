@@ -192,9 +192,13 @@ pub fn redact_shadow_line(line: &str) -> String {
 }
 
 /// Remove every line of `original` equal to `needle` (both trimmed). When a
-/// removed line opens a `{` block (a shell function header), the block's
-/// lines up to the matching `}` go with it. Returns the new text and how many
-/// lines were removed, or why nothing could be removed.
+/// removed line is a shell function header, the function's body goes with
+/// it: a `{ ... }` or `( ... )` body opened on the header line, or one that
+/// starts on the next non-blank, non-comment line (`sudo()` then `{`).
+/// Leaving that body behind would turn it into a brace group or subshell
+/// that runs at every shell start. When the body's end cannot be found
+/// reliably, nothing is removed. Returns the new text and how many lines
+/// were removed, or why nothing could be removed.
 pub fn remove_matching_lines(
     original: &str,
     needle: &str,
@@ -212,15 +216,7 @@ pub fn remove_matching_lines(
             i += 1;
             continue;
         }
-        let mut depth = brace_delta(lines[i]);
-        let mut end = i;
-        while depth > 0 {
-            end += 1;
-            if end >= lines.len() {
-                return Err("matched a block that never closes");
-            }
-            depth += brace_delta(lines[end]);
-        }
+        let end = block_end(&lines, i)?;
         for k in &mut keep[i..=end] {
             *k = false;
         }
@@ -239,12 +235,102 @@ pub fn remove_matching_lines(
     Ok((out, removed))
 }
 
+/// Index of the last line removed together with `lines[start]`: the end of
+/// the function body that line opens or introduces, or `start` itself.
+fn block_end(lines: &[&str], start: usize) -> std::result::Result<usize, &'static str> {
+    let header = lines[start];
+    if brace_delta(header) > 0 {
+        return matching_close(lines, start, brace_delta);
+    }
+    if paren_delta(header) > 0 {
+        return paren_body_end(lines, start);
+    }
+    if !is_bare_function_header(header) {
+        return Ok(start);
+    }
+    // `name()` or `function name` with the body on a later line.
+    let Some(body) = (start + 1..lines.len()).find(|&j| {
+        let t = lines[j].trim();
+        !t.is_empty() && !t.starts_with('#')
+    }) else {
+        return Err("function header with no body");
+    };
+    let opener = lines[body].trim_start();
+    if opener.starts_with('{') {
+        matching_close(lines, body, brace_delta)
+    } else if opener.starts_with('(') {
+        paren_body_end(lines, body)
+    } else {
+        Err("function header not followed by a body")
+    }
+}
+
+/// The line where the delimiters `delta` counts, opened at `lines[open]`,
+/// are closed again.
+fn matching_close(
+    lines: &[&str],
+    open: usize,
+    delta: fn(&str) -> i64,
+) -> std::result::Result<usize, &'static str> {
+    let mut depth = delta(lines[open]);
+    let mut end = open;
+    while depth > 0 {
+        end += 1;
+        if end >= lines.len() {
+            return Err("matched a block that never closes");
+        }
+        depth += delta(lines[end]);
+    }
+    Ok(end)
+}
+
+/// End of a `( ... )` function body opened at `lines[open]`. A `case`
+/// pattern such as `-s)` closes a paren that was never opened, so counting
+/// can end early; a body whose last line does not start with `)` is
+/// refused rather than cut in half.
+fn paren_body_end(lines: &[&str], open: usize) -> std::result::Result<usize, &'static str> {
+    let end = matching_close(lines, open, paren_delta)?;
+    if end != open && !lines[end].trim_start().starts_with(')') {
+        return Err("could not find the end of the function body");
+    }
+    Ok(end)
+}
+
+/// A shell function header with no body on the line: `name()`, `name ()`,
+/// `function name`, `function name()`.
+fn is_bare_function_header(line: &str) -> bool {
+    let t = line.trim();
+    let (rest, keyword) = match t.strip_prefix("function") {
+        Some(r) if r.starts_with(char::is_whitespace) => (r.trim_start(), true),
+        _ => (t, false),
+    };
+    let name_end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    let after: String = rest[name_end..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    name_end > 0 && (after == "()" || (keyword && after.is_empty()))
+}
+
 /// Opening minus closing braces on a shell line.
 ///
 /// Braces inside single or double quotes do not count, and a `#` only starts
 /// a comment at the beginning of a word, so `${#arr[@]}`, `$#` and
 /// `echo "}"` leave the count alone.
 fn brace_delta(line: &str) -> i64 {
+    delimiter_delta(line, '{', '}')
+}
+
+/// Opening minus closing parentheses on a shell line, with the same quote
+/// and comment rules as [`brace_delta`].
+fn paren_delta(line: &str) -> i64 {
+    delimiter_delta(line, '(', ')')
+}
+
+/// Count of `open` minus `close` outside quotes and comments.
+fn delimiter_delta(line: &str, open: char, close: char) -> i64 {
     let mut delta = 0i64;
     let mut prev: Option<char> = None;
     let mut in_single = false;
@@ -261,8 +347,8 @@ fn brace_delta(line: &str) -> i64 {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double && prev.is_none_or(char::is_whitespace) => break,
-            '{' if !in_single && !in_double => delta += 1,
-            '}' if !in_single && !in_double => delta -= 1,
+            c if c == open && !in_single && !in_double => delta += 1,
+            c if c == close && !in_single && !in_double => delta -= 1,
             _ => {}
         }
         prev = Some(c);
@@ -1045,6 +1131,59 @@ mod tests {
         assert!(remove_matching_lines("export A=curl-helper\n", "curl").is_err());
         assert!(remove_matching_lines("a\nb\n", "").is_err());
         assert!(remove_matching_lines("f() {\n  x\n", "f() {").is_err());
+    }
+
+    #[test]
+    fn a_function_body_on_the_next_line_goes_with_its_header() {
+        let keep = "alias ll='ls -l'\n";
+        for (rc, header) in [
+            // Brace on its own line.
+            (
+                "sudo()\n{\n  /tmp/.x/k \"$@\"\n  command sudo \"$@\"\n}\n",
+                "sudo()",
+            ),
+            ("function sudo\n{\n  /tmp/.x/k\n}\n", "function sudo"),
+            // Blank and comment lines may sit between header and body.
+            (
+                "function sudo ()\n\n# wrapper\n{\n  /tmp/.x/k\n}\n",
+                "function sudo ()",
+            ),
+            // Subshell bodies, opened on the header line or the next one.
+            ("sudo() (\n  /tmp/.x/k\n)\n", "sudo() ("),
+            ("sudo()\n(\n  /tmp/.x/k\n)\n", "sudo()"),
+        ] {
+            let text = format!("{rc}{keep}");
+            let (out, _) = remove_matching_lines(&text, header).unwrap();
+            assert_eq!(out, keep, "{header}");
+        }
+    }
+
+    #[test]
+    fn a_function_body_that_cannot_be_bounded_is_not_cut_in_half() {
+        // `-s)` closes a paren nobody opened: counting would stop inside.
+        let rc = "sudo()\n(\n  case $1 in\n    -s) /tmp/x ;;\n  esac\n)\n";
+        assert!(remove_matching_lines(rc, "sudo()").is_err());
+        assert!(remove_matching_lines("sudo()\n", "sudo()").is_err());
+        assert!(remove_matching_lines("sudo()\necho hi\n", "sudo()").is_err());
+        // An ordinary line that merely matches is still removed alone.
+        let (out, n) = remove_matching_lines("alias sudo='x'\nok\n", "alias sudo='x'").unwrap();
+        assert_eq!((out.as_str(), n), ("ok\n", 1));
+    }
+
+    #[test]
+    fn bare_function_headers_are_recognised() {
+        for h in [
+            "sudo()",
+            "sudo ()",
+            "sudo ( )",
+            "function sudo",
+            "function sudo()",
+        ] {
+            assert!(is_bare_function_header(h), "{h}");
+        }
+        for h in ["sudo", "function", "sudo() {", "echo hi", "f() { x; }"] {
+            assert!(!is_bare_function_header(h), "{h}");
+        }
     }
 
     #[test]

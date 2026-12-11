@@ -57,9 +57,15 @@ pub fn run(ctx: &DefenderContext) -> Result {
             acct.name, acct.uid
         ));
 
-        // Check for a second UID-0 account — always Critical.
+        // Check for a second UID-0 account — always Critical. Only remove it
+        // when a real `root` (uid 0) also exists: on a box where root was
+        // renamed, deleting the only UID-0 account bricks it.
         if acct.uid == 0 && acct.name != "root" {
-            emit_uid0_finding(ctx, acct, &accounts);
+            if has_real_root(&accounts) {
+                emit_uid0_finding(ctx, acct, &accounts);
+            } else {
+                emit_uid0_without_root(ctx, acct);
+            }
             continue;
         }
 
@@ -81,6 +87,36 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.log_msg("[✓] Account check complete");
     Ok(())
+}
+
+/// True when an account literally named `root` with UID 0 exists.
+fn has_real_root(accounts: &[Account]) -> bool {
+    accounts.iter().any(|a| a.name == "root" && a.uid == 0)
+}
+
+/// Report a non-root UID-0 account on a box that has no `root` entry, without
+/// touching it: it may be the only superuser left.
+fn emit_uid0_without_root(ctx: &DefenderContext, acct: &Account) {
+    ctx.log_evidence_line("/etc/passwd", &acct.raw_line);
+    ctx.emit(
+        Finding::new(
+            Severity::Critical,
+            "users",
+            format!(
+                "UID-0 account '{}' found and no 'root' account exists — NOT removed",
+                acct.name
+            ),
+            format!("passwd_entry: {}\nremoved: false", acct.raw_line),
+        )
+        .with_context("user", acct.name.clone())
+        .with_context("removed", "false")
+        .with_verdict(
+            Verdict::Investigate,
+            "There is no account named root, so this may be the only superuser (root renamed). \
+             Deleting it would lock everyone out. Restore a proper root entry first, then remove \
+             this one by hand.",
+        ),
+    );
 }
 
 /// Directories that must never be removed as someone's "home".
@@ -335,10 +371,11 @@ fn risk_verdict(name: &str, nopasswd: bool, service_shell: bool) -> (Severity, V
 
 /// True when `shell` is a no-login shell (the account cannot open a TTY).
 fn is_nologin_shell(shell: &str) -> bool {
-    matches!(
-        shell,
-        "/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false" | "/usr/bin/false" | "/dev/null"
-    )
+    // An empty shell field means /bin/sh, which is a login shell.
+    shell == "/dev/null"
+        || ["/nologin", "/false", "/sync", "/halt", "/shutdown"]
+            .iter()
+            .any(|s| shell.ends_with(s))
 }
 
 /// True when `name` appears in sudoers (including sudoers.d) with NOPASSWD.
@@ -354,10 +391,40 @@ fn check_sudoers_file(path: &str, name: &str) -> bool {
     let Some(contents) = crate::core::scan::read_text_file(Path::new(path)) else {
         return false;
     };
+    sudoers_grants_nopasswd(&contents, name, &groups_of(name))
+}
+
+/// Groups `name` belongs to, from `id -nG`.
+fn groups_of(name: &str) -> Vec<String> {
+    std::process::Command::new("id")
+        .args(["-nG", name])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when a NOPASSWD rule in `contents` has `name` (or one of `groups`
+/// as `%group`) as its subject. The subject is the first token, matched
+/// exactly, so user `mail` does not match a rule mentioning `/usr/bin/mail`.
+fn sudoers_grants_nopasswd(contents: &str, name: &str, groups: &[String]) -> bool {
     contents
         .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| l.contains(name) && l.contains("NOPASSWD"))
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && l.contains("NOPASSWD"))
+        .filter_map(|l| l.split_whitespace().next())
+        .any(|subject| {
+            subject.split(',').any(|s| {
+                s == name
+                    || s.strip_prefix('%')
+                        .is_some_and(|g| groups.iter().any(|x| x == g))
+            })
+        })
 }
 
 /// Return the paths of all files inside `/etc/sudoers.d`.
@@ -425,6 +492,35 @@ mod tests {
         assert!(!home_is_disposable(Path::new("relative"), &[]));
         assert!(home_is_disposable(Path::new("/home/toor"), &others));
         assert!(home_is_disposable(Path::new("/var/lib/.sysd"), &others));
+    }
+
+    #[test]
+    fn nopasswd_subject_is_matched_exactly() {
+        let rules = "deploy ALL=(ALL) NOPASSWD: /usr/bin/mail\n%wheel ALL=(ALL) NOPASSWD: ALL\n";
+        assert!(!sudoers_grants_nopasswd(rules, "mail", &[]));
+        assert!(sudoers_grants_nopasswd(rules, "deploy", &[]));
+        assert!(sudoers_grants_nopasswd(rules, "alice", &["wheel".into()]));
+    }
+
+    #[test]
+    fn stock_rhel_service_shells_are_nologin() {
+        assert!(is_nologin_shell("/bin/sync"));
+        assert!(is_nologin_shell("/sbin/halt"));
+        assert!(is_nologin_shell("/sbin/shutdown"));
+        assert!(is_nologin_shell("/usr/bin/nologin"));
+    }
+
+    #[test]
+    fn renamed_root_is_detected() {
+        let a = |n: &str, uid: u32| Account {
+            name: n.into(),
+            uid,
+            home: PathBuf::from("/root"),
+            shell: "/bin/bash".into(),
+            raw_line: String::new(),
+        };
+        assert!(has_real_root(&[a("root", 0), a("toor", 0)]));
+        assert!(!has_real_root(&[a("admin", 0)]));
     }
 
     #[test]

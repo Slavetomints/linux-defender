@@ -52,6 +52,21 @@ pub fn execute(action: &Action) -> Result<String> {
                 )))
             }
         }
+        Action::DisableService(name) => {
+            let status = std::process::Command::new("systemctl")
+                .args(["disable", "--now", name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if status.success() {
+                Ok(format!("Disabled and stopped {}", name))
+            } else {
+                Err(DefenderError::Command(format!(
+                    "systemctl disable --now {} failed",
+                    name
+                )))
+            }
+        }
         Action::Manual(desc) => Ok(format!("Manual action required: {}", desc)),
     }
 }

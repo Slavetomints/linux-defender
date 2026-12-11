@@ -1,6 +1,6 @@
 [package]
 name = "linux-defender"
-version = "1.0.46"
+version = "1.1.6"
 edition = "2024"
 # Verified in CI by .github/workflows/msrv.yml. Edition 2024 sets a hard floor
 # of 1.85; 1.86 is the oldest version the dependency tree builds and tests on.
@@ -30,12 +30,12 @@ nix = { version = "0.31.1", features = ["user", "ioctl"] }
 ratatui = "0.29"
 regex = "1"
 sha2 = "0.10"
+# Atomic, unpredictable temp files for state written as root (baseline,
+# downloads, in-place edits); already in the tree as a test dependency.
+tempfile = "3"
 thiserror = "2"
 walkdir = "2.5.0"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 # One test binary per top-level source module it exercises.
 [[test]]

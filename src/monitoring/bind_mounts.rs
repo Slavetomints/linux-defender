@@ -114,6 +114,71 @@ pub fn parse_mount_line(line: &str) -> Option<MountEntry> {
     })
 }
 
+/// Undo the octal escapes the kernel uses in mount paths (`\040` = space).
+fn unescape_mount_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8)
+        {
+            out.push(v);
+            i += 4;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse one `/proc/self/mountinfo` line.
+///
+/// `/proc/mounts` never says `bind`: the kernel does not keep that flag. A
+/// bind mount shows up in mountinfo as a mount whose *root* (field 4, the
+/// directory of the source filesystem that is mounted) is not `/`. Such
+/// entries get `bind` added to `options` and the source directory as
+/// `device`, so [`classify_mount`] can judge them. Btrfs subvolumes also have
+/// a non-`/` root and are not bind mounts; they are recognised by their
+/// `subvol=` super option.
+pub fn parse_mountinfo_line(line: &str) -> Option<MountEntry> {
+    let (pre, post) = line.split_once(" - ")?;
+    let pre: Vec<&str> = pre.split_whitespace().collect();
+    let post: Vec<&str> = post.split_whitespace().collect();
+    if pre.len() < 6 || post.len() < 2 {
+        return None;
+    }
+    let root = unescape_mount_path(pre[3]);
+    let mountpoint = unescape_mount_path(pre[4]);
+    let mut options = pre[5].to_string();
+    let fstype = post[0].to_string();
+    let source = unescape_mount_path(post[1]);
+    let super_opts = post.get(2).copied().unwrap_or("");
+    // A subvolume mount shows the subvolume itself as its root. A bind mount
+    // of something inside it shows `<subvol>/<path>` with the same `subvol=`
+    // option, so only an exact match is a plain subvolume mount (a prefix
+    // test also let `/@home` pass for `subvol=/@`).
+    let btrfs_subvol = fstype == "btrfs"
+        && super_opts
+            .split(',')
+            .any(|o| o.strip_prefix("subvol=") == Some(root.as_str()));
+    let is_bind = root != "/" && !btrfs_subvol;
+    let device = if is_bind {
+        options.push_str(",bind");
+        root
+    } else {
+        source
+    };
+    Some(MountEntry {
+        device,
+        mountpoint,
+        fstype,
+        options,
+    })
+}
+
 // ── Analysis ──────────────────────────────────────────────────────────────────
 
 /// Classify a single mount entry and return a finding if it is suspicious.
@@ -181,60 +246,41 @@ pub fn classify_mount(entry: &MountEntry) -> Option<(Severity, String)> {
 /// Scan `/proc/mounts` for suspicious bind mounts, overlay mounts, and
 /// tmpfs mounts over system paths.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let mounts_content = match std::fs::read_to_string("/proc/mounts") {
+    let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(c) => c,
         Err(e) => {
             ctx.log_msg(&format!(
-                "[-] bind_mounts: could not read /proc/mounts: {}",
+                "[-] bind_mounts: could not read /proc/self/mountinfo: {}",
                 e
             ));
             return Ok(());
         }
     };
 
-    // Also read /proc/self/mountinfo for extra context (peer groups, parent IDs).
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-
-    for line in mounts_content.lines() {
-        let Some(entry) = parse_mount_line(line) else {
+    for line in mountinfo.lines() {
+        let Some(entry) = parse_mountinfo_line(line) else {
             continue;
         };
         let Some((severity, description)) = classify_mount(&entry) else {
             continue;
         };
 
-        // Find matching line in mountinfo for richer context.
-        let extra_context: Option<String> = mountinfo
-            .lines()
-            .find(|l| l.contains(&entry.mountpoint))
-            .map(|l| l.to_string());
-
-        let mut finding = Finding::new(
+        let finding = Finding::new(
             severity,
             "bind_mounts",
             description.clone(),
-            format!(
-                "Suspicious mount detected.\n  /proc/mounts line: {}\n  {}",
-                line,
-                extra_context
-                    .as_deref()
-                    .map(|s| format!("mountinfo: {}", s))
-                    .unwrap_or_default()
-            ),
+            format!("Suspicious mount detected.\n  mountinfo: {}", line),
         )
-        .with_context("mounts_line", line.to_string())
+        .with_path(std::path::PathBuf::from(&entry.mountpoint))
+        .with_context("mountinfo", line.to_string())
         .with_verdict(
             Verdict::Investigate,
             format!(
-                "Inspect this mount manually with `mount | grep '{}'` and `lsof +D {}`. \
+                "Inspect this mount manually with `findmnt {}` and `lsof +D {}`. \
                 Do NOT unmount without confirming it will not break a running service.",
                 entry.mountpoint, entry.mountpoint
             ),
         );
-
-        if let Some(ctx_line) = &extra_context {
-            finding = finding.with_context("mountinfo", ctx_line.clone());
-        }
 
         ctx.emit(finding);
     }
@@ -368,6 +414,50 @@ mod tests {
             options: "rw,nosuid,nodev".to_string(),
         };
         assert!(classify_mount(&entry).is_none());
+    }
+
+    // ── mountinfo ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn bind_mount_over_passwd_is_seen_in_mountinfo() {
+        let line = "512 29 253:0 /tmp/fake_passwd /etc/passwd rw,relatime shared:1 - ext4 /dev/mapper/rl-root rw";
+        let e = parse_mountinfo_line(line).unwrap();
+        assert!(e.options.contains("bind"));
+        assert_eq!(e.device, "/tmp/fake_passwd");
+        let (sev, _) = classify_mount(&e).unwrap();
+        assert_eq!(sev, Severity::Critical);
+    }
+
+    #[test]
+    fn ordinary_and_btrfs_subvolume_mounts_are_not_binds() {
+        let root = "29 1 253:0 / / rw,relatime shared:1 - xfs /dev/mapper/rl-root rw";
+        assert!(!parse_mountinfo_line(root).unwrap().options.contains("bind"));
+        let btrfs = "30 1 0:31 /root / rw shared:1 - btrfs /dev/sda2 rw,subvol=/root";
+        let e = parse_mountinfo_line(btrfs).unwrap();
+        assert!(!e.options.contains("bind"));
+        assert!(classify_mount(&e).is_none());
+    }
+
+    #[test]
+    fn btrfs_bind_mounts_inside_a_subvolume_are_still_binds() {
+        // `mount --bind /tmp/fake_passwd /etc/passwd` on root-on-btrfs.
+        let shadow = "40 30 0:31 /root/tmp/fake_passwd /etc/passwd rw shared:1 - btrfs /dev/sda2 rw,subvol=/root";
+        let e = parse_mountinfo_line(shadow).unwrap();
+        assert!(e.options.contains("bind"));
+        assert_eq!(e.device, "/root/tmp/fake_passwd");
+        // `/@home` is its own subvolume, not a path inside `/@`.
+        let other = "41 30 0:31 /@home /home rw - btrfs /dev/sda2 rw,subvol=/@";
+        assert!(
+            parse_mountinfo_line(other)
+                .unwrap()
+                .options
+                .contains("bind")
+        );
+    }
+
+    #[test]
+    fn escaped_spaces_in_paths_are_decoded() {
+        assert_eq!(unescape_mount_path("/mnt/my\\040disk"), "/mnt/my disk");
     }
 
     // ── is_system_path ────────────────────────────────────────────────────────

@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::scan::{
-    has_strong_reason, references_untrusted_dir, references_volatile_dir, suspicious_matches,
+    executes_from_volatile_dir, has_strong_reason, references_untrusted_dir, suspicious_matches,
 };
 use crate::core::{
     DefenderContext, DefenderError, Finding, Result, Severity, Verdict, collect_accounts,
@@ -26,8 +26,12 @@ use crate::core::{
 /// System-level directories that may contain `.timer` units.
 const SYSTEM_TIMER_DIRS: &[&str] = &[
     "/etc/systemd/system",
-    "/usr/lib/systemd/system",
     "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    "/etc/systemd/user",
+    "/usr/lib/systemd/user",
     "/root/.config/systemd/user",
 ];
 
@@ -54,8 +58,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
+    // /lib is a symlink to /usr/lib on merged-/usr systems; scan each real
+    // directory once.
+    let mut seen = std::collections::HashSet::new();
     for dir in &dirs {
-        if dir.is_dir() {
+        if dir.is_dir() && seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
             scan_timer_dir(ctx, dir);
         }
     }
@@ -83,7 +90,9 @@ fn scan_timer_dir(ctx: &DefenderContext, dir: &Path) {
             continue;
         }
 
-        let Ok(timer_content) = std::fs::read_to_string(&timer_path) else {
+        let Some(timer_content) =
+            crate::core::scan::read_text_lossy(std::path::Path::new(&timer_path))
+        else {
             continue;
         };
 
@@ -92,16 +101,44 @@ fn scan_timer_dir(ctx: &DefenderContext, dir: &Path) {
         // Check timer file for short intervals
         check_timer_interval(ctx, &timer_path, &timer_content, &unit_name);
 
-        // Find and check the paired service file
+        // The paired unit is `Unit=` when set, else `<stem>.service`, and it
+        // may live in any unit directory, not only next to the timer.
         let service_stem = &name_str[..name_str.len() - ".timer".len()];
-        let service_path = dir.join(format!("{}.service", service_stem));
+        let service_name =
+            timer_target(&timer_content).unwrap_or_else(|| format!("{}.service", service_stem));
+        let service_path = find_unit_file(dir, &service_name);
 
         if service_path.is_file()
-            && let Ok(svc_content) = std::fs::read_to_string(&service_path)
+            && let Some(svc_content) =
+                crate::core::scan::read_text_lossy(std::path::Path::new(&service_path))
         {
             check_service_exec(ctx, &service_path, &svc_content, &timer_path, &unit_name);
         }
     }
+}
+
+/// The unit a timer activates, from its `Unit=` directive.
+fn timer_target(content: &str) -> Option<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix("Unit="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Locate unit file `name`, preferring the timer's own directory.
+fn find_unit_file(timer_dir: &Path, name: &str) -> PathBuf {
+    let local = timer_dir.join(name);
+    if local.is_file() {
+        return local;
+    }
+    SYSTEM_TIMER_DIRS
+        .iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .unwrap_or(local)
 }
 
 // ── Timer interval checks ─────────────────────────────────────────────────────
@@ -121,7 +158,9 @@ fn check_timer_interval(ctx: &DefenderContext, timer_path: &Path, content: &str,
         let val = trimmed[eq_pos + 1..].trim();
 
         match key {
-            "OnUnitActiveSec" | "OnBootSec" | "OnStartupSec" => {
+            // Only these repeat. OnBootSec/OnStartupSec/OnActiveSec fire once
+            // after an event, so a short value there is not "every N seconds".
+            "OnUnitActiveSec" | "OnUnitInactiveSec" => {
                 if let Some(secs) = parse_duration_secs(val)
                     && secs < 60
                 {
@@ -264,18 +303,58 @@ fn check_service_exec(
         ctx.log_evidence_line(&service_path.display().to_string(), trimmed);
         ctx.log_evidence_file(service_path);
 
-        // Stop and disable the timer unit
-        ctx.run_remediation(&["systemctl", "stop", unit_name]);
-        ctx.run_remediation(&["systemctl", "disable", unit_name]);
-
-        // Remove both files -- unless the timer points at a scored service's
-        // unit, in which case only the timer goes; the service file is left
-        // for a human to repair.
         let svc_name = service_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let svc_removed = if is_scored_unit(&svc_name) {
+        // The service the timer started may still be running (a long-lived
+        // implant outlives its timer), so it is stopped too, unless it backs
+        // a scored service.
+        let scored = is_scored_unit(&svc_name);
+        let mut stop: Vec<&str> = vec![unit_name];
+        if !scored {
+            stop.push(&svc_name);
+        }
+
+        // Stop and disable the timer in the manager that runs it: the system
+        // instance, one user's instance, or (global user units) every user's.
+        // `--global disable` only changes what future logins load: each user
+        // manager already running keeps the timer until told to stop it.
+        let scope = unit_scope(timer_path);
+        let managers: Vec<String> = match &scope {
+            UnitScope::System => Vec::new(),
+            UnitScope::User(user) => vec![user.clone()],
+            UnitScope::GlobalUser => running_user_managers(),
+        };
+        match &scope {
+            UnitScope::System => {
+                for unit in &stop {
+                    ctx.run_remediation(&["systemctl", "stop", unit]);
+                }
+                ctx.run_remediation(&["systemctl", "disable", unit_name]);
+            }
+            UnitScope::User(user) => {
+                let machine = format!("{user}@");
+                for unit in &stop {
+                    ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit]);
+                }
+                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "disable", unit_name]);
+            }
+            UnitScope::GlobalUser => {
+                ctx.run_remediation(&["systemctl", "--global", "disable", unit_name]);
+                for user in &managers {
+                    let machine = format!("{user}@");
+                    for unit in &stop {
+                        ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit]);
+                    }
+                }
+            }
+        }
+
+        // Remove both files -- unless the timer points at a scored service's
+        // unit, in which case only the timer goes; the service file is left
+        // for a human to repair.
+        let svc_removed = if scored {
             ctx.log_msg(&format!(
                 "[!] {} backs a scored service -- removing timer only, NOT the service file",
                 svc_name
@@ -285,6 +364,14 @@ fn check_service_exec(
             ctx.remove_path_logged(service_path)
         };
         let tmr_removed = ctx.remove_path_logged(timer_path);
+        // A user manager keeps a removed unit loaded until it reloads.
+        if scope == UnitScope::System {
+            ctx.run_remediation(&["systemctl", "daemon-reload"]);
+        }
+        for user in &managers {
+            let machine = format!("{user}@");
+            ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "daemon-reload"]);
+        }
 
         let flag_summary = if reasons.is_empty() {
             format!(
@@ -338,12 +425,85 @@ fn check_service_exec(
     }
 }
 
+/// Login names whose user manager (`user@<uid>.service`) is running: every
+/// manager a global user unit under /etc or /usr is loaded in.
+fn running_user_managers() -> Vec<String> {
+    let listing = std::process::Command::new("systemctl")
+        .args([
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--no-legend",
+            "--plain",
+            "user@*.service",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    user_manager_uids(&listing)
+        .into_iter()
+        .filter_map(|uid| {
+            nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                .ok()
+                .flatten()
+                .map(|u| u.name)
+        })
+        .collect()
+}
+
+/// UIDs of the `user@<uid>.service` units in `systemctl list-units` output.
+/// Template instances of other units (`user-runtime-dir@`) are not managers.
+fn user_manager_uids(listing: &str) -> Vec<u32> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            l.split_whitespace()
+                .next()?
+                .strip_prefix("user@")?
+                .strip_suffix(".service")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// Which systemd manager a unit file belongs to.
+#[derive(Debug, PartialEq, Eq)]
+enum UnitScope {
+    /// The system instance (`systemctl`).
+    System,
+    /// One account's user instance (`systemctl --user -M <user>@`).
+    User(String),
+    /// Shared user units under /etc or /usr (`systemctl --global`).
+    GlobalUser,
+}
+
+/// Decide the manager for a unit at `path`.
+fn unit_scope(path: &Path) -> UnitScope {
+    let p = path.to_string_lossy();
+    if p.starts_with("/etc/systemd/user/") || p.contains("/lib/systemd/user/") {
+        return UnitScope::GlobalUser;
+    }
+    if p.contains("/.config/systemd/user/") {
+        let home = p.split("/.config/systemd/user/").next().unwrap_or("");
+        if let Ok(accounts) = collect_accounts()
+            && let Some(a) = accounts
+                .iter()
+                .find(|a| a.home.to_string_lossy().trim_end_matches('/') == home)
+        {
+            return UnitScope::User(a.name.clone());
+        }
+    }
+    UnitScope::System
+}
+
 // ── Detection helpers ─────────────────────────────────────────────────────────
 
 /// Whether a suspicious ExecStart is strong enough to stop the timer and
 /// quarantine its files: a strong pattern or a volatile-directory binary.
 fn exec_is_removable(val: &str) -> bool {
-    has_strong_reason(&suspicious_matches(val)) || references_volatile_dir(val)
+    let cmd = val.trim_start_matches(['-', '@', ':', '+', '!']);
+    has_strong_reason(&suspicious_matches(val)) || executes_from_volatile_dir(cmd, &|_| false)
 }
 
 /// Return true if the `ExecStart` value looks suspicious (untrusted paths or bad patterns).
@@ -392,39 +552,49 @@ fn parse_duration_secs(s: &str) -> Option<u64> {
         if let Some(secs) = parse_duration_part(part) {
             total = total.saturating_add(secs);
             found_any = true;
-        } else if part.chars().all(|c| c.is_ascii_digit()) {
-            // A bare number without a unit is treated as seconds.
-            if let Ok(n) = part.parse::<u64>() {
-                total = total.saturating_add(n);
-                found_any = true;
-            }
         }
     }
 
     if found_any { Some(total) } else { None }
 }
 
-/// Seconds for a single component like `10s`, `5min`, `2h`.
-///
-/// The `min` suffix must be checked before `m` to avoid misparse.
-/// The `ms`/`us` suffixes map to 0 — sub-second timers are certainly < 60s.
+/// Seconds for a single component like `10s`, `5min`, `2h`, `1.5s`,
+/// `10sec`, or a glued compound like `1h30m`. Sub-second units count as 0.
 fn parse_duration_part(s: &str) -> Option<u64> {
-    if let Some(n) = s.strip_suffix("min") {
-        n.parse::<u64>().ok().map(|n| n * 60)
-    } else if let Some(n) = s.strip_suffix("ms").or_else(|| s.strip_suffix("us")) {
-        // Sub-second precision — 0 seconds, definitely triggers the < 60 check
-        n.parse::<u64>().ok().map(|_| 0)
-    } else if let Some(n) = s.strip_suffix('s') {
-        n.parse().ok()
-    } else if let Some(n) = s.strip_suffix('m') {
-        n.parse::<u64>().ok().map(|n| n * 60)
-    } else if let Some(n) = s.strip_suffix('h') {
-        n.parse::<u64>().ok().map(|n| n * 3600)
-    } else if let Some(n) = s.strip_suffix('d') {
-        n.parse::<u64>().ok().map(|n| n * 86400)
-    } else {
-        None
+    // Glued compound: split at every digit run.
+    let mut total = 0f64;
+    let mut found = false;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let n: f64 = rest[..num_end].parse().ok()?;
+        let after = &rest[num_end..];
+        let unit_end = after
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(after.len());
+        let unit = &after[..unit_end];
+        let mult = match unit {
+            "" | "s" | "sec" | "second" | "seconds" => 1.0,
+            "ms" | "msec" | "us" | "usec" | "ns" | "nsec" => 0.0,
+            "m" | "min" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            "d" | "day" | "days" => 86400.0,
+            "w" | "week" | "weeks" => 604800.0,
+            _ => return None,
+        };
+        if unit.is_empty() && !after.is_empty() {
+            return None;
+        }
+        total += n * mult;
+        found = true;
+        rest = &after[unit_end..];
     }
+    found.then_some(total as u64)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -640,5 +810,53 @@ mod tests {
     #[test]
     fn oncalendar_step_1_is_frequent() {
         assert!(oncalendar_is_frequent("*:*:00/1"));
+    }
+
+    #[test]
+    fn more_duration_spellings_parse() {
+        assert_eq!(parse_duration_secs("10sec"), Some(10));
+        assert_eq!(parse_duration_secs("1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs("1.5min"), Some(90));
+        assert_eq!(parse_duration_secs("250msec"), Some(0));
+        assert!(parse_duration_secs("soon").is_none());
+    }
+
+    #[test]
+    fn unit_directive_names_the_paired_service() {
+        assert_eq!(
+            timer_target("[Timer]\nOnCalendar=*:*:*\nUnit=innocent.service\n"),
+            Some("innocent.service".into())
+        );
+        assert_eq!(timer_target("[Timer]\nOnBootSec=5\n"), None);
+    }
+
+    #[test]
+    fn running_user_managers_are_read_from_list_units() {
+        let listing = "user@0.service loaded active running User Manager for UID 0\n\
+                       user@1000.service loaded active running User Manager for UID 1000\n\
+                       user-runtime-dir@1000.service loaded active exited User Runtime Directory\n\
+                       user@x.service loaded active running junk\n";
+        assert_eq!(user_manager_uids(listing), vec![0, 1000]);
+        assert!(user_manager_uids("").is_empty());
+    }
+
+    #[test]
+    fn unit_scope_by_location() {
+        assert_eq!(
+            unit_scope(Path::new("/etc/systemd/system/x.timer")),
+            UnitScope::System
+        );
+        assert_eq!(
+            unit_scope(Path::new("/etc/systemd/user/x.timer")),
+            UnitScope::GlobalUser
+        );
+        assert_eq!(
+            unit_scope(Path::new("/usr/lib/systemd/user/x.timer")),
+            UnitScope::GlobalUser
+        );
+        assert_eq!(
+            unit_scope(Path::new("/root/.config/systemd/user/x.timer")),
+            UnitScope::User("root".into())
+        );
     }
 }

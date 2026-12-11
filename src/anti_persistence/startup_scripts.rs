@@ -18,7 +18,13 @@ const SYSTEM_FILES: &[&str] = &[
     "/etc/bash.bashrc",
     "/etc/bashrc",
     "/etc/zsh/zshrc",
+    "/etc/zshrc",
+    "/etc/zsh/zshenv",
+    "/etc/zshenv",
+    "/etc/zprofile",
     "/etc/csh.cshrc",
+    "/etc/csh.login",
+    "/etc/environment",
 ];
 
 /// Drop-in directory sourced by `/etc/profile`.
@@ -33,10 +39,13 @@ const USER_FILES: &[&str] = &[
     ".bash_profile",
     ".bash_login",
     ".bash_logout",
+    ".bash_aliases",
     ".profile",
     ".zshrc",
+    ".zshenv",
     ".zprofile",
     ".zlogin",
+    ".pam_environment",
 ];
 
 /// A dangerous-looking line in a shell startup file.
@@ -63,14 +72,28 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.debug(&format!("Checking {} startup file(s)", targets.len()));
 
+    // The same file can be listed twice (/etc/zshrc and /etc/zsh/zshrc as
+    // one symlink; two accounts sharing a home), and a line repeated in a
+    // file is removed by the first pass; report each (file, line) once.
+    let mut seen_files = std::collections::HashSet::new();
+    let mut seen_hits = std::collections::HashSet::new();
     let mut hits = Vec::new();
     for target in &targets {
-        hits.extend(inspect_file(target));
+        let canonical = target.canonicalize().unwrap_or_else(|_| target.clone());
+        if !seen_files.insert(canonical.clone()) {
+            continue;
+        }
+        for hit in inspect_file(target) {
+            if seen_hits.insert((canonical.clone(), hit.line.clone())) {
+                hits.push(hit);
+            }
+        }
     }
 
     // Check /etc/skel separately — findings are Critical because they propagate
     // to every new account the system creates.
     let skel_hits = scan_skel(ctx);
+    scan_sysv_init(ctx);
 
     if hits.is_empty() && skel_hits == 0 {
         ctx.log_msg("[✓] No suspicious lines in any shell startup file");
@@ -256,6 +279,62 @@ fn scan_skel(ctx: &DefenderContext) -> usize {
         }
     }
     count
+}
+
+/// SysV init scripts in `/etc/init.d` (and `/etc/rc.d/init.d`) run as root
+/// at boot. Package scripts that match the package database are skipped;
+/// anything else is reported, higher when its content matches a strong
+/// pattern. Report-only: deleting an init script can break boot.
+fn scan_sysv_init(ctx: &DefenderContext) {
+    let verifier = crate::core::pkg::PkgVerifier::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in ["/etc/init.d", "/etc/rc.d/init.d"] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if !path.is_file() || !seen.insert(canonical) || verifier.is_pristine(&path) {
+                continue;
+            }
+            let content = read_text_file(&path).unwrap_or_default();
+            let reasons: Vec<&'static str> = content
+                .lines()
+                .filter_map(effective_line)
+                .flat_map(suspicious_matches)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let strong = has_strong_reason(&reasons);
+            ctx.emit(
+                Finding::new(
+                    if strong {
+                        Severity::High
+                    } else {
+                        Severity::Medium
+                    },
+                    "startup_scripts",
+                    format!(
+                        "Init script {} is not an unmodified package file{}",
+                        path.display(),
+                        if strong {
+                            " and contains suspicious commands"
+                        } else {
+                            ""
+                        }
+                    ),
+                    format!("path: {}\npatterns: {}", path.display(), reasons.join(", ")),
+                )
+                .with_path(path.clone())
+                .with_verdict(
+                    Verdict::Investigate,
+                    "Init scripts run as root at boot. Check whether this one is yours; disable \
+                     it with update-rc.d/chkconfig rather than deleting it.",
+                ),
+            );
+        }
+    }
 }
 
 /// Report a line whose matches are all weak (an `export ... curl` helper, a

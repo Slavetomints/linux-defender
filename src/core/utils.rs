@@ -55,11 +55,14 @@ impl UserAccount {
     /// assert!(alice.can_log_in());
     /// assert!(!daemon.can_log_in());
     /// ```
+    ///
+    /// An empty shell field means `/bin/sh` to login(1) and sshd, so such an
+    /// account *can* log in and its dotfiles are checked.
     pub fn can_log_in(&self) -> bool {
-        !self.shell.is_empty()
-            && !self.shell.ends_with("/nologin")
-            && !self.shell.ends_with("/false")
-            && !self.shell.ends_with("/sync")
+        self.shell != "/dev/null"
+            && !["/nologin", "/false", "/sync", "/halt", "/shutdown"]
+                .iter()
+                .any(|s| self.shell.ends_with(s))
     }
 }
 
@@ -155,7 +158,7 @@ pub fn prompt_string_default(question: &str, default: &str) -> Result<String> {
 /// ```
 /// use linux_defender::core::truncate_chars;
 ///
-/// assert_eq!(truncate_chars("hello", 3), "hel");
+/// assert_eq!(truncate_chars("hello", 4), "hell");
 /// assert_eq!(truncate_chars("héllo", 2), "hé");
 /// assert_eq!(truncate_chars("short", 80), "short");
 /// ```
@@ -164,6 +167,50 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
         Some((idx, _)) => &s[..idx],
         None => s,
     }
+}
+
+/// True when the program name `name` is one of `patterns`, or a variant of
+/// one: a version (`python3`, `php8.2`, `php8.2-fpm`, `foo-2`) or any suffix
+/// after a `.` (`python3.11`, `nc.openbsd`, `nc.traditional`,
+/// `sh.distrib`). Debian runs netcat as `nc.openbsd` through the
+/// alternatives symlink, so `/proc/<pid>/exe` never says `nc`.
+///
+/// A word after `-` or `_` is a different program (`make-ssl-cert` is not
+/// `make`), so hyphenated variants that matter are listed as patterns of
+/// their own (`php-fpm`, `php-cgi`, `httpd-prefork`). So is anything glued
+/// on: a bare prefix test let `sh` match `sha256sum`, `shuf` and
+/// `shutdown`, `go` match `gocryptfs`, and `ssh` match `sshd`.
+///
+/// # Examples
+///
+/// ```
+/// use linux_defender::core::program_name_matches;
+///
+/// assert!(program_name_matches("python3.11", &["python3"]));
+/// assert!(program_name_matches("php8.2-fpm", &["php"]));
+/// assert!(program_name_matches("/usr/bin/nc.openbsd", &["nc"]));
+/// assert!(program_name_matches("php-fpm8.2", &["php-fpm"]));
+/// assert!(!program_name_matches("make-ssl-cert", &["make"]));
+/// assert!(!program_name_matches("sha256sum", &["sh"]));
+/// assert!(!program_name_matches("gocryptfs", &["go"]));
+/// assert!(!program_name_matches("sshd", &["ssh"]));
+/// ```
+pub fn program_name_matches(name: &str, patterns: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = base.trim_end_matches(" (deleted)");
+    let is_digit = |c: char| c.is_ascii_digit();
+    patterns.iter().any(|p| {
+        let Some(rest) = base.strip_prefix(&p.to_ascii_lowercase()) else {
+            return false;
+        };
+        rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with(is_digit)
+            || rest
+                .strip_prefix(['-', '_'])
+                .is_some_and(|r| r.starts_with(is_digit))
+    })
 }
 
 /// Strip ANSI/VT100 escape sequences so raw output renders cleanly in ratatui.
@@ -183,8 +230,16 @@ pub fn strip_ansi(s: &str) -> String {
                 }
                 Some(&']') => {
                     chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2 == '\x07' || c2 == '\x1b' {
+                    // OSC ends with BEL or ST (`ESC \\`); consume the `\\` of
+                    // ST too, or it leaks into the output.
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\x07' {
+                            break;
+                        }
+                        if c2 == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
                             break;
                         }
                     }
@@ -223,6 +278,13 @@ weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
         // Replacement characters from a lossy decode of binary garbage.
         let lossy = String::from_utf8_lossy(&[0xff; 100]).into_owned();
         assert_eq!(truncate_chars(&lossy, 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn osc_with_string_terminator_is_fully_stripped() {
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\\done"), "done");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
     }
 
     #[test]

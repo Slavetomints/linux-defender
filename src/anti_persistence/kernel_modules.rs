@@ -37,6 +37,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
     report_untracked(ctx, &modules)?;
     report_hidden_modules(ctx, &modules);
     report_load_config(ctx);
+    report_modprobe_hooks(ctx);
 
     ctx.emit(Finding::new(
         Severity::Info,
@@ -153,6 +154,106 @@ fn report_load_config(ctx: &DefenderContext) {
             .with_path(path),
         );
     }
+}
+
+/// `install`/`remove` lines in modprobe.d run an arbitrary shell command as
+/// root whenever the named module loads (often at every boot). Distros use
+/// a handful (`/bin/true` to blacklist, chaining to the real modprobe);
+/// anything that runs something else is reported. A file that is an
+/// unmodified package file is trusted whatever its hooks look like (older
+/// `alsa-base` chains with `&&`); added or edited files are held to the
+/// strict stock forms of [`modprobe_hook_is_benign`].
+fn report_modprobe_hooks(ctx: &DefenderContext) {
+    let verifier = crate::core::pkg::PkgVerifier::new();
+    for dir in [
+        "/etc/modprobe.d",
+        "/run/modprobe.d",
+        "/usr/lib/modprobe.d",
+        "/lib/modprobe.d",
+    ] {
+        for (path, contents) in read_text_files(Path::new(dir)) {
+            if verifier.is_pristine(&path) {
+                continue;
+            }
+            for line in contents.lines().filter_map(effective_line) {
+                let mut words = line.split_whitespace();
+                let kind = words.next().unwrap_or("");
+                if kind != "install" && kind != "remove" {
+                    continue;
+                }
+                let module = words.next().unwrap_or("?");
+                let cmd: Vec<&str> = words.collect();
+                let cmd = cmd.join(" ");
+                if modprobe_hook_is_benign(&cmd) {
+                    continue;
+                }
+                let reasons = crate::core::scan::suspicious_matches(&cmd);
+                ctx.emit(
+                    Finding::new(
+                        if reasons.is_empty() {
+                            Severity::Medium
+                        } else {
+                            Severity::Critical
+                        },
+                        "kernel_modules",
+                        format!("modprobe {kind} hook for {module} runs: {cmd}"),
+                        format!(
+                            "file: {}\nline: {}\npatterns: {}",
+                            path.display(),
+                            line,
+                            reasons.join(", ")
+                        ),
+                    )
+                    .with_path(path.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// Stock hook commands: blacklisting with exactly `/bin/true` or
+/// `/bin/false`, or chaining to the real modprobe with options, module names
+/// and the variables kmod expands. kmod runs the command through `/bin/sh`,
+/// so anything a shell would interpret (`;`, `&&`, `|`, `$(...)`, backticks,
+/// redirections) is not stock. Neither is a modprobe told to read another
+/// config (`-C`) or module tree (`-d`), which can carry hooks of its own.
+fn modprobe_hook_is_benign(cmd: &str) -> bool {
+    const BLOCKERS: &[&str] = &[
+        "/bin/true",
+        "/bin/false",
+        "/usr/bin/true",
+        "/usr/bin/false",
+        "true",
+        "false",
+    ];
+    const MODPROBE: &[&str] = &[
+        "/sbin/modprobe",
+        "/usr/sbin/modprobe",
+        "/bin/modprobe",
+        "/usr/bin/modprobe",
+        "modprobe",
+    ];
+    const SHELL_SYNTAX: &[char] = &[
+        ';', '&', '|', '$', '`', '(', ')', '<', '>', '\\', '"', '\'', '{', '}', '*', '?',
+    ];
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let Some((&program, args)) = words.split_first() else {
+        return false;
+    };
+    if BLOCKERS.contains(&program) {
+        return args.is_empty();
+    }
+    if !MODPROBE.contains(&program) {
+        return false;
+    }
+    args.iter().all(|w| {
+        let expanded_by_kmod = matches!(*w, "$CMDLINE_OPTS" | "$MODPROBE_OPTIONS");
+        let other_config = matches!(*w, "-C" | "--config" | "-d" | "--dirname")
+            || w.starts_with("--config=")
+            || w.starts_with("--dirname=")
+            || w.starts_with('/');
+        expanded_by_kmod || (!other_config && !w.contains(SHELL_SYNTAX))
+    })
 }
 
 /// Read and parse the currently loaded modules from `/proc/modules`.
@@ -349,5 +450,36 @@ snd_hda_intel 57344 3 snd_hda_codec,snd_hwdep Live 0x0000000000000000
     #[test]
     fn hyphen_and_underscore_names_normalise_together() {
         assert_eq!(normalise("snd-hda-intel"), normalise("snd_hda_intel"));
+    }
+
+    #[test]
+    fn modprobe_hooks_benign_vs_backdoor() {
+        for cmd in [
+            "/bin/true",
+            "/bin/false",
+            "/usr/bin/false",
+            "/sbin/modprobe --ignore-install snd $CMDLINE_OPTS",
+            "/sbin/modprobe -i snd-hda-intel $MODPROBE_OPTIONS",
+            "modprobe --ignore-install nouveau",
+        ] {
+            assert!(modprobe_hook_is_benign(cmd), "{cmd}");
+        }
+        for cmd in [
+            "",
+            "/bin/true && /usr/local/lib/.helper",
+            "/bin/false; /tmp/x",
+            "/bin/true /usr/local/lib/.helper",
+            "/opt/.x/run $MODPROBE_OPTIONS",
+            "/sbin/modprobe --ignore-install x; /tmp/.x/beacon",
+            "/sbin/modprobe $(/usr/local/.x) snd",
+            "/sbin/modprobe snd `id`",
+            "/sbin/modprobe snd > /dev/null",
+            "/sbin/modprobe -C /root/.x.conf snd",
+            "/sbin/modprobe --config=/root/.x.conf snd",
+            "/sbin/modprobe -d /tmp/tree snd",
+            "/usr/local/lib/.helper",
+        ] {
+            assert!(!modprobe_hook_is_benign(cmd), "{cmd}");
+        }
     }
 }

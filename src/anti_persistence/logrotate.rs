@@ -16,7 +16,13 @@ const MAIN_CONFIG: &str = "/etc/logrotate.conf";
 const CONFIG_DIR: &str = "/etc/logrotate.d";
 
 /// Directives that open a block of shell executed by logrotate.
-const SCRIPT_DIRECTIVES: &[&str] = &["prerotate", "postrotate", "firstaction", "lastaction"];
+const SCRIPT_DIRECTIVES: &[&str] = &[
+    "prerotate",
+    "postrotate",
+    "firstaction",
+    "lastaction",
+    "preremove",
+];
 
 /// A block of shell that logrotate executes as root.
 pub struct ScriptBlock {

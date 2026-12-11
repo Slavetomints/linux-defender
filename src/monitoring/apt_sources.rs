@@ -37,6 +37,8 @@ const INSECURE_OPTIONS: &[&str] = &["trusted=yes", "allow-insecure=yes", "allow-
 
 /// Audit all apt source definitions for untrusted hosts and disabled verification.
 pub fn run(ctx: &DefenderContext) -> Result {
+    // RHEL family: same two questions for dnf/yum repos.
+    audit_rpm_repos(ctx);
     if !Path::new(SOURCES_FILE).exists() && !Path::new(SOURCES_DIR).exists() {
         ctx.log_msg("[+] No apt sources present — skipping apt source audit");
         return Ok(());
@@ -74,6 +76,138 @@ pub fn run(ctx: &DefenderContext) -> Result {
         flagged
     ));
     Ok(())
+}
+
+/// Host suffixes for official RHEL-family and common vendor repositories.
+const TRUSTED_RPM_HOST_SUFFIXES: &[&str] = &[
+    ".rockylinux.org",
+    "rockylinux.org",
+    ".redhat.com",
+    ".centos.org",
+    ".almalinux.org",
+    ".fedoraproject.org",
+    ".microsoft.com", // packages.microsoft.com: dotnet for nopCommerce
+    ".nginx.org",
+    ".remirepo.net",
+    ".mariadb.org",
+];
+
+/// One `[section]` of a .repo file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RepoSection {
+    /// Section id.
+    pub id: String,
+    /// `enabled=` (defaults to true).
+    pub enabled: bool,
+    /// `gpgcheck=` value, if set.
+    pub gpgcheck: Option<bool>,
+    /// Hosts from `baseurl=` / `mirrorlist=` / `metalink=`.
+    pub hosts: Vec<String>,
+}
+
+/// Parse a dnf/yum `.repo` (or dnf.conf) file into sections.
+pub fn parse_repo_file(text: &str) -> Vec<RepoSection> {
+    let mut out: Vec<RepoSection> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            out.push(RepoSection {
+                id: id.to_string(),
+                enabled: true,
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(cur) = out.last_mut() else {
+            continue;
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            // Continuation lines of a multi-URL baseurl.
+            if let Some(h) = host_of(line) {
+                cur.hosts.push(h);
+            }
+            continue;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        let truthy = matches!(v.to_ascii_lowercase().as_str(), "1" | "yes" | "true" | "on");
+        match k.as_str() {
+            "enabled" => cur.enabled = truthy,
+            "gpgcheck" => cur.gpgcheck = Some(truthy),
+            "baseurl" | "mirrorlist" | "metalink" => {
+                cur.hosts.extend(v.split_whitespace().filter_map(host_of));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Audit /etc/yum.repos.d and dnf.conf.
+fn audit_rpm_repos(ctx: &DefenderContext) {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for f in ["/etc/dnf/dnf.conf", "/etc/yum.conf"] {
+        if Path::new(f).is_file() {
+            files.push(PathBuf::from(f));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/etc/yum.repos.d") {
+        files.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "repo")),
+        );
+    }
+    for file in files {
+        let Some(text) = crate::core::scan::read_text_lossy(&file) else {
+            continue;
+        };
+        for sec in parse_repo_file(&text) {
+            if !sec.enabled && sec.id != "main" {
+                continue;
+            }
+            let mut reasons = Vec::new();
+            let mut severity = Severity::High;
+            if sec.gpgcheck == Some(false) {
+                reasons.push("gpgcheck=0 (signature verification disabled)".to_string());
+                severity = Severity::Critical;
+            }
+            for h in &sec.hosts {
+                let lower = h.to_ascii_lowercase();
+                if !TRUSTED_RPM_HOST_SUFFIXES
+                    .iter()
+                    .any(|s| lower.ends_with(s) || lower == s.trim_start_matches('.'))
+                {
+                    reasons.push(format!("host '{h}' is not a known distro/vendor mirror"));
+                }
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+            ctx.emit(
+                Finding::new(
+                    severity,
+                    "apt_sources",
+                    format!("Suspicious package repo [{}] in {}", sec.id, file.display()),
+                    format!(
+                        "file: {}\nrepo: {}\nreasons: {}",
+                        file.display(),
+                        sec.id,
+                        reasons.join("; ")
+                    ),
+                )
+                .with_path(file.clone())
+                .with_verdict(
+                    Verdict::Investigate,
+                    "A repo like this can feed attacker packages to the next dnf install. \
+                     Disable it (`dnf config-manager --set-disabled <id>`) or fix gpgcheck.",
+                ),
+            );
+        }
+    }
 }
 
 /// True when `host` is not part of the official Debian/Ubuntu mirror network.
@@ -316,5 +450,16 @@ mod tests {
         let content = "deb cdrom:[Debian]/ bookworm main\ndeb file:/srv/mirror bookworm main\n";
         let n = audit_one_line(&ctx, Path::new("/etc/apt/sources.list"), content);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn rpm_repo_parsing_flags_gpgcheck_off_and_odd_hosts() {
+        let text = "[baseos]\nbaseurl=https://dl.rockylinux.org/$contentdir/9/BaseOS/x86_64/os/\ngpgcheck=1\n\
+[evil]\nbaseurl=http://10.9.9.9/repo/\ngpgcheck=0\nenabled=1\n[off]\nbaseurl=http://x/\nenabled=0\n";
+        let secs = parse_repo_file(text);
+        assert_eq!(secs.len(), 3);
+        assert_eq!(secs[0].hosts, vec!["dl.rockylinux.org".to_string()]);
+        assert_eq!(secs[1].gpgcheck, Some(false));
+        assert!(!secs[2].enabled);
     }
 }

@@ -19,26 +19,59 @@ use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict};
 /// Critical packages to verify on RPM-based systems.
 const RPM_PACKAGES: &[&str] = &[
     "openssh-server",
+    "openssh-clients",
     "postfix",
     "dovecot",
     "httpd",
-    "apache2",
+    "nginx",
+    "mariadb-server",
+    "vsftpd",
     "php",
     "php-common",
     "php-cli",
     "php-fpm",
+    "sudo",
+    "pam",
+    "shadow-utils",
+    "coreutils",
+    "procps-ng",
+    "iproute",
+    "util-linux",
+    "systemd",
+    "glibc",
+    "openssl",
+    "cronie",
 ];
 
 /// Critical packages to verify on Debian-based systems.
 const DEB_PACKAGES: &[&str] = &[
     "openssh-server",
+    "openssh-client",
     "postfix",
     "dovecot-core",
+    "dovecot-imapd",
+    "dovecot-pop3d",
     "apache2",
+    "nginx",
+    "mariadb-server",
+    "vsftpd",
     "php-common",
     "php-cli",
     "php-fpm",
     "libapache2-mod-php",
+    "sudo",
+    "libpam-modules",
+    "libpam-runtime",
+    "passwd",
+    "login",
+    "coreutils",
+    "procps",
+    "iproute2",
+    "util-linux",
+    "systemd",
+    "libc6",
+    "openssl",
+    "cron",
 ];
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -94,86 +127,119 @@ fn check_rpm_integrity(ctx: &DefenderContext) {
             if line.is_empty() {
                 continue;
             }
-            parse_rpm_verify_line(ctx, pkg, line);
+            report_verify_line(ctx, PkgManager::Rpm, "rpm -V", pkg, line);
         }
     }
 }
 
-/// Parse one `rpm -V` output line and emit a finding if the checksum changed.
+/// What one package-verify output line says about a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerifyHit {
+    /// Content checksum differs from the package database.
+    ChecksumMismatch,
+    /// Size differs but the checksum test did not run or passed.
+    SizeChanged,
+    /// The file is gone.
+    Missing,
+}
+
+/// Classify an `rpm -V` / `dpkg --verify` line. Returns the file path and
+/// what changed, or `None` for config files (expected to diverge) and lines
+/// that report nothing of interest.
 ///
-/// Format: `SM5DLUGT c /path/to/file`
-/// Position 2 (0-indexed) = '5' means MD5/checksum mismatch.
-/// Position 0 = 'S' means size changed.
-fn parse_rpm_verify_line(ctx: &DefenderContext, pkg: &str, line: &str) {
-    let flags = line.split_whitespace().next().unwrap_or("");
-    let path = line.split_whitespace().last().unwrap_or(line);
+/// Both tools print a 9-character flag field (`S.5....T.`, `??5??????`)
+/// where the third character is `5` when the digest differs, an optional
+/// attribute marker (`c` config, `d` doc, `g` ghost, `l`, `r`), then the
+/// path, which may contain spaces. A missing file is reported as
+/// `missing   c /path`.
+pub(crate) fn classify_verify_line(line: &str) -> Option<(String, VerifyHit)> {
+    let line = line.trim_end();
+    let (flags, rest) = line.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (attr, path) = match rest.split_once(char::is_whitespace) {
+        Some((a, p)) if a.len() == 1 && !a.starts_with('/') => (a, p.trim_start()),
+        _ => ("", rest),
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    // Config files legitimately differ (we edit sshd_config ourselves).
+    if attr == "c" {
+        return None;
+    }
+    if flags == "missing" {
+        return Some((path.to_string(), VerifyHit::Missing));
+    }
+    if flags.len() < 3 {
+        return None;
+    }
+    if flags.chars().nth(2) == Some('5') {
+        Some((path.to_string(), VerifyHit::ChecksumMismatch))
+    } else if flags.starts_with('S') {
+        Some((path.to_string(), VerifyHit::SizeChanged))
+    } else {
+        None
+    }
+}
 
-    // Skip config-file markers — they legitimately diverge from package defaults.
-    let is_config = line.split_whitespace().nth(1) == Some("c");
-    if is_config {
+/// Command that reinstalls `pkg` for the detected package manager.
+fn reinstall_hint(pm: PkgManager, pkg: &str) -> String {
+    match pm {
+        PkgManager::Rpm => format!("dnf reinstall -y {pkg}"),
+        PkgManager::Dpkg => format!("apt-get install --reinstall -y {pkg}"),
+        PkgManager::Unknown => format!("reinstall {pkg}"),
+    }
+}
+
+/// Emit a finding for one verify line, if it reports tampering.
+fn report_verify_line(ctx: &DefenderContext, pm: PkgManager, tool: &str, pkg: &str, line: &str) {
+    let Some((path, hit)) = classify_verify_line(line) else {
         return;
-    }
-
-    let checksum_changed = flags.chars().nth(1) == Some('5');
-    let size_changed = flags.starts_with('S');
-
-    if checksum_changed {
-        ctx.log_evidence_line(&format!("rpm -V {}", pkg), line);
-        ctx.emit(
-            Finding::new(
-                Severity::Critical,
-                "malicious_binaries",
-                format!(
-                    "Package file checksum mismatch: {} (package: {})",
-                    path, pkg
-                ),
-                format!(
-                    "package: {}\nfile: {}\nrpm -V output: {}\n\n\
-                     The file's checksum no longer matches the package database. \
-                     This may indicate a replaced or patched binary — a common red-team \
-                     technique to install a backdoored version of a service.",
-                    pkg, path, line
-                ),
-            )
-            .with_context("package", pkg.to_string())
-            .with_context("file", path.to_string())
-            .with_context("rpm_flags", flags.to_string())
-            .with_verdict(
-                Verdict::Investigate,
-                format!(
-                    "Reinstall the package to restore the binary: `rpm -ivh --replacepkgs {}`\n\
-                     Check {} for signs of compromise before replacing.",
-                    pkg, path
-                ),
-            )
-            .with_action(Action::Manual(format!("rpm -ivh --replacepkgs {}", pkg))),
-        );
-    } else if size_changed {
-        ctx.log_evidence_line(&format!("rpm -V {}", pkg), line);
-        ctx.emit(
-            Finding::new(
-                Severity::High,
-                "malicious_binaries",
-                format!("Package file size changed: {} (package: {})", path, pkg),
-                format!("package: {}\nfile: {}\nrpm -V output: {}", pkg, path, line),
-            )
-            .with_context("package", pkg.to_string())
-            .with_context("file", path.to_string())
-            .with_verdict(
-                Verdict::Investigate,
-                format!(
-                    "File size diverged from package database for {}. \
-                     Investigate whether this is a legitimate config change or tampering.",
-                    path
-                ),
+    };
+    let (severity, what) = match hit {
+        VerifyHit::ChecksumMismatch => (Severity::Critical, "checksum mismatch"),
+        VerifyHit::Missing => (Severity::High, "file missing"),
+        VerifyHit::SizeChanged => (Severity::High, "size changed"),
+    };
+    let fix = reinstall_hint(pm, pkg);
+    ctx.log_evidence_line(&format!("{tool} {pkg}"), line);
+    ctx.emit(
+        Finding::new(
+            severity,
+            "malicious_binaries",
+            format!("Package file {what}: {path} (package: {pkg})"),
+            format!(
+                "package: {pkg}\nfile: {path}\n{tool} output: {line}\n\n\
+                 The file no longer matches the package database. A replaced or patched \
+                 binary is a common way to backdoor a service."
             ),
-        );
-    }
+        )
+        .with_path(std::path::PathBuf::from(&path))
+        .with_context("package", pkg.to_string())
+        .with_context("file", path.clone())
+        .with_context(
+            "verify_flags",
+            line.split_whitespace().next().unwrap_or("").to_string(),
+        )
+        .with_verdict(
+            Verdict::Investigate,
+            format!("Copy {path} aside as evidence, then restore it with `{fix}`."),
+        )
+        .with_action(Action::Manual(fix)),
+    );
 }
 
 /// Run `dpkg --verify <pkg>` for each critical package.
 fn check_dpkg_integrity(ctx: &DefenderContext) {
     for &pkg in DEB_PACKAGES {
+        let installed = Command::new("dpkg-query")
+            .args(["-W", "-f=${Status}", pkg])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("install ok installed"))
+            .unwrap_or(false);
+        if !installed {
+            continue;
+        }
         ctx.debug(&format!("dpkg --verify {}", pkg));
         let Ok(out) = Command::new("dpkg").args(["--verify", pkg]).output() else {
             continue;
@@ -186,56 +252,9 @@ fn check_dpkg_integrity(ctx: &DefenderContext) {
             if line.is_empty() {
                 continue;
             }
-            parse_dpkg_verify_line(ctx, pkg, line);
+            report_verify_line(ctx, PkgManager::Dpkg, "dpkg --verify", pkg, line);
         }
     }
-}
-
-/// Parse one `dpkg --verify` output line.
-///
-/// Format: `??5?????? /path/to/file`
-/// Position 2 (0-indexed) = '5' means MD5 checksum failure.
-fn parse_dpkg_verify_line(ctx: &DefenderContext, pkg: &str, line: &str) {
-    let flags = line.split_whitespace().next().unwrap_or("");
-    let path = line.split_whitespace().last().unwrap_or(line);
-
-    let checksum_bad = flags.chars().nth(2) == Some('5');
-    if !checksum_bad {
-        return;
-    }
-
-    ctx.log_evidence_line(&format!("dpkg --verify {}", pkg), line);
-    ctx.emit(
-        Finding::new(
-            Severity::Critical,
-            "malicious_binaries",
-            format!(
-                "Package file checksum mismatch: {} (package: {})",
-                path, pkg
-            ),
-            format!(
-                "package: {}\nfile: {}\ndpkg --verify output: {}\n\n\
-                 The file's MD5 no longer matches the package database. \
-                 This may indicate a replaced or patched binary.",
-                pkg, path, line
-            ),
-        )
-        .with_context("package", pkg.to_string())
-        .with_context("file", path.to_string())
-        .with_context("dpkg_flags", flags.to_string())
-        .with_verdict(
-            Verdict::Investigate,
-            format!(
-                "Reinstall the package to restore the binary: \
-                 `apt-get install --reinstall {}`",
-                pkg
-            ),
-        )
-        .with_action(Action::Manual(format!(
-            "apt-get install --reinstall {}",
-            pkg
-        ))),
-    );
 }
 
 // ── Check 2: PHP extension package ownership ──────────────────────────────────
@@ -323,4 +342,62 @@ fn get_php_extension_dir() -> String {
             }
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpm_checksum_flag_is_third_column() {
+        assert_eq!(
+            classify_verify_line("S.5....T.    /usr/sbin/sshd"),
+            Some(("/usr/sbin/sshd".into(), VerifyHit::ChecksumMismatch))
+        );
+        // Same size, different content: the case the old index-1 test missed.
+        assert_eq!(
+            classify_verify_line("..5....T.    /usr/bin/sudo"),
+            Some(("/usr/bin/sudo".into(), VerifyHit::ChecksumMismatch))
+        );
+        assert_eq!(
+            classify_verify_line("S.......T.   /usr/lib/x"),
+            Some(("/usr/lib/x".into(), VerifyHit::SizeChanged))
+        );
+    }
+
+    #[test]
+    fn config_files_are_skipped_on_both_tools() {
+        assert_eq!(
+            classify_verify_line("S.5....T.  c /etc/ssh/sshd_config"),
+            None
+        );
+        assert_eq!(
+            classify_verify_line("??5?????? c /etc/ssh/sshd_config"),
+            None
+        );
+    }
+
+    #[test]
+    fn dpkg_and_missing_lines_and_spaces_in_paths() {
+        assert_eq!(
+            classify_verify_line("??5??????   /usr/sbin/postfix"),
+            Some(("/usr/sbin/postfix".into(), VerifyHit::ChecksumMismatch))
+        );
+        assert_eq!(
+            classify_verify_line("missing     /usr/bin/ss"),
+            Some(("/usr/bin/ss".into(), VerifyHit::Missing))
+        );
+        assert_eq!(
+            classify_verify_line("..5......   /usr/share/doc/a b.txt"),
+            Some(("/usr/share/doc/a b.txt".into(), VerifyHit::ChecksumMismatch))
+        );
+    }
+
+    #[test]
+    fn reinstall_hint_is_a_real_command() {
+        assert_eq!(
+            reinstall_hint(PkgManager::Rpm, "openssh-server"),
+            "dnf reinstall -y openssh-server"
+        );
+    }
 }

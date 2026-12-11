@@ -84,7 +84,7 @@ pub fn exe_basename(path: &str) -> &str {
 /// The match checks whether the exe basename *starts with* any of the
 /// patterns, so `python3.11` still matches `python`.
 pub fn is_suspicious_name(name: &str) -> bool {
-    SUSPICIOUS_NAMES.iter().any(|&pat| name.starts_with(pat))
+    crate::core::program_name_matches(name, SUSPICIOUS_NAMES)
 }
 
 /// Snapshot all readable processes from `/proc`.
@@ -137,18 +137,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let mut flagged = 0usize;
 
     for p in &procs {
-        if p.deleted {
-            ctx.emit(Finding::new(
-                Severity::High,
-                "pspy",
-                format!("PID {} running from deleted binary: {}", p.pid, p.exe_path),
-                format!(
-                    "pid: {}\nexe: {}\nage: {:.0}s\nstatus: deleted on disk",
-                    p.pid, p.exe_path, p.age_secs
-                ),
-            ));
-            flagged += 1;
-        } else if p.age_secs < RECENT_SECS {
+        // Deleted executables are reported by deleted_binaries (and by
+        // c2_detection when they ran from /tmp); pspy only lists recent
+        // processes, so the same process is not reported three times.
+        if p.age_secs < RECENT_SECS {
             if is_suspicious_name(&p.exe_name) {
                 ctx.emit(Finding::new(
                     Severity::Medium,
@@ -158,8 +150,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
                         p.exe_name, p.pid, p.age_secs
                     ),
                     format!(
-                        "pid: {}\nexe: {}\nage: {:.0}s",
-                        p.pid, p.exe_path, p.age_secs
+                        "pid: {}\nexe: {}\nage: {:.0}s\ndeleted on disk: {}",
+                        p.pid, p.exe_path, p.age_secs, p.deleted
                     ),
                 ));
                 flagged += 1;
@@ -172,8 +164,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
                         p.exe_name, p.pid, p.age_secs
                     ),
                     format!(
-                        "pid: {}\nexe: {}\nage: {:.0}s",
-                        p.pid, p.exe_path, p.age_secs
+                        "pid: {}\nexe: {}\nage: {:.0}s\ndeleted on disk: {}",
+                        p.pid, p.exe_path, p.age_secs, p.deleted
                     ),
                 ));
             }

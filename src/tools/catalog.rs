@@ -21,8 +21,30 @@ pub const PSPY64: ToolDef = ToolDef {
     install: InstallMethod::Binary,
 };
 
+/// UW-Stout CCDC mail hardening package (Rust port of megascript.sh).
+pub const PARANOIA: ToolDef = ToolDef {
+    name: "paranoia",
+    description: "UW-Stout CCDC mail hardening and audit tool (installs via dpkg)",
+    url: "https://github.com/UWStout-CCDC/CCDC-scripts/raw/refs/heads/master/linux/mail/paranoia.deb",
+    mirrors: &[],
+    known_sha256: Some("071a006909b5c5b200320ed5219bd550a26f61c55f37e60bd8bd4dc5071585c6"),
+    install: InstallMethod::Deb {
+        installed_path: "/usr/sbin/paranoia",
+    },
+};
+
+/// UW-Stout CCDC Sliver C2 implant hunter and killer.
+pub const SLIVER_HUNT: ToolDef = ToolDef {
+    name: "sliver-hunt",
+    description: "Hunt and kill Sliver C2 implants — YARA + heuristic scan; use --kill to remediate",
+    url: "https://github.com/UWStout-CCDC/CCDC-scripts/raw/refs/heads/master/linux/sliver-hunting/sliver-hunt-kill.sh",
+    mirrors: &[],
+    known_sha256: Some("8970403b97df14e6f07183533ebf3ff0bedb11d0c84ec23dabe36baca3c05942"),
+    install: InstallMethod::Binary,
+};
+
 /// Every tool available for download in the Tools tab.
-pub const ALL_TOOLS: &[&ToolDef] = &[&NFTBUILD, &PSPY64];
+pub const ALL_TOOLS: &[&ToolDef] = &[&NFTBUILD, &PSPY64, &PARANOIA, &SLIVER_HUNT];
 
 /// Metadata for a TUI-native wizard available in the Tools tab.
 pub struct WizardDef {
@@ -56,10 +78,24 @@ pub const WIZARD_SPLUNK: WizardDef = WizardDef {
     description: "Install and configure Splunk Universal Forwarder with per-box-type inputs",
 };
 
+/// Paranoia hardening tool wizard.
+pub const WIZARD_PARANOIA: WizardDef = WizardDef {
+    name: "paranoia",
+    description: "Run the paranoia hardening tool with selected flags and start phase",
+};
+
+/// Sliver C2 implant hunter wizard.
+pub const WIZARD_SLIVER_HUNT: WizardDef = WizardDef {
+    name: "sliver_hunt",
+    description: "Hunt (and optionally kill) Sliver C2 implants via YARA + heuristics",
+};
+
 /// Every TUI wizard available in the Tools tab.
 pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_FAIL2BAN,
     &WIZARD_FIREWALL,
     &WIZARD_IPV6,
     &WIZARD_SPLUNK,
+    &WIZARD_PARANOIA,
+    &WIZARD_SLIVER_HUNT,
 ];

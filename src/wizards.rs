@@ -7,6 +7,10 @@ pub mod fail2ban;
 pub mod firewall;
 /// IPv6 static address configuration wizard.
 pub mod ipv6;
+/// Paranoia hardening tool wizard.
+pub mod paranoia;
+/// Sliver C2 implant hunter wizard.
+pub mod sliver_hunt;
 /// Splunk Universal Forwarder deployment wizard.
 pub mod splunk_forwarder;
 
@@ -39,6 +43,10 @@ pub enum ActiveWizard {
     Ipv6(ipv6::Ipv6Wizard),
     /// Splunk Universal Forwarder deployment wizard.
     SplunkForwarder(splunk_forwarder::SplunkForwarderWizard),
+    /// Paranoia hardening tool wizard.
+    Paranoia(paranoia::ParanoiaWizard),
+    /// Sliver C2 implant hunter wizard.
+    SliverHunt(sliver_hunt::SliverHuntWizard),
 }
 
 impl ActiveWizard {
@@ -53,6 +61,10 @@ impl ActiveWizard {
             3 => Some(ActiveWizard::SplunkForwarder(
                 splunk_forwarder::SplunkForwarderWizard::new(box_type),
             )),
+            4 => Some(ActiveWizard::Paranoia(paranoia::ParanoiaWizard::new())),
+            5 => Some(ActiveWizard::SliverHunt(
+                sliver_hunt::SliverHuntWizard::new(),
+            )),
             _ => None,
         }
     }
@@ -64,6 +76,8 @@ impl ActiveWizard {
             ActiveWizard::Firewall(w) => w.render(f, area),
             ActiveWizard::Ipv6(w) => w.render(f, area),
             ActiveWizard::SplunkForwarder(w) => w.render(f, area),
+            ActiveWizard::Paranoia(w) => w.render(f, area),
+            ActiveWizard::SliverHunt(w) => w.render(f, area),
         }
     }
 
@@ -74,6 +88,8 @@ impl ActiveWizard {
             ActiveWizard::Firewall(w) => w.handle_key(key),
             ActiveWizard::Ipv6(w) => w.handle_key(key),
             ActiveWizard::SplunkForwarder(w) => w.handle_key(key),
+            ActiveWizard::Paranoia(w) => w.handle_key(key),
+            ActiveWizard::SliverHunt(w) => w.handle_key(key),
         }
     }
 }

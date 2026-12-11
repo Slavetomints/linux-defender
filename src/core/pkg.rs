@@ -7,7 +7,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Which package manager the box uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,38 +210,95 @@ pub fn parse_rpm_unsigned(output: &str) -> Option<HashSet<String>> {
     (total > 0 && unsigned.len() * 2 <= total).then_some(unsigned)
 }
 
-/// Packages that did not come from a configured, signed source; computed
-/// once per run. `None` when the package manager cannot tell.
-fn untrusted_packages(pm: PkgManager) -> Option<&'static HashSet<String>> {
-    static UNTRUSTED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
-    UNTRUSTED
-        .get_or_init(|| {
-            let run = |bin: &str, args: &[&str]| {
-                Command::new(bin)
-                    .args(args)
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            };
-            match pm {
-                PkgManager::Dpkg => {
-                    run("apt", &["list", "--installed"]).and_then(|o| parse_apt_list_local(&o))
-                }
-                PkgManager::Rpm => run(
-                    "rpm",
-                    &[
-                        "-qa",
-                        "--qf",
-                        "%{NAME} %{RSAHEADER:pgpsig}|%{DSAHEADER:pgpsig}|%{SIGPGP:pgpsig}|%{SIGGPG:pgpsig}\\n",
-                    ],
-                )
-                .and_then(|o| parse_rpm_unsigned(&o)),
-                PkgManager::Unknown => None,
+/// Files that change whenever a package is installed or removed, or where
+/// packages can come from changes (`apt update` rewrites the lists, which
+/// decides what `apt list` calls local). rpm's database moved to
+/// `/usr/lib/sysimage/rpm` on newer releases, so both places are watched.
+fn package_db_files(pm: PkgManager) -> &'static [&'static str] {
+    match pm {
+        PkgManager::Dpkg => &["/var/lib/dpkg/status", "/var/lib/apt/lists"],
+        PkgManager::Rpm => &[
+            "/var/lib/rpm/rpmdb.sqlite",
+            "/var/lib/rpm/Packages",
+            "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+            "/usr/lib/sysimage/rpm/Packages",
+        ],
+        PkgManager::Unknown => &[],
+    }
+}
+
+/// Modification times of [`package_db_files`]: when any differs from the
+/// last look, the installed packages may have changed.
+fn package_db_stamp(pm: PkgManager) -> Vec<Option<SystemTime>> {
+    package_db_files(pm)
+        .iter()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+/// What [`untrusted_packages`] keeps between calls: for which package
+/// manager and database state the set was computed, and the set.
+type UntrustedCache = Option<(
+    PkgManager,
+    Vec<Option<SystemTime>>,
+    Option<Arc<HashSet<String>>>,
+)>;
+
+/// The cached set when `pm` and `stamp` match what it was computed for,
+/// else a fresh one from `compute`, which then replaces the cache.
+fn cached_or_refreshed(
+    cache: &Mutex<UntrustedCache>,
+    pm: PkgManager,
+    stamp: Vec<Option<SystemTime>>,
+    compute: impl FnOnce() -> Option<HashSet<String>>,
+) -> Option<Arc<HashSet<String>>> {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_pm, cached_stamp, set)) = cache.as_ref()
+        && *cached_pm == pm
+        && *cached_stamp == stamp
+    {
+        return set.clone();
+    }
+    let set = compute().map(Arc::new);
+    *cache = Some((pm, stamp, set.clone()));
+    set
+}
+
+/// Packages that did not come from a configured, signed source. `None` when
+/// the package manager cannot tell.
+///
+/// Recomputed whenever the package database changes, not once per process:
+/// the TUI stays open for hours, and a `.deb` the red team installs while it
+/// runs must stop counting as trusted on the next scan. Between changes a
+/// check costs a few `stat` calls.
+fn untrusted_packages(pm: PkgManager) -> Option<Arc<HashSet<String>>> {
+    static CACHE: Mutex<UntrustedCache> = Mutex::new(None);
+    cached_or_refreshed(&CACHE, pm, package_db_stamp(pm), || {
+        let run = |bin: &str, args: &[&str]| {
+            Command::new(bin)
+                .args(args)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        match pm {
+            PkgManager::Dpkg => {
+                run("apt", &["list", "--installed"]).and_then(|o| parse_apt_list_local(&o))
             }
-        })
-        .as_ref()
+            PkgManager::Rpm => run(
+                "rpm",
+                &[
+                    "-qa",
+                    "--qf",
+                    "%{NAME} %{RSAHEADER:pgpsig}|%{DSAHEADER:pgpsig}|%{SIGPGP:pgpsig}|%{SIGGPG:pgpsig}\\n",
+                ],
+            )
+            .and_then(|o| parse_rpm_unsigned(&o)),
+            PkgManager::Unknown => None,
+        }
+    })
 }
 
 /// Caches per-package verify output so scanning a big vendor tree only runs
@@ -393,6 +451,33 @@ mod tests {
     fn unknown_manager_is_never_pristine() {
         let v = PkgVerifier::with_manager(PkgManager::Unknown);
         assert!(!v.is_pristine(Path::new("/bin/sh")));
+    }
+
+    #[test]
+    fn the_untrusted_set_is_recomputed_only_when_the_package_db_changes() {
+        use std::cell::Cell;
+        let cache = Mutex::new(None);
+        let runs = Cell::new(0);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let compute = |names: &[&str]| {
+            runs.set(runs.get() + 1);
+            Some(names.iter().map(|s| s.to_string()).collect())
+        };
+        let first = cached_or_refreshed(&cache, PkgManager::Dpkg, vec![Some(t0)], || compute(&[]));
+        assert!(first.unwrap().is_empty());
+        // Same database state: the cached answer, no second `apt list`.
+        cached_or_refreshed(&cache, PkgManager::Dpkg, vec![Some(t0)], || compute(&["x"]));
+        assert_eq!(runs.get(), 1);
+        // `dpkg -i evil.deb` mid-run rewrites the status file.
+        let after = cached_or_refreshed(&cache, PkgManager::Dpkg, vec![Some(t1)], || {
+            compute(&["evil-helper"])
+        });
+        assert_eq!(runs.get(), 2);
+        assert!(after.unwrap().contains("evil-helper"));
+        // A different package manager never reuses the other's answer.
+        cached_or_refreshed(&cache, PkgManager::Rpm, vec![Some(t1)], || compute(&[]));
+        assert_eq!(runs.get(), 3);
     }
 
     #[test]

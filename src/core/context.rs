@@ -153,9 +153,25 @@ fn move_into_quarantine(path: &Path, dest: PathBuf) -> std::io::Result<PathBuf> 
 
 /// Copy `path` into the quarantine, leaving the original in place. Used
 /// before a file is edited in place.
+///
+/// An edit changes the file a symlink points at (RHEL's `/etc/rc.local` ->
+/// `rc.d/rc.local`, a dotfile linked into a dotfiles repo), so that file's
+/// content is what is saved: `cp -a` of the link alone would keep nothing.
+/// For a symlink, `<copy>.symlink-target` records where it pointed.
 pub fn quarantine_copy(path: &Path) -> std::io::Result<PathBuf> {
     let dest = quarantine_dest(path)?;
-    cp_preserving(path, &dest)?;
+    let real = std::fs::canonicalize(path)?;
+    cp_preserving(&real, &dest)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::write(
+            dest.with_file_name(format!("{name}.symlink-target")),
+            format!("{} -> {}\n", path.display(), real.display()),
+        )?;
+    }
     Ok(dest)
 }
 
@@ -359,29 +375,30 @@ fn delimiter_delta(line: &str, open: char, close: char) -> i64 {
 /// Replace `path` with `contents` atomically (temp file in the same directory,
 /// then rename), keeping the original mode and owner. A crash mid-write never
 /// leaves a truncated `.bashrc` or crontab behind.
+///
+/// The temp file has a random name and is created exclusively, so a file or
+/// symlink planted at a predictable name cannot block the edit, and it is
+/// removed on every failure. A symlink is resolved first: renaming over it
+/// would replace the link with a regular file and leave the file it pointed
+/// at, the one everything else reads, unchanged.
 fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{file_name}.linux-defender.tmp"));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(meta.mode() & 0o7777)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let real = std::fs::canonicalize(path)?;
+    let meta = std::fs::metadata(&real)?;
+    let dir = real
+        .parent()
+        .ok_or_else(|| std::io::Error::other("file has no parent directory"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".linux-defender.")
+        .tempfile_in(dir)?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    // chown before chmod: chown clears set-id bits.
+    let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    tmp.persist(&real).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// `Some(true)` if `bash -n` accepts `text`, `Some(false)` if it rejects it,
@@ -829,6 +846,18 @@ impl DefenderContext {
             return false;
         }
 
+        // A symlinked rc file is itself worth knowing about: say which file
+        // was really edited.
+        if let Ok(target) = std::fs::read_link(path) {
+            let msg = format!(
+                "  {} is a symlink to {}; editing that file",
+                path.display(),
+                target.display()
+            );
+            self.log_msg(&msg);
+            let _ = self.log(&msg);
+        }
+
         match write_replacing(path, &new_content) {
             Ok(()) => {
                 let msg = format!("  removed {} line(s)", removed_count);
@@ -1184,6 +1213,75 @@ mod tests {
         for h in ["sudo", "function", "sudo() {", "echo hi", "f() { x; }"] {
             assert!(!is_bare_function_header(h), "{h}");
         }
+    }
+
+    #[test]
+    fn a_planted_temp_name_cannot_block_an_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let rc = dir.path().join(".bashrc");
+        std::fs::write(&rc, "old\n").unwrap();
+        std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // The name the old code always used.
+        std::fs::write(dir.path().join("..bashrc.linux-defender.tmp"), "planted").unwrap();
+        write_replacing(&rc, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), "new\n");
+        let mode = std::fs::metadata(&rc).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        // Nothing of ours is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".linux-defender.")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn a_symlinked_file_is_edited_through_the_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("dotfiles-bashrc");
+        let link = dir.path().join(".bashrc");
+        std::fs::write(&real, "old\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_replacing(&link, "new\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link stays a link"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn quarantine_copy_of_a_symlink_keeps_the_content_it_points_at() {
+        test_quarantine();
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("rc.d-rc.local");
+        let link = dir.path().join("rc.local");
+        std::fs::write(&real, "/tmp/.x/beacon &\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copy = quarantine_copy(&link).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&copy)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "/tmp/.x/beacon &\n"
+        );
+        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+        let note =
+            std::fs::read_to_string(copy.with_file_name(format!("{name}.symlink-target"))).unwrap();
+        assert!(note.contains("rc.d-rc.local"));
     }
 
     #[test]

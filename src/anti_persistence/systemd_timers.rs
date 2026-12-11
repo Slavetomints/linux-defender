@@ -303,31 +303,58 @@ fn check_service_exec(
         ctx.log_evidence_line(&service_path.display().to_string(), trimmed);
         ctx.log_evidence_file(service_path);
 
+        let svc_name = service_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // The service the timer started may still be running (a long-lived
+        // implant outlives its timer), so it is stopped too, unless it backs
+        // a scored service.
+        let scored = is_scored_unit(&svc_name);
+        let mut stop: Vec<&str> = vec![unit_name];
+        if !scored {
+            stop.push(&svc_name);
+        }
+
         // Stop and disable the timer in the manager that runs it: the system
         // instance, one user's instance, or (global user units) every user's.
-        match unit_scope(timer_path) {
+        // `--global disable` only changes what future logins load: each user
+        // manager already running keeps the timer until told to stop it.
+        let scope = unit_scope(timer_path);
+        let managers: Vec<String> = match &scope {
+            UnitScope::System => Vec::new(),
+            UnitScope::User(user) => vec![user.clone()],
+            UnitScope::GlobalUser => running_user_managers(),
+        };
+        match &scope {
             UnitScope::System => {
-                ctx.run_remediation(&["systemctl", "stop", unit_name]);
+                for unit in &stop {
+                    ctx.run_remediation(&["systemctl", "stop", unit]);
+                }
                 ctx.run_remediation(&["systemctl", "disable", unit_name]);
             }
             UnitScope::User(user) => {
                 let machine = format!("{user}@");
-                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit_name]);
+                for unit in &stop {
+                    ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit]);
+                }
                 ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "disable", unit_name]);
             }
             UnitScope::GlobalUser => {
                 ctx.run_remediation(&["systemctl", "--global", "disable", unit_name]);
+                for user in &managers {
+                    let machine = format!("{user}@");
+                    for unit in &stop {
+                        ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "stop", unit]);
+                    }
+                }
             }
         }
 
         // Remove both files -- unless the timer points at a scored service's
         // unit, in which case only the timer goes; the service file is left
         // for a human to repair.
-        let svc_name = service_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let svc_removed = if is_scored_unit(&svc_name) {
+        let svc_removed = if scored {
             ctx.log_msg(&format!(
                 "[!] {} backs a scored service -- removing timer only, NOT the service file",
                 svc_name
@@ -337,14 +364,13 @@ fn check_service_exec(
             ctx.remove_path_logged(service_path)
         };
         let tmr_removed = ctx.remove_path_logged(timer_path);
-        match unit_scope(timer_path) {
-            UnitScope::User(user) => {
-                let machine = format!("{user}@");
-                ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "daemon-reload"]);
-            }
-            _ => {
-                ctx.run_remediation(&["systemctl", "daemon-reload"]);
-            }
+        // A user manager keeps a removed unit loaded until it reloads.
+        if scope == UnitScope::System {
+            ctx.run_remediation(&["systemctl", "daemon-reload"]);
+        }
+        for user in &managers {
+            let machine = format!("{user}@");
+            ctx.run_remediation(&["systemctl", "--user", "-M", &machine, "daemon-reload"]);
         }
 
         let flag_summary = if reasons.is_empty() {
@@ -397,6 +423,48 @@ fn check_service_exec(
         // Only process the first suspicious ExecStart per service file.
         break;
     }
+}
+
+/// Login names whose user manager (`user@<uid>.service`) is running: every
+/// manager a global user unit under /etc or /usr is loaded in.
+fn running_user_managers() -> Vec<String> {
+    let listing = std::process::Command::new("systemctl")
+        .args([
+            "list-units",
+            "--type=service",
+            "--state=running",
+            "--no-legend",
+            "--plain",
+            "user@*.service",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    user_manager_uids(&listing)
+        .into_iter()
+        .filter_map(|uid| {
+            nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+                .ok()
+                .flatten()
+                .map(|u| u.name)
+        })
+        .collect()
+}
+
+/// UIDs of the `user@<uid>.service` units in `systemctl list-units` output.
+/// Template instances of other units (`user-runtime-dir@`) are not managers.
+fn user_manager_uids(listing: &str) -> Vec<u32> {
+    listing
+        .lines()
+        .filter_map(|l| {
+            l.split_whitespace()
+                .next()?
+                .strip_prefix("user@")?
+                .strip_suffix(".service")?
+                .parse()
+                .ok()
+        })
+        .collect()
 }
 
 /// Which systemd manager a unit file belongs to.
@@ -760,6 +828,16 @@ mod tests {
             Some("innocent.service".into())
         );
         assert_eq!(timer_target("[Timer]\nOnBootSec=5\n"), None);
+    }
+
+    #[test]
+    fn running_user_managers_are_read_from_list_units() {
+        let listing = "user@0.service loaded active running User Manager for UID 0\n\
+                       user@1000.service loaded active running User Manager for UID 1000\n\
+                       user-runtime-dir@1000.service loaded active exited User Runtime Directory\n\
+                       user@x.service loaded active running junk\n";
+        assert_eq!(user_manager_uids(listing), vec![0, 1000]);
+        assert!(user_manager_uids("").is_empty());
     }
 
     #[test]

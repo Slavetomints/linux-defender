@@ -18,12 +18,17 @@ use common::{run_cli, running_as_root, stdout};
 /// Read-only checks that finish quickly and never prompt without root, so they
 /// are safe to drive from a test at any privilege level.
 const FAST_CHECKS: &[&str] = &[
+    "--apt-hooks",
     "--grub",
     "--initramfs",
     "--kernel-modules",
     "--ld-preload",
+    "--ld-so-conf",
+    "--login-hooks",
     "--logrotate",
     "--pam",
+    "--pam-modules",
+    "--python-startup",
     "--rc-local",
     "--startup-scripts",
     "--udev",
@@ -139,7 +144,7 @@ fn the_suid_scan_completes() {
     let out = run_cli(dir.path(), &["anti-persistence", "--suid"]);
 
     assert!(out.status.success(), "stderr: {}", common::stderr(&out));
-    assert!(stdout(&out).contains("SUID scan complete"));
+    assert!(stdout(&out).contains("SUID/SGID scan complete"));
 }
 
 #[test]

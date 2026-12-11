@@ -140,8 +140,10 @@ fn parse_desktop(path: &Path, contents: &str) -> Option<Entry> {
 
     let exec = exec?;
     let mut reasons = suspicious_matches(&exec);
-    if references_untrusted_dir(&exec) {
+    if crate::core::scan::references_volatile_dir(&exec) {
         reasons.push("runs from a world-writable directory");
+    } else if references_untrusted_dir(&exec) {
+        reasons.push("runs from a home directory");
     }
 
     Some(Entry {

@@ -59,8 +59,10 @@ const SENSITIVE_FILES: &[FileSpec] = &[
 
 /// Path of the umask profile drop-in deployed by this module.
 const UMASK_PROFILE: &str = "/etc/profile.d/99-hardening.sh";
-/// Content written to the umask profile drop-in.
-const UMASK_CONTENT: &str = "umask 027\n";
+/// Content written to the umask profile drop-in. Root keeps 022: a 027
+/// umask on root made every file the team deployed into the web root
+/// unreadable to nginx/apache, which takes the scored site down.
+const UMASK_CONTENT: &str = "if [ \"$(id -u)\" -ne 0 ]; then umask 027; fi\n";
 
 /// Apply user-permission hardening: lock accounts, fix file modes, deploy umask.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -335,7 +337,7 @@ fn deploy_umask(ctx: &DefenderContext) -> Result {
             ctx.emit(Finding::new(
                 Severity::Info,
                 "user_perms",
-                format!("{} already contains umask 027", UMASK_PROFILE),
+                format!("{} already sets the hardening umask", UMASK_PROFILE),
                 format!("path: {}", UMASK_PROFILE),
             ));
             return Ok(());
@@ -350,8 +352,8 @@ fn deploy_umask(ctx: &DefenderContext) -> Result {
                 Finding::new(
                     Severity::High,
                     "user_perms",
-                    format!("Deployed umask 027 to {}", UMASK_PROFILE),
-                    format!("path: {}\ncontent: umask 027", UMASK_PROFILE),
+                    format!("Deployed umask 027 (non-root users) to {}", UMASK_PROFILE),
+                    format!("path: {}\ncontent: {}", UMASK_PROFILE, UMASK_CONTENT.trim()),
                 )
                 .with_context("path", UMASK_PROFILE)
                 .with_context("deployed", "true")

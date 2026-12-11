@@ -1,0 +1,6 @@
+# Normalise text files to LF in the repository.
+* text=auto
+
+# Shell scripts run on Linux (some are embedded with include_str!), so they
+# must stay LF in every working copy, even with core.autocrlf on Windows.
+*.sh text eol=lf

@@ -9,14 +9,65 @@ use std::path::Path;
 
 use chrono::Local;
 
-use crate::core::{Action, DefenderContext, Finding, Result, Severity, Verdict};
+/// Most recent part of the log read per run.
+const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+
+use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 
 /// Candidate paths for the authentication log file, tried in order.
-const AUTH_LOG_CANDIDATES: &[&str] = &[
-    "/var/log/auth.log",
-    "/var/log/secure",
-    "/var/log/auth.log.1",
-];
+const AUTH_LOG_CANDIDATES: &[&str] = &["/var/log/auth.log", "/var/log/secure"];
+
+/// The auth log to analyse: `(label, text)`.
+///
+/// Debian 12 (the Splunk box) ships without rsyslog, so there is no
+/// /var/log/auth.log at all; the same events are in the journal. The old
+/// fallback to `auth.log.1` analysed last week's file as if it were today's.
+pub(crate) fn auth_source(since: &str) -> Option<(String, String)> {
+    for p in AUTH_LOG_CANDIDATES {
+        let path = Path::new(p);
+        if path.exists()
+            && let Ok(text) = crate::core::scan::read_log_tail(path, LOG_TAIL_BYTES)
+        {
+            return Some((p.to_string(), text));
+        }
+    }
+    let out = std::process::Command::new("journalctl")
+        .args([
+            "-q",
+            "--no-pager",
+            "-o",
+            "short",
+            "--since",
+            since,
+            "-t",
+            "sshd",
+            "-t",
+            "sudo",
+            "-t",
+            "su",
+            "-t",
+            "useradd",
+            "-t",
+            "userdel",
+            "-t",
+            "usermod",
+            "-t",
+            "passwd",
+            "-t",
+            "chpasswd",
+            "-t",
+            "groupadd",
+            "-t",
+            "login",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (!text.trim().is_empty()).then(|| ("journalctl".to_string(), text))
+}
 
 /// Minimum failed attempts from one IP before it is flagged as a brute force.
 const BRUTE_FORCE_THRESHOLD: usize = 10;
@@ -79,8 +130,11 @@ fn parse_events(contents: &str) -> Vec<AuthEvent> {
             });
             continue;
         }
-        // Failed password for <user> from <ip>
+        // Failed password for <user> from <ip>. For an unknown account sshd
+        // logs "Invalid user X from ip" first and then "Failed password for
+        // invalid user X"; the attempt is counted once, on the first line.
         if let Some(rest) = line.find("Failed password for ").map(|i| &line[i + 20..])
+            && !rest.starts_with("invalid user ")
             && let Some((user, ip)) = parse_for_from(rest)
         {
             events.push(AuthEvent {
@@ -155,33 +209,22 @@ fn extract_ip(line: &str) -> Option<String> {
 
 /// Run auth log analysis and emit findings.
 pub fn run(ctx: &DefenderContext) -> Result {
-    let log_path = AUTH_LOG_CANDIDATES
-        .iter()
-        .find(|p| Path::new(p).exists())
-        .copied();
-
-    let Some(path) = log_path else {
-        ctx.log_msg("[!] No auth log found (checked auth.log, secure) — skipping");
+    let Some((path, contents)) = auth_source("-24h") else {
+        ctx.log_msg("[!] No auth log found (auth.log, secure, journal) — skipping");
         return Ok(());
     };
+    let path = path.as_str();
 
     ctx.log_msg(&format!("[+] Analysing {}...", path));
-
-    let contents = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            ctx.log_msg(&format!("[!] Cannot read {}: {} — skipping", path, e));
-            return Ok(());
-        }
-    };
 
     let events = parse_events(&contents);
     ctx.log_msg(&format!("[+] Parsed {} auth events", events.len()));
 
-    // Per-IP tallies
+    // Per-IP tallies, in log order: a success only counts as "after
+    // failures" when the failures came first.
     let mut fail_count: HashMap<String, usize> = HashMap::new();
     let mut success_users: HashMap<String, Vec<String>> = HashMap::new(); // ip → [users]
-    let mut ip_failed_first: HashMap<String, bool> = HashMap::new();
+    let mut fails_before_success: HashMap<String, usize> = HashMap::new();
     let mut password_successes: Vec<(String, String)> = Vec::new(); // (ip, user)
 
     for ev in &events {
@@ -190,18 +233,16 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 .entry(ev.source_ip.clone())
                 .or_default()
                 .push(ev.user.clone());
+            let prior = fail_count.get(&ev.source_ip).copied().unwrap_or(0);
+            let e = fails_before_success
+                .entry(ev.source_ip.clone())
+                .or_insert(0);
+            *e = (*e).max(prior);
             if ev.method == AuthMethod::Password {
                 password_successes.push((ev.source_ip.clone(), ev.user.clone()));
             }
         } else {
             *fail_count.entry(ev.source_ip.clone()).or_insert(0) += 1;
-        }
-    }
-
-    // Mark IPs that had failures before success
-    for ip in success_users.keys() {
-        if fail_count.get(ip).copied().unwrap_or(0) >= STUFF_FAIL_THRESHOLD {
-            ip_failed_first.insert(ip.clone(), true);
         }
     }
 
@@ -215,7 +256,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     for (ip, count) in &brute_ips {
         let count = *count;
-        let succeeded = success_users.contains_key(*ip);
+        // Only a login that followed the failures is a brute-force success.
+        let succeeded = fails_before_success.get(*ip).copied().unwrap_or(0) >= STUFF_FAIL_THRESHOLD;
         let severity = if succeeded {
             Severity::Critical
         } else {
@@ -270,7 +312,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     // Credential-stuffing successes from IPs below the brute threshold
     for (ip, users) in &success_users {
-        let fails = fail_count.get(ip).copied().unwrap_or(0);
+        let fails = fails_before_success.get(ip).copied().unwrap_or(0);
         if (STUFF_FAIL_THRESHOLD..BRUTE_FORCE_THRESHOLD).contains(&fails) {
             ctx.emit(
                 Finding::new(
@@ -300,25 +342,26 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
-    // Password auth successes — CCDC boxes should use key auth only
+    // Password logins are listed for the timeline only. The scoring engine
+    // logs in with a password, and ssh_keys removes authorized_keys, so
+    // "turn off passwords" is advice that breaks SSH scoring.
     for (ip, user) in &password_successes {
         ctx.emit(
             Finding::new(
-                Severity::Medium,
+                Severity::Info,
                 "auth_log",
-                format!("Password-authenticated login: {} from {}", user, ip),
-                format!("user: {}\nsource_ip: {}\nmethod: password\nlog: {}", user, ip, path),
+                format!("Password login: {} from {}", user, ip),
+                format!(
+                    "user: {}\nsource_ip: {}\nmethod: password\nlog: {}",
+                    user, ip, path
+                ),
             )
             .with_context("user", user.clone())
             .with_context("source_ip", ip.clone())
             .with_verdict(
-                Verdict::Investigate,
-                "This login used password authentication. CCDC boxes should use key-based auth only. \
-                 Check SSH config: PasswordAuthentication should be no.".to_string(),
-            )
-            .with_action(Action::Manual(
-                "Set PasswordAuthentication no in /etc/ssh/sshd_config and restart sshd".into(),
-            )),
+                Verdict::Info,
+                "Confirm the account and source are expected (team member or scoring engine).",
+            ),
         );
     }
 
@@ -484,5 +527,13 @@ Jan 10 12:00:06 host sshd[1234]: Accepted publickey for deploy from 192.168.1.1 
                    Jan 1 00:00:01 host kernel: something else\n";
         let events = parse_events(log);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn invalid_user_password_attempt_counts_once() {
+        let log = "Jan 1 00:00:01 h sshd[9]: Invalid user bob from 5.5.5.5 port 1\n\
+Jan 1 00:00:02 h sshd[9]: Failed password for invalid user bob from 5.5.5.5 port 1 ssh2\n";
+        let events = parse_events(log);
+        assert_eq!(events.len(), 1);
     }
 }

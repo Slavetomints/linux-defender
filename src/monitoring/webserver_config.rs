@@ -102,7 +102,7 @@ fn proxy_pass_is_external(target: &str) -> bool {
 
 /// Check an nginx config file for suspicious directives.
 fn check_nginx_file(ctx: &DefenderContext, path: &Path) {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -223,7 +223,7 @@ fn rewrite_proxies_external(rule: &str) -> bool {
 
 /// Check an Apache config file for suspicious directives.
 fn check_apache_file(ctx: &DefenderContext, path: &Path) {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -259,8 +259,32 @@ fn check_apache_file(ctx: &DefenderContext, path: &Path) {
             }
         }
 
-        // Options +ExecCGI outside of a standard CGI directory.
-        if trimmed.contains("Options") && trimmed.contains("+ExecCGI") {
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        // SetHandler/AddHandler mapping PHP onto a non-PHP pattern.
+        if trimmed.to_ascii_lowercase().starts_with("sethandler")
+            && trimmed.to_ascii_lowercase().contains("php")
+        {
+            flag_line(
+                ctx,
+                path,
+                trimmed,
+                Severity::Medium,
+                "webserver_config",
+                format!("Apache SetHandler routes to PHP in {}", path.display()),
+                "SetHandler sends every file in scope to PHP. Check the enclosing \
+                 <FilesMatch>/<Directory>: anything broader than \\.php$ lets uploads execute.",
+                "Restrict the handler to \\.php$ files or remove it.",
+            );
+        }
+        // Options ExecCGI / +ExecCGI outside of a standard CGI directory.
+        if trimmed.starts_with("Options")
+            && trimmed
+                .split_whitespace()
+                .any(|o| o == "ExecCGI" || o == "+ExecCGI")
+            && !path.to_string_lossy().contains("serve-cgi-bin")
+        {
             flag_line(
                 ctx,
                 path,
@@ -341,7 +365,7 @@ fn check_apache_file(ctx: &DefenderContext, path: &Path) {
 
 /// Check a PHP ini file for dangerous settings.
 fn check_php_ini(ctx: &DefenderContext, path: &Path) {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -471,7 +495,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
     // nginx
     let nginx_dir = Path::new("/etc/nginx");
     if nginx_dir.is_dir() {
-        for conf in walk_with_ext(nginx_dir, "conf") {
+        let mut files = walk_with_ext(nginx_dir, "conf");
+        // Debian/Ubuntu server blocks have no extension (sites-enabled/default).
+        for sub in ["sites-enabled", "sites-available"] {
+            files.extend(walk_all_files(&nginx_dir.join(sub)));
+        }
+        files.sort();
+        files.dedup();
+        for conf in files {
             check_nginx_file(ctx, &conf);
         }
     }
@@ -483,25 +514,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
             for conf in walk_with_ext(dir, "conf") {
                 check_apache_file(ctx, &conf);
             }
-        }
-    }
-
-    // PHP ini files.
-    let php_paths = [
-        PathBuf::from("/etc/php.ini"),
-        PathBuf::from("/etc/php"),
-        PathBuf::from("/etc/php.d"),
-    ];
-    for php_path in &php_paths {
-        if php_path.is_file() {
-            check_php_ini(ctx, php_path);
-        } else if php_path.is_dir() {
-            for ini in walk_all_files(php_path) {
-                if ini.extension().and_then(|e| e.to_str()) == Some("ini") {
-                    check_php_ini(ctx, &ini);
+            // Debian/Ubuntu vhosts can also be extension-less in sites-*.
+            for sub in ["sites-enabled", "sites-available"] {
+                for conf in walk_all_files(&dir.join(sub)) {
+                    if conf.extension().is_none() {
+                        check_apache_file(ctx, &conf);
+                    }
                 }
             }
         }
+    }
+
+    // Per-directory overrides inside web roots: an attacker who can write
+    // there can map PHP to .jpg (.htaccess) or prepend a backdoor
+    // (.user.ini) without touching /etc.
+    for root in ["/var/www", "/srv/www", "/srv/http"] {
+        for f in walk_all_files(Path::new(root)) {
+            match f.file_name().and_then(|n| n.to_str()) {
+                Some(".htaccess") => check_apache_file(ctx, &f),
+                Some(".user.ini") => check_php_ini(ctx, &f),
+                _ => {}
+            }
+        }
+    }
+
+    // PHP ini files: the same set php_modules audits for extensions, so Remi,
+    // versioned `/etc/phpX.Y` and `/usr/local/etc/php` builds are covered.
+    for ini in crate::monitoring::php_modules::collect_ini_paths() {
+        check_php_ini(ctx, &ini);
     }
 
     Ok(())

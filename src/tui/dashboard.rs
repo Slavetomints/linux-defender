@@ -11,6 +11,8 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use crate::core::{BoxType, Finding, Severity};
 use crate::score_check::ServiceHistory;
 
+use super::text::sanitize;
+
 /// One logged-in user session from `who`.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -428,43 +430,55 @@ pub fn poll_sessions(authorized_users: &[String]) -> Vec<SessionInfo> {
 
     stdout
         .lines()
-        .filter_map(|line| parse_who_line(line, now_secs, authorized_users))
+        .filter_map(|line| parse_who_line(&sanitize(line), now_secs, authorized_users))
         .collect()
 }
 
 /// Parse one line of `who` output into a `SessionInfo`, returning `None` on parse failure.
+///
+/// `who` prints the login time as `2026-11-13 09:00` in most locales but as
+/// `Nov 13 09:00` (no year) in the C/POSIX locale, which is what a service
+/// or a stripped-down root shell usually runs under. Both are accepted.
 fn parse_who_line(line: &str, now_secs: u64, authorized_users: &[String]) -> Option<SessionInfo> {
-    // Format: "user  tty  YYYY-MM-DD HH:MM  (source)"
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 4 {
         return None;
     }
-
     let username = parts[0].to_string();
     let tty = parts[1].to_string();
-    let date_str = parts[2];
-    let time_str = parts[3];
-    let source = parts
-        .get(4)
+
+    // ISO: date time [source]. C locale: month day time [source].
+    let (login_str, login_ts, rest) = if parts[2].contains('-') {
+        let s = format!("{} {}", parts[2], parts[3]);
+        let ts = login_timestamp_secs(&s);
+        (s, ts, &parts[4..])
+    } else if parts.len() >= 5 {
+        let s = format!("{} {} {}", parts[2], parts[3], parts[4]);
+        let ts = c_locale_login_secs(&s, now_secs);
+        (s, ts, &parts[5..])
+    } else {
+        // Unknown layout: still show the session (flagged below), never hide it.
+        let s = parts[2..].join(" ");
+        (s, None, &parts[parts.len()..])
+    };
+    let source = rest
+        .first()
         .map(|s| s.trim_matches(|c| c == '(' || c == ')').to_string())
         .unwrap_or_default();
 
-    let login_str = format!("{} {}", date_str, time_str);
-    let duration_secs = login_timestamp_secs(&login_str)
-        .map(|ts| now_secs.saturating_sub(ts))
-        .unwrap_or(0);
-
     // Authorized users (root by default, configurable) are only flagged if their session
     // exceeds 15 seconds. Any other user is always flagged — they should not be logged in.
+    // A login time that does not parse is flagged too: an unknown age is not a short one.
+    let duration_secs = login_ts.map(|ts| now_secs.saturating_sub(ts));
     let authorized = authorized_users.contains(&username);
-    let flagged = if authorized { duration_secs > 15 } else { true };
+    let flagged = !authorized || duration_secs.is_none_or(|d| d > 15);
 
     Some(SessionInfo {
         username,
         tty,
         login_time: login_str,
         source,
-        duration_secs,
+        duration_secs: duration_secs.unwrap_or(0),
         flagged,
     })
 }
@@ -476,6 +490,58 @@ fn login_timestamp_secs(datetime: &str) -> Option<u64> {
     let naive = NaiveDateTime::parse_from_str(datetime, "%Y-%m-%d %H:%M").ok()?;
     let ts = Local.from_local_datetime(&naive).earliest()?.timestamp();
     u64::try_from(ts).ok()
+}
+
+/// Parse a C-locale `who` login time (`Nov 13 09:00`, local time, no year).
+/// The year is the current one, or last year if that would put the login
+/// in the future (a session open across New Year).
+fn c_locale_login_secs(datetime: &str, now_secs: u64) -> Option<u64> {
+    use chrono::{Datelike, Local, TimeZone};
+    let now = Local
+        .timestamp_opt(i64::try_from(now_secs).ok()?, 0)
+        .single()?;
+    let at_year = |year: i32| login_timestamp_secs_fmt(&format!("{year} {datetime}"));
+    match at_year(now.year()) {
+        Some(ts) if ts <= now_secs + 60 => Some(ts),
+        _ => at_year(now.year() - 1),
+    }
+}
+
+/// [`login_timestamp_secs`] for `2026 Nov 13 09:00`.
+fn login_timestamp_secs_fmt(datetime: &str) -> Option<u64> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let naive = NaiveDateTime::parse_from_str(datetime, "%Y %b %d %H:%M").ok()?;
+    let ts = Local.from_local_datetime(&naive).earliest()?.timestamp();
+    u64::try_from(ts).ok()
+}
+
+/// Drop the syslog prefix (timestamp and host) from an auth log line,
+/// keeping `sshd[123]: ...`. Handles the BSD format (`Jan  5 14:30:01 host`,
+/// note the padded day) and the RFC 3339 one rsyslog writes on newer
+/// distributions (`2026-11-13T09:00:01.123456+00:00 host`). A line in
+/// neither format is returned whole.
+fn strip_syslog_prefix(line: &str) -> &str {
+    let first = line.split_whitespace().next().unwrap_or("");
+    let rfc3339 =
+        first.len() >= 19 && first.as_bytes()[0].is_ascii_digit() && first.as_bytes()[10] == b'T';
+    let bsd = first.len() == 3 && first.chars().all(|c| c.is_ascii_alphabetic());
+    let fields = match (rfc3339, bsd) {
+        (true, _) => 2,
+        (_, true) => 4,
+        _ => return line,
+    };
+    skip_fields(line, fields).unwrap_or(line)
+}
+
+/// The rest of `s` after `n` whitespace-separated fields, or `None` if it
+/// has no more than `n`.
+fn skip_fields(s: &str, n: usize) -> Option<&str> {
+    let mut rest = s.trim_start();
+    for _ in 0..n {
+        let end = rest.find(char::is_whitespace)?;
+        rest = rest[end..].trim_start();
+    }
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// How much of the end of the auth log [`poll_auth_events`] reads.
@@ -536,11 +602,7 @@ pub fn poll_auth_events() -> Vec<String> {
         .iter()
         .rev()
         .take(10)
-        .map(|l| {
-            // Strip syslog prefix: "Jan 15 14:30:01 hostname sshd[123]: ..." → "sshd[123]: ..."
-            let trimmed = l.splitn(5, ' ').nth(4).unwrap_or(l);
-            trimmed.to_string()
-        })
+        .map(|l| sanitize(strip_syslog_prefix(l)))
         .rev()
         .collect()
 }
@@ -565,6 +627,68 @@ mod poll_tests {
         let ts = login_timestamp_secs("2026-11-13 09:00").unwrap();
         assert!(ts > 1_700_000_000);
         assert!(login_timestamp_secs("garbage").is_none());
+    }
+
+    /// Unix time of a local date, for building `who` fixtures.
+    fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {
+        use chrono::{Local, TimeZone};
+        Local
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .earliest()
+            .unwrap()
+            .timestamp() as u64
+    }
+
+    #[test]
+    fn who_lines_parse_in_iso_and_c_locale() {
+        let root = vec!["root".to_string()];
+        let now = local(2026, 11, 13, 10, 0);
+        for line in [
+            "root     pts/0        2026-11-13 09:00 (10.0.0.5)",
+            "root     pts/0        Nov 13 09:00 (10.0.0.5)",
+        ] {
+            let s = parse_who_line(line, now, &root).unwrap();
+            assert_eq!(s.tty, "pts/0", "{line}");
+            assert_eq!(s.source, "10.0.0.5", "{line}");
+            assert_eq!(s.duration_secs, 3600, "{line}");
+            assert!(s.flagged, "an hour-old root session is flagged: {line}");
+        }
+        // C locale pads single-digit days: "Nov  3".
+        let s = parse_who_line("root tty1 Nov  3 09:00", local(2026, 11, 3, 9, 0), &root).unwrap();
+        assert_eq!(s.source, "");
+        assert!(!s.flagged, "a fresh root session is fine");
+    }
+
+    #[test]
+    fn c_locale_login_across_new_year_is_last_year() {
+        let now = local(2027, 1, 1, 0, 30);
+        let s = parse_who_line("root pts/1 Dec 31 23:30", now, &["root".into()]).unwrap();
+        assert_eq!(s.duration_secs, 3600);
+    }
+
+    #[test]
+    fn unparseable_login_time_is_flagged_even_for_root() {
+        let s = parse_who_line("root pts/0 sometime soon", 0, &["root".into()]).unwrap();
+        assert!(s.flagged);
+    }
+
+    #[test]
+    fn syslog_prefixes_are_stripped_in_both_formats() {
+        let msg = "sshd[123]: Failed password for root from 1.2.3.4 port 22 ssh2";
+        for line in [
+            format!("Jan 15 14:30:01 web01 {msg}"),
+            format!("Jan  5 14:30:01 web01 {msg}"),
+            format!("2026-11-13T09:00:01.123456+00:00 web01 {msg}"),
+            format!("2026-11-13T09:00:01Z web01 {msg}"),
+        ] {
+            assert_eq!(strip_syslog_prefix(&line), msg, "{line}");
+        }
+        assert_eq!(strip_syslog_prefix(msg), msg, "unknown format kept whole");
+        assert_eq!(
+            strip_syslog_prefix("Jan 15"),
+            "Jan 15",
+            "too short kept whole"
+        );
     }
 
     #[test]

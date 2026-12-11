@@ -37,32 +37,39 @@ pub fn run(ctx: &DefenderContext) -> Result {
     ctx.log_msg("[+] Checking sshd_config for backdoor configurations...");
 
     let mut files: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: Vec<PathBuf> = vec![PathBuf::from(SSHD_CONFIG)];
+    // Drop-ins are read through `Include` in the main file on every modern
+    // distro; also queue the directory's *.conf in case the Include line was
+    // removed (sshd would then ignore them, but they are still worth seeing).
+    queue.extend(include_targets(&format!("{SSHD_CONFIG_DIR}/*.conf")));
+    queue.reverse();
 
-    // Main config file.
-    let main = Path::new(SSHD_CONFIG);
-    if let Ok(content) = std::fs::read_to_string(main) {
-        files.push((main.to_path_buf(), content));
-    } else {
-        ctx.log_msg(&format!("[!] Could not read {} — skipping", SSHD_CONFIG));
-    }
-
-    // Drop-in directory.
-    let drop_in_dir = Path::new(SSHD_CONFIG_DIR);
-    if drop_in_dir.is_dir() {
-        let mut entries: Vec<_> = std::fs::read_dir(drop_in_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .collect();
-        entries.sort_by_key(|e| e.path());
-
-        for entry in entries {
-            let path = entry.path();
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                files.push((path, content));
+    while let Some(path) = queue.pop() {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let Some(content) = crate::core::scan::read_text_lossy(&path) else {
+            if path == Path::new(SSHD_CONFIG) {
+                ctx.log_msg(&format!("[!] Could not read {} — skipping", SSHD_CONFIG));
+            }
+            continue;
+        };
+        for d in parse_directives(&content) {
+            if d.key == "include" {
+                for pattern in d.value.split_whitespace() {
+                    let pattern = pattern.trim_matches('"');
+                    let full = if pattern.starts_with('/') {
+                        pattern.to_string()
+                    } else {
+                        format!("/etc/ssh/{pattern}")
+                    };
+                    queue.extend(include_targets(&full));
+                }
             }
         }
+        files.push((path, content));
     }
 
     if files.is_empty() {
@@ -127,6 +134,35 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
+/// Files an `Include` pattern names. Supports a literal path or a `*`
+/// wildcard in the last component (`/etc/ssh/sshd_config.d/*.conf`), which
+/// is what distributions use. Sorted, as sshd reads them.
+fn include_targets(pattern: &str) -> Vec<PathBuf> {
+    let path = Path::new(pattern);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.contains('*') {
+        return vec![path.to_path_buf()];
+    }
+    let (prefix, suffix) = name.split_once('*').unwrap_or((&name, ""));
+    let dir = path.parent().unwrap_or(Path::new("/etc/ssh"));
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(prefix) && n.ends_with(suffix) && n.len() >= prefix.len() + suffix.len()
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Return all `Finding`s for a single sshd_config file.
 fn inspect(ctx: &DefenderContext, path: &Path, contents: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -153,6 +189,19 @@ fn inspect(ctx: &DefenderContext, path: &Path, contents: &str) -> Vec<Finding> {
         } else {
             ""
         };
+
+        // These three are reported by inspect_match_blocks when they sit in
+        // a Match block; reporting them here too doubled every finding.
+        if in_match_block
+            && matches!(
+                (key, value_lc.as_str()),
+                ("permitrootlogin", "yes")
+                    | ("passwordauthentication", "yes")
+                    | ("permitemptypasswords", "yes")
+            )
+        {
+            continue;
+        }
 
         match key {
             "permitrootlogin" => match value_lc.as_str() {
@@ -445,6 +494,110 @@ fn inspect(ctx: &DefenderContext, path: &Path, contents: &str) -> Vec<Finding> {
                 }
             }
 
+            "port" => {
+                for p in value.split_whitespace() {
+                    if let Ok(port) = p.parse::<u16>()
+                        && port != 22
+                    {
+                        findings.push(
+                            Finding::new(
+                                Severity::Medium,
+                                "ssh_config",
+                                format!(
+                                    "sshd listens on non-standard Port {}{}",
+                                    port, block_prefix
+                                ),
+                                format!("File: {}\nLine: {}", path_str, directive.raw),
+                            )
+                            .with_path(path.to_path_buf())
+                            .with_context("directive", directive.raw.clone())
+                            .with_verdict(
+                                Verdict::Investigate,
+                                "An extra sshd port is a common hidden backdoor listener and \
+                                 the scoring engine checks :22. Confirm it is intended.",
+                            ),
+                        );
+                    }
+                }
+            }
+
+            "permituserenvironment" if value_lc != "no" => {
+                ctx.log_evidence_line(&path_str, &directive.raw);
+                findings.push(
+                    Finding::new(
+                        Severity::High,
+                        "ssh_config",
+                        format!(
+                            "PermitUserEnvironment {}{} — ~/.ssh/environment can set LD_PRELOAD",
+                            value, block_prefix
+                        ),
+                        format!("File: {}\nLine: {}", path_str, directive.raw),
+                    )
+                    .with_path(path.to_path_buf())
+                    .with_context("directive", directive.raw.clone())
+                    .with_verdict(
+                        Verdict::Investigate,
+                        "Set `PermitUserEnvironment no`: with it on, a user's \
+                         ~/.ssh/environment can inject LD_PRELOAD into their sessions.",
+                    ),
+                );
+            }
+
+            "trustedusercakeys"
+            | "revokedkeys"
+            | "authorizedprincipalsfile"
+            | "authorizedprincipalscommand" => {
+                ctx.log_evidence_line(&path_str, &directive.raw);
+                let critical = key == "trustedusercakeys" || key == "authorizedprincipalscommand";
+                findings.push(
+                    Finding::new(
+                        if critical {
+                            Severity::Critical
+                        } else {
+                            Severity::Medium
+                        },
+                        "ssh_config",
+                        format!("{} set to '{}'{}", directive.key, value, block_prefix),
+                        format!("File: {}\nLine: {}", path_str, directive.raw),
+                    )
+                    .with_path(path.to_path_buf())
+                    .with_context("directive", directive.raw.clone())
+                    .with_verdict(
+                        Verdict::Investigate,
+                        "A trusted CA key or principals command lets whoever holds that CA \
+                         log in as any user without touching authorized_keys. Remove it \
+                         unless the team set it up.",
+                    ),
+                );
+            }
+
+            "subsystem" => {
+                let mut parts = value.split_whitespace();
+                let name = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("");
+                let stock = cmd == "internal-sftp"
+                    || cmd.ends_with("/sftp-server")
+                    || cmd.ends_with("/sftp-server.sh");
+                if !stock {
+                    ctx.log_evidence_line(&path_str, &directive.raw);
+                    findings.push(
+                        Finding::new(
+                            Severity::High,
+                            "ssh_config",
+                            format!("Subsystem {} runs '{}'{}", name, cmd, block_prefix),
+                            format!("File: {}\nLine: {}", path_str, directive.raw),
+                        )
+                        .with_path(path.to_path_buf())
+                        .with_context("directive", directive.raw.clone())
+                        .with_verdict(
+                            Verdict::Investigate,
+                            "Subsystem programs run as the logged-in user on request. A \
+                             non-stock binary here is a backdoor trigger.",
+                        ),
+                    );
+                }
+            }
+
             "maxauthtries" => {
                 if let Ok(n) = value.parse::<u32>()
                     && n > 6
@@ -603,24 +756,44 @@ fn parse_directives(contents: &str) -> Vec<Directive> {
 }
 
 /// Split `key value` or `key=value` into `(key, value)`.
+///
+/// The keyword ends at the first whitespace or `=`. Only that separator is
+/// consumed: an `=` inside the value (`ForceCommand /x --a=b`) is kept. A
+/// trailing ` # comment` is dropped, as sshd does, and surrounding quotes are
+/// removed from a single-token value.
 fn split_directive(line: &str) -> Option<(&str, &str)> {
-    // sshd_config allows both `Key Value` and `Key=Value`.
     let line = line.trim();
-    if let Some(eq_pos) = line.find('=') {
-        let key = line[..eq_pos].trim();
-        let value = line[eq_pos + 1..].trim();
-        if !key.is_empty() {
-            return Some((key, value));
-        }
-    }
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let key = parts.next()?.trim();
-    let value = parts.next().unwrap_or("").trim();
+    let end = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
+    let key = &line[..end];
     if key.is_empty() {
-        None
-    } else {
-        Some((key, value))
+        return None;
     }
+    let rest = line[end..].trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let value = strip_inline_comment(rest).trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .filter(|v| !v.contains('"'))
+        .unwrap_or(value);
+    Some((key, value))
+}
+
+/// Cut a ` #...` comment off the end of a value, ignoring `#` inside quotes.
+fn strip_inline_comment(value: &str) -> &str {
+    let mut in_quotes = false;
+    let mut prev_ws = true;
+    for (i, c) in value.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes && prev_ws => return &value[..i],
+            _ => {}
+        }
+        prev_ws = c.is_whitespace();
+    }
+    value
 }
 
 /// Yield `(key, value)` for a line that is not blank or a comment.
@@ -634,17 +807,20 @@ fn effective_ssh_line(line: &str) -> Option<(&str, &str)> {
 
 /// Extract the port number from a `ListenAddress` value.
 ///
-/// Handles forms: `0.0.0.0:2222`, `:::2222`, `hostname:2222`, and bare `2222`.
+/// Handles `0.0.0.0:2222`, `host:2222`, `[::]:2222` and a bare `2222`. A bare
+/// IPv6 address (`::1`, `fe80::1`) has no port; reading the digits after its
+/// last colon used to report "port 1".
 fn extract_port(value: &str) -> Option<u16> {
-    // IPv6 bracketed: `[::]:2222`
-    if let Some(colon_pos) = value.rfind(':') {
-        let port_str = &value[colon_pos + 1..];
-        if let Ok(p) = port_str.parse::<u16>() {
-            return Some(p);
-        }
+    let value = value.split_whitespace().next().unwrap_or(value);
+    if let Some(rest) = value.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        return after.strip_prefix(':')?.parse().ok();
     }
-    // Bare port number.
-    value.parse::<u16>().ok()
+    match value.matches(':').count() {
+        0 => value.parse().ok(),
+        1 => value.rsplit_once(':')?.1.parse().ok(),
+        _ => None, // bare IPv6 literal
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -909,5 +1085,70 @@ mod tests {
         // Actually 192.168.1.1 has colons in IPv6 but not IPv4. For IPv4 without
         // a port this is fine — just verify it doesn't panic.
         let _ = extract_port("192.168.1.1");
+    }
+
+    #[test]
+    fn equals_inside_the_value_does_not_hide_the_directive() {
+        let d = parse_directives(
+            "ForceCommand /usr/local/bin/x --mode=shell\nAuthorizedKeysCommand /opt/k --user=%u\n",
+        );
+        assert_eq!(d[0].key, "forcecommand");
+        assert_eq!(d[0].value, "/usr/local/bin/x --mode=shell");
+        assert_eq!(d[1].key, "authorizedkeyscommand");
+        let f = inspect(
+            &fake_ctx(),
+            &path(),
+            "ForceCommand /usr/local/bin/x --mode=shell\n",
+        );
+        assert!(f.iter().any(|f| f.severity == Severity::Critical));
+    }
+
+    #[test]
+    fn inline_comments_and_quotes_are_stripped() {
+        let d =
+            parse_directives("PermitRootLogin yes # temporary\nForceCommand \"internal-sftp\"\n");
+        assert_eq!(d[0].value, "yes");
+        assert_eq!(d[1].value, "internal-sftp");
+    }
+
+    #[test]
+    fn bare_ipv6_listen_address_has_no_port() {
+        assert_eq!(extract_port("::1"), None);
+        assert_eq!(extract_port("fe80::1"), None);
+        assert_eq!(extract_port("[::]:2222"), Some(2222));
+    }
+
+    #[test]
+    fn match_block_downgrade_is_reported_once() {
+        let f = inspect(
+            &fake_ctx(),
+            &path(),
+            "Match User bob\n    PermitRootLogin yes\n",
+        );
+        assert_eq!(
+            f.iter()
+                .filter(|f| f.summary.contains("PermitRootLogin"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ca_keys_user_environment_and_odd_subsystems_are_flagged() {
+        let f = inspect(
+            &fake_ctx(),
+            &path(),
+            "TrustedUserCAKeys /etc/ssh/ca.pub\nPermitUserEnvironment yes\nSubsystem sftp /tmp/.x\nPort 2222\n",
+        );
+        assert!(
+            f.iter().any(|x| x.summary.contains("TrustedUserCAKeys")
+                || x.summary.contains("trustedusercakeys"))
+        );
+        assert!(
+            f.iter()
+                .any(|x| x.summary.contains("PermitUserEnvironment"))
+        );
+        assert!(f.iter().any(|x| x.summary.contains("Subsystem")));
+        assert!(f.iter().any(|x| x.summary.contains("Port 2222")));
     }
 }

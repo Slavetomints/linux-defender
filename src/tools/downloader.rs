@@ -17,6 +17,11 @@ pub const INSTALL_DIR: &str = "/usr/local/bin";
 pub enum InstallMethod {
     /// Copy to `INSTALL_DIR/<name>` and chmod 755.
     Binary,
+    /// Run `dpkg -i` on the downloaded bytes; the package owns the final path.
+    Deb {
+        /// Absolute path of the binary the package installs (for existence checks).
+        installed_path: &'static str,
+    },
 }
 
 /// Metadata describing a downloadable tool.
@@ -36,6 +41,16 @@ pub struct ToolDef {
     pub install: InstallMethod,
 }
 
+impl ToolDef {
+    /// Absolute path of the installed binary (for existence checks).
+    pub fn install_path(&self) -> PathBuf {
+        match self.install {
+            InstallMethod::Binary => Path::new(INSTALL_DIR).join(self.name),
+            InstallMethod::Deb { installed_path } => PathBuf::from(installed_path),
+        }
+    }
+}
+
 /// Result of a successful download-and-install.
 pub struct DownloadResult {
     /// Tool name.
@@ -52,7 +67,7 @@ pub struct DownloadResult {
 
 /// Download `tool`, verify its SHA256 (trust-on-first-use), and install it.
 pub fn download(tool: &ToolDef) -> Result<DownloadResult> {
-    let dest = Path::new(INSTALL_DIR).join(tool.name);
+    let dest = Path::new(INSTALL_DIR).join(tool.name); // used by InstallMethod::Binary
 
     let mut bytes: Option<Vec<u8>> = None;
     let mut last_err = String::new();
@@ -98,16 +113,33 @@ pub fn download(tool: &ToolDef) -> Result<DownloadResult> {
 
     std::fs::write(&hash_file, &sha256)?;
 
-    match tool.install {
+    let installed_path = match tool.install {
         InstallMethod::Binary => {
             std::fs::write(&dest, &bytes)?;
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+            dest
         }
-    }
+        InstallMethod::Deb { installed_path } => {
+            let tmp = std::env::temp_dir().join(format!("linux-defender-{}.deb", tool.name));
+            std::fs::write(&tmp, &bytes)?;
+            let status = Command::new("dpkg")
+                .args(["-i", &tmp.to_string_lossy()])
+                .status()
+                .map_err(|e| DefenderError::Command(format!("dpkg not found: {e}")))?;
+            let _ = std::fs::remove_file(&tmp);
+            if !status.success() {
+                return Err(DefenderError::Command(format!(
+                    "dpkg -i exited with status {}",
+                    status
+                )));
+            }
+            PathBuf::from(installed_path)
+        }
+    };
 
     Ok(DownloadResult {
         tool: tool.name,
-        path: dest,
+        path: installed_path,
         sha256,
         hash_changed,
         hash_new,

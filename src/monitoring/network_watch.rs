@@ -87,6 +87,31 @@ pub fn parse_ss_line(line: &str) -> Option<Connection> {
     if !matches!(proto.as_str(), "tcp" | "udp" | "tcp6" | "udp6") {
         return None;
     }
+    // netstat -tunap (the fallback) orders columns differently:
+    // Proto Recv-Q Send-Q Local Foreign [State] PID/Program
+    if fields[1].chars().all(|c| c.is_ascii_digit()) {
+        let state_or_prog = fields.get(5).copied().unwrap_or("");
+        let (state, prog) = if state_or_prog.contains('/') || state_or_prog == "-" {
+            ("UNCONN".to_string(), state_or_prog)
+        } else {
+            (
+                match state_or_prog {
+                    "ESTABLISHED" => "ESTAB".to_string(),
+                    other => other.to_string(),
+                },
+                fields.get(6).copied().unwrap_or(""),
+            )
+        };
+        let (pid, name) = prog.split_once('/').unwrap_or(("0", ""));
+        return Some(Connection {
+            proto,
+            state,
+            local: fields[3].to_string(),
+            remote: fields[4].to_string(),
+            process_name: name.to_string(),
+            pid: pid.parse().unwrap_or(0),
+        });
+    }
     let state = fields[1].to_string();
     // recv-q and send-q are fields[2] and [3]; local is [4], peer is [5].
     let local = fields[4].to_string();
@@ -141,6 +166,16 @@ pub fn is_private_or_local(addr: &str) -> bool {
     if matches!(ip, "*" | "0.0.0.0" | "[::]" | "::") {
         return true;
     }
+    // IPv4-mapped peers on a dual-stack socket: judge the IPv4 address.
+    let ip = ip
+        .strip_prefix("::ffff:")
+        .or_else(|| ip.strip_prefix("::FFFF:"))
+        .unwrap_or(ip);
+    // Unique-local IPv6 (fc00::/7).
+    let lower = ip.to_ascii_lowercase();
+    if lower.starts_with("fc") || lower.starts_with("fd") {
+        return true;
+    }
     if ip == "::1" || ip.starts_with("fe80") {
         return true;
     }
@@ -157,12 +192,14 @@ pub fn is_private_or_local(addr: &str) -> bool {
         | (10, _)                                   // 10.0.0.0/8
         | (192, 168)                                // 192.168.0.0/16
         | (172, 16..=31) // 172.16.0.0/12
+        | (169, 254)     // link-local
+        | (100, 64..=127) // CGNAT 100.64.0.0/10
     )
 }
 
 /// Return `true` if `name` matches any suspicious process name pattern.
 pub fn is_suspicious_name(name: &str) -> bool {
-    SUSPICIOUS_NAMES.iter().any(|&pat| name.starts_with(pat))
+    crate::core::program_name_matches(name, SUSPICIOUS_NAMES)
 }
 
 /// Snapshot network connections and emit findings.
@@ -296,5 +333,24 @@ mod tests {
         use std::path::PathBuf;
         let ctx = DefenderContext::new(PathBuf::from("/dev/null"), false);
         let _ = run(&ctx);
+    }
+
+    #[test]
+    fn v4_mapped_and_ula_peers_are_private() {
+        assert!(is_private_or_local("[::ffff:172.20.240.15]:51234"));
+        assert!(is_private_or_local("[fd00::5]:22"));
+        assert!(!is_private_or_local("[::ffff:8.8.8.8]:443"));
+    }
+
+    #[test]
+    fn netstat_fallback_columns_are_parsed() {
+        let c = parse_ss_line(
+            "tcp        0      0 10.0.0.5:22    8.8.8.8:51000   ESTABLISHED 812/sshd: root",
+        )
+        .unwrap();
+        assert_eq!(c.state, "ESTAB");
+        assert_eq!(c.remote, "8.8.8.8:51000");
+        assert_eq!(c.pid, 812);
+        assert_eq!(c.process_name, "sshd:");
     }
 }

@@ -19,14 +19,19 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use chrono::Local;
 
-use crate::core::{
-    BoxType, DefenderContext, Finding, Severity, detect_box_type, execute_action, strip_ansi,
-};
+use crate::core::{BoxType, DefenderContext, Finding, Severity, detect_box_type, execute_action};
 use crate::score_check::{ServiceHistory, build_histories, poll_all};
 use crate::tui::logs::dashboard::LogDashboard as LogDash;
 
+mod views;
+
+use self::views::JobTab;
+use super::confirm::{ConfirmGate, Confirmable};
 use super::dashboard::{SessionInfo, poll_auth_events, poll_sessions, render as render_dashboard};
+use super::jobs::{JobEvent, JobSlot};
 use super::logs::preserve;
+use super::text::{sanitize, sanitize_finding};
+use super::widgets::{FormField, centered, cursor_list, form, notice_style, output_window, popup};
 
 /// Which pane of the Scan tab currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +61,6 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("pspy", "Process spy"),
     ("network_watch", "Network snapshot"),
     ("auth_log", "Auth log brute-force analysis"),
-    ("hidden_elf", "Hidden ELF binaries"),
     ("deleted_binaries", "Deleted running binaries"),
     ("process_tree", "Process tree anomalies"),
     ("recently_modified", "Recently-modified binaries"),
@@ -70,11 +74,14 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("attacker_tools", "Attacker tool detection"),
     ("c2_detection", "C2/implant detection"),
     ("rootkit_cross_check", "Rootkit PID/port cross-check"),
+    ("hidden_pids", "PIDs hidden from /proc"),
+    ("keyloggers", "ptrace tracers and key loggers"),
     ("proc_maps", "RWX anonymous memory maps"),
     ("binary_integrity", "Binary integrity baseline"),
     ("git_hooks", "Malicious git hooks"),
     ("webserver_config", "Webserver config audit"),
-    ("apt_sources", "APT source integrity"),
+    ("php_modules", "PHP extension audit"),
+    ("apt_sources", "Package source integrity (apt/dnf)"),
     ("bind_mounts", "Bind/overlay mount detection"),
 ];
 
@@ -89,6 +96,7 @@ const BACKUP_STEPS: &[(&str, &str)] = &[
 
 /// Service restore operations: (id, display label).
 const RESTORE_SERVICES: &[(&str, &str)] = &[
+    ("ssh", "OpenSSH server"),
     ("postfix", "Postfix (SMTP)"),
     ("dovecot", "Dovecot (IMAP/POP3)"),
     ("roundcube", "Roundcube (Webmail)"),
@@ -140,6 +148,30 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::OnDemand,
     ),
     (
+        "ld_so_conf",
+        "Loader search path (ld.so.conf)",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
+        "login_hooks",
+        "Login hooks (ssh rc, motd, env)",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
+        "python_startup",
+        "Python startup hooks",
+        true,
+        ScanInterval::OnDemand,
+    ),
+    (
+        "apt_hooks",
+        "apt hooks and signing keys",
+        true,
+        ScanInterval::Frequent,
+    ),
+    (
         "immutable",
         "Immutable file flags",
         true,
@@ -164,6 +196,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::Frequent,
     ),
     ("pam", "PAM configuration", true, ScanInterval::OnDemand),
+    (
+        "pam_modules",
+        "PAM module integrity",
+        true,
+        ScanInterval::Frequent,
+    ),
     ("grub", "GRUB bootloader", true, ScanInterval::OnDemand),
     (
         "initramfs",
@@ -217,12 +255,6 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::OnDemand,
     ),
     // ── Monitoring ─────────────────────────────────────────────────────────
-    (
-        "hidden_elf",
-        "Hidden ELF binaries",
-        false,
-        ScanInterval::Frequent,
-    ),
     (
         "deleted_binaries",
         "Deleted running binaries",
@@ -303,6 +335,18 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         ScanInterval::Continuous,
     ),
     (
+        "hidden_pids",
+        "PIDs hidden from /proc",
+        false,
+        ScanInterval::Frequent,
+    ),
+    (
+        "keyloggers",
+        "ptrace tracers and key loggers",
+        false,
+        ScanInterval::Continuous,
+    ),
+    (
         "proc_maps",
         "RWX anonymous memory maps",
         false,
@@ -328,7 +372,7 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
     ),
     (
         "apt_sources",
-        "APT source integrity",
+        "Package source integrity (apt/dnf)",
         false,
         ScanInterval::Frequent,
     ),
@@ -344,6 +388,12 @@ const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
         false,
         ScanInterval::OnDemand,
     ),
+    (
+        "php_modules",
+        "PHP extension audit",
+        false,
+        ScanInterval::OnDemand,
+    ),
 ];
 
 /// Hardening steps with their IDs and display labels.
@@ -352,6 +402,18 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("services", "Disable Unnecessary Services"),
     ("programs", "Restrict Dangerous Programs"),
     ("configs", "Deploy Hardened Configs"),
+    ("package_integrity", "Verify Critical Packages"),
+    ("verify_signed_packages", "Compare Packages With Mirror"),
+    ("purge_remote_tools", "Purge Remote-Access Packages"),
+    ("remove_snap", "Remove snapd"),
+    ("security_upgrade", "Pending Security Updates"),
+    ("reset_shell_profiles", "Reset Shell Startup Files"),
+    ("purge_schedulers", "Archive & Stop Schedulers"),
+    ("block_lpe_modules", "Block Kernel LPE Modules"),
+    ("stop_memory_only", "Memory-Only Processes"),
+    ("clean_temp", "Clean Temp Directories"),
+    ("mounts", "Harden Temp & /proc Mounts"),
+    ("kill_sessions", "Other Login Sessions"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,9 +722,6 @@ impl RestoreCredDialog {
     }
 }
 
-/// How long the second `r` press that confirms nftbuild may take.
-const NFTBUILD_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
-
 /// What one background poll of services, sessions and the auth log found.
 struct PollResult {
     /// Service histories with this poll's results appended.
@@ -816,7 +875,22 @@ impl RouterConfigDialog {
 pub struct App {
     pub box_type: BoxType,
     pub tab: Tab,
+    /// Hardening tab: cursor, output and job.
+    pub(crate) hardening: JobTab,
+    /// Monitor tab: cursor, output and job.
+    pub(crate) monitor: JobTab,
+    /// Backups tab: cursor, output and job.
+    pub(crate) backups: JobTab,
+    /// Service Restore tab: cursor, output and job.
+    pub(crate) restore: JobTab,
+    /// Router tab: cursor, output and job.
+    pub(crate) router: JobTab,
     pub findings: Vec<Finding>,
+    /// Index into `findings` by [`Finding::identity`], so a re-scan updates
+    /// a finding instead of adding a copy.
+    finding_index: HashMap<FindingKey, usize>,
+    /// Diagnostic `ctx.log_msg` lines from scan workers, capped.
+    pub scan_log: std::collections::VecDeque<String>,
     /// Scored-service check histories (latency, uptime %, last result).
     pub services: Vec<ServiceHistory>,
     pub log_dashboard: LogDash,
@@ -826,10 +900,9 @@ pub struct App {
     /// Results of the in-flight background poll, if one is running.
     poll_rx: Option<Receiver<PollResult>>,
     // Scan tab state
-    pub scan_running: bool,
+    /// The manual scan; each output line is the module now running.
+    pub(crate) scan_job: JobSlot<()>,
     pub scan_progress: String,
-    pub scan_progress_rx: Receiver<String>,
-    pub scan_progress_tx: Sender<String>,
     pub scan_selected: Vec<bool>,
     pub scan_cursor: usize,
     /// Which pane in the Scan tab currently has keyboard focus.
@@ -839,15 +912,18 @@ pub struct App {
     pub action_feedback: Option<String>,
     /// Generated nftables config from nftbuild (not yet applied).
     pub nft_config: Option<String>,
-    /// When `r` was first pressed on nftbuild; a second press within
-    /// [`NFTBUILD_CONFIRM_WINDOW`] applies the rules.
-    nftbuild_confirm_at: Option<Instant>,
+    /// The one confirmation step for destructive keys (q while busy, x, nftbuild r, S).
+    confirm: ConfirmGate,
     /// Status message shown in the Tools tab during downloads.
     pub download_status: Option<String>,
-    /// Receives the result string from a background download thread.
-    download_result_rx: Receiver<String>,
-    /// Receives the result from a background nftbuild thread (Ok=config, Err=message).
-    nftbuild_result_rx: Receiver<Result<String, String>>,
+    /// Tool download; the result is the status line (Ok or Err).
+    pub(crate) download_job: JobSlot<String>,
+    /// nftbuild apply; Ok carries (ruleset now loaded, if it was kept; summary).
+    pub(crate) nftbuild_job: JobSlot<(Option<String>, String)>,
+    /// A finding's action run with `x`; Ok carries the result message.
+    pub(crate) action_job: JobSlot<String>,
+    /// Identity of the finding `action_job` acts on, to mark it resolved.
+    action_target: Option<FindingKey>,
     /// Flat cursor in the Tools tab (binaries first, then wizards).
     pub tools_cursor: usize,
     /// Currently open TUI wizard overlay, if any.
@@ -868,8 +944,10 @@ pub struct App {
     auto_scan_done_rx: Receiver<&'static str>,
     /// Automatically restart scored services that go down.
     pub watchdog_enabled: bool,
-    /// How many times we have already restarted each service this session.
+    /// Consecutive restart attempts per service since it was last seen up.
     pub watchdog_restart_count: HashMap<&'static str, u32>,
+    /// When each service was last restarted by the watchdog.
+    watchdog_last_restart: HashMap<&'static str, Instant>,
     /// Usernames that are permitted to be logged in (not flagged in Sessions pane).
     pub authorized_users: Vec<String>,
     /// True while the "add authorized user" text-input overlay is showing.
@@ -877,78 +955,14 @@ pub struct App {
     /// Buffer for the in-progress username being typed.
     pub user_input_buf: String,
     // ── Hardening tab state ──────────────────────────────────────────────────
-    /// Cursor position in the hardening step list.
-    pub hardening_cursor: usize,
-    /// True while a hardening step is running in the background.
-    pub hardening_running: bool,
-    /// Output lines from the last/current hardening run.
-    pub hardening_log: Vec<String>,
-    /// How many lines the hardening output panel is scrolled up from the bottom.
-    pub hardening_log_scroll: usize,
-    /// Findings emitted by hardening modules (separate from scan findings).
-    hardening_finding_tx: Sender<Finding>,
-    /// Receiver end of the hardening findings channel.
-    hardening_finding_rx: Receiver<Finding>,
-    /// Signal channel: empty string = done, non-empty = progress label.
-    hardening_progress_tx: Sender<String>,
-    /// Receiver end of the hardening progress channel.
-    hardening_progress_rx: Receiver<String>,
     // ── Monitor tab state ────────────────────────────────────────────────────
-    /// Cursor position in the monitor module list.
-    pub monitor_cursor: usize,
-    /// True while a monitor module is running in the background.
-    pub monitor_running: bool,
-    /// Output lines from the last/current monitor run.
-    pub monitor_log: Vec<String>,
-    /// How many lines the monitor output panel is scrolled up from the bottom.
-    pub monitor_log_scroll: usize,
-    /// Signal channel: empty string = done, non-empty = log line.
-    monitor_progress_tx: Sender<String>,
-    /// Receiver end of the monitor progress channel.
-    monitor_progress_rx: Receiver<String>,
     // ── Backups tab state ────────────────────────────────────────────────────
-    /// Cursor position in the backup step list.
-    pub backups_cursor: usize,
-    /// True while a backup operation is running in the background.
-    pub backups_running: bool,
-    /// Output lines from the last/current backup run.
-    pub backups_log: Vec<String>,
-    /// How many lines the backup output panel is scrolled up from the bottom.
-    pub backups_log_scroll: usize,
-    /// Signal channel: empty string = done, non-empty = log line.
-    backups_progress_tx: Sender<String>,
-    /// Receiver end of the backups progress channel.
-    backups_progress_rx: Receiver<String>,
     // ── Service Restore tab state ────────────────────────────────────────────
-    /// Cursor position in the service restore list.
-    pub restore_cursor: usize,
-    /// True while a service restore is running in the background.
-    pub restore_running: bool,
-    /// Output lines from the last/current restore run.
-    pub restore_log: Vec<String>,
-    /// How many lines the restore output panel is scrolled up from the bottom.
-    pub restore_log_scroll: usize,
-    /// Signal channel: empty string = done, non-empty = log line.
-    restore_progress_tx: Sender<String>,
-    /// Receiver end of the service restore progress channel.
-    restore_progress_rx: Receiver<String>,
     /// True if at least one backup directory exists under the known backup roots.
     pub baseline_present: bool,
     /// Credential input dialog shown before OpenCart / PrestaShop restore.
     restore_cred_dialog: Option<RestoreCredDialog>,
     // ── Router tab state ─────────────────────────────────────────────────────
-    /// Cursor position in the router step list.
-    pub router_cursor: usize,
-    /// True while a router operation is running in the background.
-    pub router_running: bool,
-    /// Output lines from the last/current router run.
-    pub router_log: Vec<String>,
-    /// How many lines the router output panel is scrolled up from the bottom.
-    pub router_log_scroll: usize,
-    /// Signal channel: empty string = done, non-empty = log line.
-    router_progress_tx: Sender<String>,
-    /// Receiver end of the router progress channel.
-    router_progress_rx: Receiver<String>,
     /// Modal dialog for collecting Phase 1/2 router credentials.
     pub(crate) router_config_dialog: Option<RouterConfigDialog>,
     /// Active pending commit-confirm state on the router, if any.
@@ -957,6 +971,10 @@ pub struct App {
     pub(crate) router_active_step: Option<&'static str>,
     /// CliArgs of the currently active router background run.
     pub(crate) router_active_args: Option<crate::router::CliArgs>,
+    /// When the active router run started (fallback countdown anchor).
+    router_started_at: Option<Instant>,
+    /// When VyOS reported starting its commit-confirm timer.
+    router_commit_at: Option<Instant>,
 }
 
 /// State for tracking a pending VyOS commit-confirm rollback window.
@@ -981,34 +999,31 @@ impl App {
             crate::score_check::ensure_mail_test_account();
         }
         let services = build_histories(box_type.checks());
-        let (scan_progress_tx, scan_progress_rx) = mpsc::channel();
         let (auto_scan_done_tx, auto_scan_done_rx) = mpsc::channel::<&'static str>();
-        let (hardening_finding_tx, hardening_finding_rx) = mpsc::channel::<Finding>();
-        let (hardening_progress_tx, hardening_progress_rx) = mpsc::channel::<String>();
-        let (monitor_progress_tx, monitor_progress_rx) = mpsc::channel::<String>();
-        let (backups_progress_tx, backups_progress_rx) = mpsc::channel::<String>();
-        let (restore_progress_tx, restore_progress_rx) = mpsc::channel::<String>();
-        let (router_progress_tx, router_progress_rx) = mpsc::channel::<String>();
-        let (_download_result_tx_placeholder, download_result_rx) = mpsc::channel::<String>();
-        let (_nftbuild_result_tx_placeholder, nftbuild_result_rx) =
-            mpsc::channel::<Result<String, String>>();
-        let scan_selected = vec![true; SCAN_MODULES.len()];
+        // Modules that change the system start unticked: one `s` must never
+        // wipe every authorized_keys file or crontab. Tick them on purpose.
+        let scan_selected = default_scan_selection();
         let authorized_users = vec!["root".to_string()];
         let sessions = poll_sessions(&authorized_users);
         Self {
             box_type,
             tab: Tab::Dashboard,
+            hardening: JobTab::default(),
+            monitor: JobTab::default(),
+            backups: JobTab::default(),
+            restore: JobTab::default(),
+            router: JobTab::default(),
             findings: Vec::new(),
+            finding_index: HashMap::new(),
+            scan_log: std::collections::VecDeque::new(),
             services,
             log_dashboard,
             finding_tx,
             finding_rx,
             last_service_check: Instant::now(),
             poll_rx: None,
-            scan_running: false,
+            scan_job: JobSlot::default(),
             scan_progress: String::new(),
-            scan_progress_rx,
-            scan_progress_tx,
             scan_selected,
             scan_cursor: 0,
             scan_focus: ScanFocus::Modules,
@@ -1016,10 +1031,12 @@ impl App {
             show_finding_detail: false,
             action_feedback: None,
             nft_config,
-            nftbuild_confirm_at: None,
+            confirm: ConfirmGate::default(),
             download_status: None,
-            download_result_rx,
-            nftbuild_result_rx,
+            download_job: JobSlot::default(),
+            nftbuild_job: JobSlot::default(),
+            action_job: JobSlot::default(),
+            action_target: None,
             tools_cursor: 0,
             active_wizard: None,
             sessions,
@@ -1031,47 +1048,18 @@ impl App {
             auto_scan_done_rx,
             watchdog_enabled: false,
             watchdog_restart_count: HashMap::new(),
+            watchdog_last_restart: HashMap::new(),
             authorized_users,
             user_input_active: false,
             user_input_buf: String::new(),
-            hardening_cursor: 0,
-            hardening_running: false,
-            hardening_log: Vec::new(),
-            hardening_log_scroll: 0,
-            hardening_finding_tx,
-            hardening_finding_rx,
-            hardening_progress_tx,
-            hardening_progress_rx,
-            monitor_cursor: 0,
-            monitor_running: false,
-            monitor_log: Vec::new(),
-            monitor_log_scroll: 0,
-            monitor_progress_tx,
-            monitor_progress_rx,
-            backups_cursor: 0,
-            backups_running: false,
-            backups_log: Vec::new(),
-            backups_log_scroll: 0,
-            backups_progress_tx,
-            backups_progress_rx,
-            restore_cursor: 0,
-            restore_running: false,
-            restore_log: Vec::new(),
-            restore_log_scroll: 0,
-            restore_progress_tx,
-            restore_progress_rx,
             baseline_present: Self::detect_baseline(),
             restore_cred_dialog: None,
-            router_cursor: 0,
-            router_running: false,
-            router_log: Vec::new(),
-            router_log_scroll: 0,
-            router_progress_tx,
-            router_progress_rx,
             router_config_dialog: None,
             router_pending_confirm: None,
             router_active_step: None,
             router_active_args: None,
+            router_started_at: None,
+            router_commit_at: None,
         }
     }
 
@@ -1105,104 +1093,50 @@ impl App {
         self.findings.iter().filter(|f| f.module != "log").collect()
     }
 
+    /// Add a finding, or update the existing copy of it.
+    ///
+    /// Diagnostic "log" lines go to [`App::scan_log`] (capped), not the
+    /// findings list. A repeat of a known finding bumps its count and time;
+    /// if it had been resolved it is reopened, since it came back.
+    fn add_finding(&mut self, f: Finding) {
+        merge_finding(
+            &mut self.findings,
+            &mut self.finding_index,
+            &mut self.scan_log,
+            f,
+        );
+    }
+
+    /// Forget every finding (a fresh manual scan).
+    fn clear_findings(&mut self) {
+        self.findings.clear();
+        self.finding_index.clear();
+    }
+
     /// Process all pending channel messages and trigger periodic service/session polling.
-    fn tick(&mut self) {
+    /// Returns true if anything the screen shows may have changed.
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(f) = self.finding_rx.try_recv() {
-            let is_dup = self.findings.iter().rev().take(50).any(|existing| {
-                existing.module == f.module
-                    && existing.summary == f.summary
-                    && existing
-                        .timestamp
-                        .signed_duration_since(f.timestamp)
-                        .num_seconds()
-                        .abs()
-                        < 120
-            });
-            if !is_dup {
-                self.findings.push(f);
-            }
+            self.add_finding(f);
+            changed = true;
         }
-        let display_len = self.display_findings().len();
+        let display_len = self.findings.iter().filter(|f| f.module != "log").count();
         if display_len > 0 && self.findings_cursor >= display_len {
             self.findings_cursor = display_len - 1;
         } else if display_len == 0 {
             self.findings_cursor = 0;
         }
         for pane in &mut self.log_dashboard.panes {
-            pane.drain();
+            changed |= pane.drain();
         }
-        while let Ok(p) = self.scan_progress_rx.try_recv() {
-            if p.is_empty() {
-                self.scan_running = false;
-                self.scan_progress.clear();
-            } else {
-                self.scan_progress = p;
-            }
-        }
-        // Drain hardening findings into the hardening log.
-        while let Ok(f) = self.hardening_finding_rx.try_recv() {
-            self.hardening_log.push(strip_ansi(&format!(
-                "[{}] {} — {}",
-                f.severity.label().trim(),
-                f.module,
-                f.summary
-            )));
-        }
-        // Drain hardening progress: empty string = done, non-empty = step label.
-        while let Ok(p) = self.hardening_progress_rx.try_recv() {
-            if p.is_empty() {
-                self.hardening_running = false;
-                self.hardening_log.push("Done.".to_string());
-            } else {
-                self.hardening_log
-                    .push(strip_ansi(&format!("Running: {}…", p)));
-            }
-        }
-        // Drain monitor progress: empty string = done, non-empty = log line.
-        while let Ok(p) = self.monitor_progress_rx.try_recv() {
-            if p.is_empty() {
-                self.monitor_running = false;
-            } else {
-                self.monitor_log.push(strip_ansi(&p));
-            }
-        }
-        // Drain backups progress: empty string = done, non-empty = log line.
-        while let Ok(p) = self.backups_progress_rx.try_recv() {
-            if p.is_empty() {
-                self.backups_running = false;
-                self.baseline_present = true;
-            } else {
-                self.backups_log.push(strip_ansi(&p));
-            }
-        }
-        // Drain service restore progress: empty string = done, non-empty = log line.
-        while let Ok(p) = self.restore_progress_rx.try_recv() {
-            if p.is_empty() {
-                self.restore_running = false;
-            } else {
-                self.restore_log.push(strip_ansi(&p));
-            }
-        }
-        // Drain router progress: sentinels = done, non-empty = log line.
-        while let Ok(p) = self.router_progress_rx.try_recv() {
-            if p == crate::router::ROUTER_PROGRESS_DONE_OK {
-                self.router_running = false;
-                self.handle_router_completion(true);
-            } else if p == crate::router::ROUTER_PROGRESS_DONE_ERROR {
-                self.router_running = false;
-                self.handle_router_completion(false);
-            } else if p.is_empty() {
-                self.router_running = false;
-                self.handle_router_completion(true);
-            } else {
-                self.router_log.push(p);
-            }
-        }
+        changed |= self.drain_jobs();
         if let Some(ref pending) = self.router_pending_confirm
             && crate::router::is_pending_expired(Instant::now(), pending.deadline)
         {
             self.router_pending_confirm = None;
-            self.router_log.push(
+            changed = true;
+            self.router.push(
                 "✗ Commit-confirm deadline expired! VyOS has rolled back the changes. Phase 1 must be run again."
                     .to_string(),
             );
@@ -1210,22 +1144,7 @@ impl App {
         // Drain completed auto-scan threads.
         while let Ok(id) = self.auto_scan_done_rx.try_recv() {
             self.auto_scan_running.remove(id);
-        }
-        // Pick up download result when the background thread finishes.
-        if let Ok(msg) = self.download_result_rx.try_recv() {
-            self.download_status = Some(msg);
-        }
-        // Pick up nftbuild result when the background thread finishes.
-        if let Ok(result) = self.nftbuild_result_rx.try_recv() {
-            match result {
-                Ok(config) => {
-                    self.nft_config = Some(config);
-                    self.action_feedback = Some("nftbuild applied — ruleset is now active".into());
-                }
-                Err(e) => {
-                    self.action_feedback = Some(format!("nftbuild failed: {}", e));
-                }
-            }
+            changed = true;
         }
         if self.auto_scan_enabled {
             self.tick_auto_scan();
@@ -1241,6 +1160,7 @@ impl App {
                     self.sessions = result.sessions;
                     self.auth_events = result.auth_events;
                     self.run_watchdog();
+                    changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => self.poll_rx = None,
@@ -1260,25 +1180,199 @@ impl App {
                 });
             });
         }
+        changed
+    }
+
+    /// Apply what every background job reported since the last tick.
+    /// Returns true if any job reported anything.
+    fn drain_jobs(&mut self) -> bool {
+        let mut changed = false;
+        let events = self.scan_job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(id) => self.scan_progress = id,
+                JobEvent::Finding(f) => self.add_finding(f),
+                JobEvent::Done(result) => {
+                    self.scan_progress.clear();
+                    if let Err(e) = result {
+                        self.action_feedback = Some(format!("Scan stopped: {e}"));
+                    }
+                }
+            }
+        }
+        let events = self.hardening.job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(p) => self.hardening.push(format!("Running: {p}…")),
+                JobEvent::Finding(f) => {
+                    self.hardening.push(sanitize(&format!(
+                        "[{}] {} — {}",
+                        f.severity.label().trim(),
+                        f.module,
+                        f.summary
+                    )));
+                    // Findings the operator can act on (a service offered for
+                    // disabling) also go to the Scan findings list, where `x` works.
+                    if f.actions.iter().any(|a| a.changes_system()) {
+                        self.add_finding(f);
+                    }
+                }
+                JobEvent::Done(Ok(())) => self.hardening.push("Done.".to_string()),
+                JobEvent::Done(Err(e)) => self.hardening.push(format!("ERROR: {e}")),
+            }
+        }
+        let events = self.monitor.job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(l) => self.monitor.push(l),
+                // `ctx.log_msg` output is this run's output: show it here,
+                // not in the Scan tab's hidden log.
+                JobEvent::Finding(f) if f.module == "log" => {
+                    self.monitor.push(sanitize(&f.summary));
+                }
+                JobEvent::Finding(f) => {
+                    self.monitor.push(sanitize(&format!(
+                        "[{}] {}",
+                        f.severity.label().trim(),
+                        f.summary
+                    )));
+                    self.add_finding(f);
+                }
+                JobEvent::Done(Ok(())) => {}
+                JobEvent::Done(Err(e)) => self.monitor.push(format!("Error: {e}")),
+            }
+        }
+        let events = self.backups.job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(l) => self.backups.push(l),
+                JobEvent::Finding(f) => self.add_finding(f),
+                JobEvent::Done(result) => {
+                    if let Err(e) = result {
+                        self.backups.push(format!("✗ Error: {e}"));
+                    }
+                    // Look again rather than assume: a failed backup, or one
+                    // for a stack this box doesn't run, leaves no baseline.
+                    self.baseline_present = Self::detect_baseline();
+                }
+            }
+        }
+        let events = self.restore.job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(l) => self.restore.push(l),
+                JobEvent::Finding(f) => self.add_finding(f),
+                JobEvent::Done(Ok(())) => {}
+                JobEvent::Done(Err(e)) => self.restore.push(format!("✗ Error: {e}")),
+            }
+        }
+        let events = self.router.job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Line(l) if l == crate::router::ROUTER_PROGRESS_COMMIT_STARTED => {
+                    self.router_commit_at = Some(Instant::now());
+                }
+                JobEvent::Line(l) => self.router.push(l),
+                JobEvent::Finding(f) => self.add_finding(f),
+                JobEvent::Done(result) => {
+                    if let Err(e) = &result {
+                        self.router.push(format!("ERROR: {e}"));
+                    }
+                    self.handle_router_completion(result.is_ok());
+                }
+            }
+        }
+        let events = self.download_job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            if let JobEvent::Done(Ok(msg) | Err(msg)) = ev {
+                self.download_status = Some(msg);
+            }
+        }
+        let events = self.nftbuild_job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Done(Ok((config, summary))) => {
+                    // Only a ruleset that stayed loaded is shown as active;
+                    // after a rollback the previous one is live again.
+                    if let Some(config) = config {
+                        self.nft_config = Some(config);
+                    }
+                    self.action_feedback = Some(sanitize(&summary));
+                }
+                JobEvent::Done(Err(e)) => {
+                    self.action_feedback = Some(sanitize(&format!("nftbuild failed: {e}")));
+                }
+                JobEvent::Line(_) | JobEvent::Finding(_) => {}
+            }
+        }
+        let events = self.action_job.poll();
+        changed |= !events.is_empty();
+        for ev in events {
+            match ev {
+                JobEvent::Done(Ok(msg)) => {
+                    self.action_feedback = Some(sanitize(&format!("Done: {msg}")));
+                    if let Some(key) = self.action_target.take()
+                        && let Some(&i) = self.finding_index.get(&key)
+                        && let Some(f) = self.findings.get_mut(i)
+                    {
+                        f.resolved = true;
+                    }
+                }
+                JobEvent::Done(Err(e)) => {
+                    self.action_target = None;
+                    self.action_feedback = Some(sanitize(&format!("Failed: {e}")));
+                }
+                JobEvent::Line(_) | JobEvent::Finding(_) => {}
+            }
+        }
+        changed
     }
 
     /// Restart scored services that the latest poll found down (at most three
     /// attempts each), when the watchdog is enabled.
     fn run_watchdog(&mut self) {
-        if self.watchdog_enabled {
-            let down: Vec<crate::score_check::ServiceCheck> = self
-                .services
-                .iter()
-                .filter(|h| !h.is_up())
-                .map(|h| h.check.clone())
-                .collect();
-            for check in down {
-                let name = check.name;
-                let count = self.watchdog_restart_count.get(name).copied().unwrap_or(0);
-                if count < 3 {
+        if !self.watchdog_enabled {
+            return;
+        }
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        for h in &self.services {
+            let name = h.check.name;
+            let decision = watchdog_decision(
+                h.is_up(),
+                self.watchdog_restart_count.get(name).copied().unwrap_or(0),
+                self.watchdog_last_restart.get(name).map(|t| now - *t),
+            );
+            actions.push((name, decision, h.check.clone()));
+        }
+        for (name, decision, check) in actions {
+            match decision {
+                WatchdogDecision::Reset => {
+                    self.watchdog_restart_count.remove(name);
+                }
+                WatchdogDecision::Wait => {}
+                WatchdogDecision::GiveUp => {
+                    // Bump past the limit so this is reported once.
+                    self.watchdog_restart_count
+                        .insert(name, WATCHDOG_MAX_ATTEMPTS + 1);
+                    self.action_feedback = Some(format!(
+                        "Watchdog: {} still down after {} restarts — fix it by hand",
+                        name, WATCHDOG_MAX_ATTEMPTS
+                    ));
+                }
+                WatchdogDecision::Restart => {
                     *self.watchdog_restart_count.entry(name).or_insert(0) += 1;
-                    // `name` is a display label; restart the systemd
-                    // unit(s) that actually provide the service.
+                    self.watchdog_last_restart.insert(name, now);
+                    // `name` is a display label; restart the systemd unit(s)
+                    // that actually provide the service.
                     self.action_feedback = Some(format!(
                         "Watchdog: {} is down — restarting {}…",
                         name,
@@ -1337,7 +1431,7 @@ impl App {
 
     /// Spawn a background thread that runs every selected scan module in sequence.
     fn start_scan(&mut self) {
-        if self.scan_running {
+        if self.scan_job.is_running() {
             return;
         }
 
@@ -1352,116 +1446,104 @@ impl App {
             return;
         }
 
-        self.scan_running = true;
-        self.findings.clear();
+        self.clear_findings();
         self.findings_cursor = 0;
         self.show_finding_detail = false;
         self.action_feedback = None;
 
-        let finding_tx = self.finding_tx.clone();
-        let progress_tx = self.scan_progress_tx.clone();
-
-        std::thread::spawn(move || {
+        self.scan_job.start("scan", move |io| {
             let report = crate::core::log_path("scan.log");
             let mut ctx = DefenderContext::new(report, false);
-            ctx.finding_tx = Some(finding_tx);
+            ctx.finding_tx = Some(io.findings.clone());
             let (progress_sink_tx, progress_sink_rx) = mpsc::channel::<String>();
             std::thread::spawn(move || while progress_sink_rx.recv().is_ok() {});
             ctx.progress_tx = Some(progress_sink_tx);
 
             for (id, is_ap) in selected {
-                let _ = progress_tx.send(id.to_string());
+                io.line(id);
                 run_scan_module(id, is_ap, &ctx);
             }
-            let _ = progress_tx.send(String::new()); // signal done
+            Ok(())
         });
     }
 
     /// Spawn a background thread to run the selected hardening step.
     fn start_hardening(&mut self, step_id: &'static str) {
-        if self.hardening_running {
+        if self.hardening.job.is_running() {
             return;
         }
-        self.hardening_running = true;
-        self.hardening_log.clear();
-        self.hardening_log_scroll = 0;
+        self.hardening.begin();
 
-        let finding_tx = self.hardening_finding_tx.clone();
-        let progress_tx = self.hardening_progress_tx.clone();
         let box_type = self.box_type;
 
-        std::thread::spawn(move || {
+        self.hardening.job.start("hardening", move |io| {
             let report = crate::core::log_path("hardening.log");
             let mut ctx = DefenderContext::new(report, false)
-                .with_progress(progress_tx.clone())
+                .with_progress(io.lines.clone())
                 .with_box_type(box_type);
-            ctx.finding_tx = Some(finding_tx);
+            ctx.finding_tx = Some(io.findings.clone());
 
             let args = crate::system_hardening::CliArgs {
                 user_permissions: step_id == "user_permissions",
                 services: step_id == "services",
                 programs: step_id == "programs",
                 configs: step_id == "configs",
+                package_integrity: step_id == "package_integrity",
+                verify_signed_packages: step_id == "verify_signed_packages",
+                purge_remote_tools: step_id == "purge_remote_tools",
+                remove_snap: step_id == "remove_snap",
+                security_upgrade: step_id == "security_upgrade",
+                reset_shell_profiles: step_id == "reset_shell_profiles",
+                change_passwords: false,
+                purge_schedulers: step_id == "purge_schedulers",
+                block_lpe_modules: step_id == "block_lpe_modules",
+                stop_memory_only: step_id == "stop_memory_only",
+                clean_temp: step_id == "clean_temp",
+                mounts: step_id == "mounts",
+                kill_sessions: step_id == "kill_sessions",
                 install_tools: false,
             };
 
-            let _ = progress_tx.send(step_id.to_string());
-            if let Err(e) = crate::system_hardening::run(&ctx, &args) {
-                let _ = progress_tx.send(format!("ERROR: {}", e));
-            }
-            let _ = progress_tx.send(String::new()); // signal done
+            io.line(step_id);
+            crate::system_hardening::run(&ctx, &args).map_err(|e| e.to_string())
         });
     }
 
     /// Spawn a background thread to run a single monitoring module.
     fn start_monitor(&mut self, module_id: &'static str) {
-        if self.monitor_running {
+        if self.monitor.job.is_running() {
             return;
         }
-        self.monitor_running = true;
-        self.monitor_log.clear();
-        self.monitor_log_scroll = 0;
+        self.monitor.begin();
 
-        let finding_tx = self.finding_tx.clone();
-        let progress_tx = self.monitor_progress_tx.clone();
-
-        std::thread::spawn(move || {
-            let _ = progress_tx.send(format!("Running {}…", module_id));
+        self.monitor.job.start("monitor", move |io| {
+            io.line(format!("Running {module_id}…"));
             let report = crate::core::log_path("monitor.log");
-            let mut ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
-            ctx.finding_tx = Some(finding_tx);
-            match crate::monitoring::run_module(module_id, &ctx) {
-                Ok(()) => {
-                    let _ = progress_tx.send(format!("Done: {}", module_id));
-                }
-                Err(e) => {
-                    let _ = progress_tx.send(format!("Error: {}", e));
-                }
-            }
-            let _ = progress_tx.send(String::new()); // signal done
+            let mut ctx = DefenderContext::new(report, false).with_progress(io.lines.clone());
+            ctx.finding_tx = Some(io.findings.clone());
+            crate::monitoring::run_module(module_id, &ctx).map_err(|e| e.to_string())?;
+            io.line(format!("Done: {module_id}"));
+            Ok(())
         });
     }
 
     /// Spawn a background thread to run the selected backup operation.
     fn start_backup(&mut self, step_id: &'static str) {
-        if self.backups_running {
+        if self.backups.job.is_running() {
             return;
         }
-        self.backups_running = true;
-        self.backups_log.clear();
-        self.backups_log_scroll = 0;
+        self.backups.begin();
 
-        let progress_tx = self.backups_progress_tx.clone();
         let label = BACKUP_STEPS
             .iter()
             .find(|(id, _)| *id == step_id)
             .map(|(_, l)| *l)
             .unwrap_or(step_id);
 
-        std::thread::spawn(move || {
-            let _ = progress_tx.send(format!("Starting: {}…", label));
+        self.backups.job.start("backup", move |io| {
+            io.line(format!("Starting: {label}…"));
             let report = crate::core::log_path("backup.log");
-            let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
+            let ctx = DefenderContext::new(report, false).with_progress(io.lines.clone());
             let mut args = crate::backups::CliArgs {
                 all: false,
                 compare_hashes: false,
@@ -1481,15 +1563,9 @@ impl App {
                 "ecomm" => args.ecomm = true,
                 _ => {}
             }
-            match crate::backups::run(&ctx, &args) {
-                Ok(()) => {
-                    let _ = progress_tx.send(format!("✓ {} complete", label));
-                }
-                Err(e) => {
-                    let _ = progress_tx.send(format!("✗ Error: {}", e));
-                }
-            }
-            let _ = progress_tx.send(String::new()); // signal done
+            crate::backups::run(&ctx, &args).map_err(|e| e.to_string())?;
+            io.line(format!("✓ {label} complete"));
+            Ok(())
         });
     }
 
@@ -1499,24 +1575,21 @@ impl App {
         service_id: &'static str,
         creds: Option<crate::service_restore::RestoreCredentials>,
     ) {
-        if self.restore_running {
+        if self.restore.job.is_running() {
             return;
         }
-        self.restore_running = true;
-        self.restore_log.clear();
-        self.restore_log_scroll = 0;
+        self.restore.begin();
 
-        let progress_tx = self.restore_progress_tx.clone();
         let label = RESTORE_SERVICES
             .iter()
             .find(|(id, _)| *id == service_id)
             .map(|(_, l)| *l)
             .unwrap_or(service_id);
 
-        std::thread::spawn(move || {
-            let _ = progress_tx.send(format!("Restoring: {}…", label));
+        self.restore.job.start("restore", move |io| {
+            io.line(format!("Restoring: {label}…"));
             let report = crate::core::log_path("restore.log");
-            let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
+            let ctx = DefenderContext::new(report, false).with_progress(io.lines.clone());
             let mut args = crate::service_restore::CliArgs {
                 ssh: false,
                 postfix: false,
@@ -1541,32 +1614,25 @@ impl App {
                 "prestashop" => args.prestashop = true,
                 _ => {}
             }
-            match crate::service_restore::run(&ctx, &args, creds.as_ref()) {
-                Ok(()) => {
-                    let _ = progress_tx.send(format!("✓ {} restored", label));
-                }
-                Err(e) => {
-                    let _ = progress_tx.send(format!("✗ Error: {}", e));
-                }
-            }
-            let _ = progress_tx.send(String::new()); // signal done
+            crate::service_restore::run(&ctx, &args, creds.as_ref()).map_err(|e| e.to_string())?;
+            io.line(format!("✓ {label} restored"));
+            Ok(())
         });
     }
 
     /// Spawn a background thread to run the selected router operation.
     fn start_router(&mut self, step_id: &'static str, custom_args: Option<crate::router::CliArgs>) {
-        if self.router_running {
+        if self.router.job.is_running() {
             return;
         }
         if self.router_pending_confirm.is_some()
             && (step_id == "harden" || step_id == "console_lockdown")
         {
-            self.router_log.push(
+            self.router.push(
                 "[WARN] Cannot start Phase 1 or Phase 2 while confirmation is pending.".to_string(),
             );
             return;
         }
-        self.router_running = true;
         let label = match step_id {
             "confirm" => "Confirm Changes (confirm + save)",
             other => crate::router::ROUTER_STEPS
@@ -1576,10 +1642,9 @@ impl App {
                 .unwrap_or(other),
         };
 
-        self.router_log = vec![format!("Starting: {}…", label)];
-        self.router_log_scroll = 0;
+        self.router.log = vec![format!("Starting: {}…", label)];
+        self.router.scroll = 0;
 
-        let progress_tx = self.router_progress_tx.clone();
         let args = custom_args.unwrap_or_else(|| crate::router::CliArgs {
             audit: step_id == "audit",
             diff: if step_id == "diff" { Some(None) } else { None },
@@ -1600,16 +1665,13 @@ impl App {
 
         self.router_active_step = Some(step_id);
         self.router_active_args = Some(args.clone());
+        self.router_started_at = Some(Instant::now());
+        self.router_commit_at = None;
 
-        std::thread::spawn(move || {
-            let report = PathBuf::from("/tmp/defender-router.log");
-            let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
-            if let Err(e) = crate::router::run(&ctx, &args) {
-                let _ = progress_tx.send(format!("ERROR: {}", e));
-                let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_ERROR.to_string());
-            } else {
-                let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_OK.to_string());
-            }
+        self.router.job.start("router", move |io| {
+            let report = crate::core::log_path("router.log");
+            let ctx = DefenderContext::new(report, false).with_progress(io.lines.clone());
+            crate::router::run(&ctx, &args).map_err(|e| e.to_string())
         });
     }
 
@@ -1629,14 +1691,22 @@ impl App {
                     .and_then(|a| a.commit_timeout)
                     .unwrap_or(crate::router::DEFAULT_COMMIT_TIMEOUT_MINUTES);
                 let duration = Duration::from_secs(u64::from(timeout_mins) * 60);
-                let deadline = Instant::now() + duration;
+                // VyOS started its timer at commit time, not when the script
+                // finished. Count from the commit line, or from the start of
+                // the run if it was not seen (shows less time, never more).
+                let anchor = self
+                    .router_commit_at
+                    .or(self.router_started_at)
+                    .unwrap_or_else(Instant::now);
+                let deadline = anchor + duration;
                 self.router_pending_confirm = Some(RouterPendingConfirm {
                     deadline,
                     modal_open: true,
                 });
             } else if id == "confirm" && success {
                 self.router_pending_confirm = None;
-                self.router_log
+                self.router
+                    .log
                     .push("✓ VyOS configuration confirmed and saved permanently.".to_string());
                 // When confirm fails, keep the pending state so the operator can retry.
                 // The error line is already recorded in router_log.
@@ -1651,14 +1721,22 @@ impl App {
         let ts = now.format("%Y%m%d_%H%M%S").to_string();
 
         let path = if nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let dir = std::path::Path::new("/etc/linux-defender/reports");
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir failed: {}", e))?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("mkdir failed: {}", e))?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             dir.join(format!("ir-report-{}.txt", ts))
         } else {
             std::path::PathBuf::from(format!("ir-report-{}.txt", ts))
         };
 
-        let active: Vec<&Finding> = self.findings.iter().filter(|f| !f.resolved).collect();
+        // Every finding goes in, resolved ones included: an incident the team
+        // already cleaned up is exactly what the IR report has to describe.
+        let active: Vec<&Finding> = self.findings.iter().collect();
         let crit = active
             .iter()
             .filter(|f| f.severity == Severity::Critical)
@@ -1701,8 +1779,9 @@ impl App {
         r.push_str("  EXECUTIVE SUMMARY\n");
         r.push_str(&format!("{div2}\n\n"));
         r.push_str(&format!(
-            "  Total active findings : {}\n  Critical : {}  High : {}  Medium : {}  Info : {}\n\n",
+            "  Total findings : {} ({} resolved)\n  Critical : {}  High : {}  Medium : {}  Info : {}\n\n",
             active.len(),
+            active.iter().filter(|f| f.resolved).count(),
             crit,
             high,
             med,
@@ -1727,6 +1806,15 @@ impl App {
             for (i, f) in section.iter().enumerate() {
                 r.push_str(&format!("  [{:02}] Module  : {}\n", i + 1, f.module));
                 r.push_str(&format!("       Verdict : {}\n", f.verdict.label()));
+                r.push_str(&format!(
+                    "       Status  : {}\n       Seen    : {} time(s), last {}\n",
+                    if f.resolved { "RESOLVED" } else { "OPEN" },
+                    f.seen,
+                    f.timestamp.format("%Y-%m-%d %H:%M:%S")
+                ));
+                if !f.recommendation.is_empty() {
+                    r.push_str(&format!("       Advice  : {}\n", f.recommendation));
+                }
                 r.push_str(&format!("       Summary : {}\n", f.summary));
                 if let Some(ref p) = f.path {
                     r.push_str(&format!("       Path    : {}\n", p.display()));
@@ -1744,9 +1832,71 @@ impl App {
         r.push_str(&format!("{div}\n  END OF REPORT\n{div}\n"));
 
         let path_str = path.to_string_lossy().to_string();
-        std::fs::write(&path, r).map_err(|e| format!("write failed: {}", e))?;
+        // Evidence (hostnames, users, paths) for the IR report: owner-only.
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("write failed: {}", e))?;
+            file.write_all(r.as_bytes())
+                .map_err(|e| format!("write failed: {}", e))?;
+        }
         Ok(path_str)
     }
+}
+
+/// How long the loop waits for a key before ticking again.
+const INPUT_POLL: Duration = Duration::from_millis(100);
+/// Redraw at least this often even when nothing reported a change.
+const REDRAW_HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// What the event loop does after a key.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    /// Keep running.
+    Continue,
+    /// Leave the TUI.
+    Quit,
+}
+
+/// Route one key: an open modal takes it first, then the global keys
+/// (quit, tab switch), then the active tab's view.
+fn handle_key(app: &mut App, key: KeyCode) -> Flow {
+    if views::handle_modal_key(app, key) {
+        return Flow::Continue;
+    }
+    match key {
+        KeyCode::Char('q') => {
+            // Quitting does not stop worker threads cleanly; a job cut off
+            // halfway can leave a scored service broken. Ask for a second q.
+            let busy = app.restore.job.is_running()
+                || app.hardening.job.is_running()
+                || app.router.job.is_running()
+                || app.backups.job.is_running()
+                || app.scan_job.is_running()
+                || app.nftbuild_job.is_running()
+                || app.action_job.is_running();
+            if !busy
+                || app.confirm.confirm(
+                    Confirmable::Quit,
+                    "A job is still running; quitting cuts it off. Press q to quit anyway",
+                )
+            {
+                return Flow::Quit;
+            }
+        }
+        KeyCode::Char(d @ '1'..='9') => {
+            if let Some(tab) = Tab::from_digit(d, app.box_type) {
+                app.tab = tab;
+            }
+        }
+        _ => views::view(app.tab).handle_key(app, key),
+    }
+    Flow::Continue
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -1776,6 +1926,85 @@ pub fn run() -> anyhow::Result<()> {
     terminal.show_cursor().ok();
 
     result
+}
+
+/// Restarts in a row the watchdog makes before leaving a service to a human.
+const WATCHDOG_MAX_ATTEMPTS: u32 = 3;
+/// Minimum gap between two restarts of the same service, so a slow start
+/// (Splunk takes a minute) is not hit again before it finishes.
+const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// What the watchdog should do about one service on this poll.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogDecision {
+    /// Up: forget earlier attempts, so a later outage gets fresh retries.
+    Reset,
+    /// Down: restart now.
+    Restart,
+    /// Down, but restarted too recently (or already gave up quietly).
+    Wait,
+    /// Down and out of attempts.
+    GiveUp,
+}
+
+/// Decide the watchdog action for one service.
+fn watchdog_decision(up: bool, attempts: u32, since_last: Option<Duration>) -> WatchdogDecision {
+    if up {
+        return WatchdogDecision::Reset;
+    }
+    if since_last.is_some_and(|d| d < WATCHDOG_COOLDOWN) {
+        return WatchdogDecision::Wait;
+    }
+    if attempts >= WATCHDOG_MAX_ATTEMPTS {
+        return if attempts == WATCHDOG_MAX_ATTEMPTS {
+            WatchdogDecision::GiveUp
+        } else {
+            WatchdogDecision::Wait
+        };
+    }
+    WatchdogDecision::Restart
+}
+
+/// Identity of a finding, see [`Finding::identity`].
+type FindingKey = (&'static str, String, Option<PathBuf>);
+
+/// Merge `f` into `findings`. See [`App::add_finding`] for the rules.
+fn merge_finding(
+    findings: &mut Vec<Finding>,
+    index: &mut HashMap<FindingKey, usize>,
+    scan_log: &mut std::collections::VecDeque<String>,
+    mut f: Finding,
+) {
+    const SCAN_LOG_CAP: usize = 2000;
+    // Findings carry text from files an attacker can write (crontabs, unit
+    // files, log lines); clean it once here, before anything draws it.
+    sanitize_finding(&mut f);
+    if f.module == "log" {
+        if scan_log.len() >= SCAN_LOG_CAP {
+            scan_log.pop_front();
+        }
+        scan_log.push_back(f.summary);
+        return;
+    }
+    let key = f.identity();
+    if let Some(&i) = index.get(&key)
+        && let Some(existing) = findings.get_mut(i)
+    {
+        existing.seen = existing.seen.saturating_add(1);
+        existing.timestamp = f.timestamp;
+        existing.resolved = false;
+        return;
+    }
+    index.insert(key, findings.len());
+    findings.push(f);
+}
+
+/// Initial Scan tab selection: every read-only module, no remediating ones.
+fn default_scan_selection() -> Vec<bool> {
+    SCAN_MODULES
+        .iter()
+        .map(|(id, ..)| !REMEDIATING_MODULES.contains(id))
+        .collect()
 }
 
 /// Scan modules that modify the system when they find something. They must
@@ -1814,14 +2043,24 @@ fn run_scan_module(id: &'static str, is_anti_persistence: bool, ctx: &DefenderCo
             crate::monitoring::run_module(id, ctx)
         }
     }));
-    if outcome.is_err() {
-        ctx.emit(Finding::new(
+    match outcome {
+        Err(_) => ctx.emit(Finding::new(
             Severity::Medium,
             "scan",
             format!("Module {} crashed while scanning and was skipped", id),
             "The module panicked on its input. Its results for this run are incomplete; \
              treat that as suspicious and inspect the data it reads by hand.",
-        ));
+        )),
+        // A module that could not run (not root, a tool missing) produced no
+        // findings. Silence would read as "clean".
+        Ok(Err(e)) => ctx.emit(Finding::new(
+            Severity::Medium,
+            "scan",
+            format!("Module {} did not run: {}", id, e),
+            "No results from this module this run. Fix the cause (run as root, install \
+             the missing tool) and rescan; until then treat this area as unchecked.",
+        )),
+        Ok(Ok(())) => {}
     }
 }
 
@@ -1844,628 +2083,30 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
     // nft_config starts empty — populated only after explicit operator action in Tools tab
     let mut app = App::new(box_type, log_dashboard, finding_tx, finding_rx, None);
 
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
     loop {
-        app.tick();
-        terminal.draw(|f| render(f, &mut app))?;
+        // Redraw only when something changed, plus once a second for clocks
+        // and countdowns. Wizards run their own threads: redraw every tick.
+        dirty |= app.tick() || app.active_wizard.is_some();
+        if dirty || last_draw.elapsed() >= REDRAW_HEARTBEAT {
+            terminal.draw(|f| render(f, &mut app))?;
+            dirty = false;
+            last_draw = Instant::now();
+        }
 
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind != KeyEventKind::Press {
-                continue;
+        if !event::poll(INPUT_POLL)? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                dirty = true;
+                if handle_key(&mut app, key.code) == Flow::Quit {
+                    break;
+                }
             }
-
-            // When the "add user" modal is open, route all keys to it.
-            if app.user_input_active {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.user_input_active = false;
-                        app.user_input_buf.clear();
-                    }
-                    KeyCode::Enter => {
-                        let username = app.user_input_buf.trim().to_string();
-                        if !username.is_empty() && !app.authorized_users.contains(&username) {
-                            app.authorized_users.push(username);
-                        }
-                        app.user_input_active = false;
-                        app.user_input_buf.clear();
-                    }
-                    KeyCode::Backspace => {
-                        app.user_input_buf.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        app.user_input_buf.push(c);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            // When a wizard is open, route all keys to it; Esc always closes.
-            if let Some(ref mut wizard) = app.active_wizard {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.active_wizard = None;
-                    }
-                    _ => {
-                        if let crate::wizards::WizardAction::Close = wizard.handle_key(key.code) {
-                            app.active_wizard = None;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Credential input dialog for OpenCart / PrestaShop restores.
-            if app.restore_cred_dialog.is_some() {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.restore_cred_dialog = None;
-                    }
-                    KeyCode::Tab | KeyCode::Down => {
-                        if let Some(ref mut dlg) = app.restore_cred_dialog {
-                            let svc = dlg.service;
-                            dlg.focused = dlg.focused.next(svc);
-                        }
-                    }
-                    KeyCode::BackTab | KeyCode::Up => {
-                        if let Some(ref mut dlg) = app.restore_cred_dialog {
-                            dlg.focused = dlg.focused.prev();
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if let Some(ref dlg) = app.restore_cred_dialog {
-                            let svc = dlg.service;
-                            let max_field = dlg.field_count() - 1;
-                            if dlg.focused as usize == max_field {
-                                // Validate required fields before submitting.
-                                let missing = match svc {
-                                    // Splunk: admin pass(1)
-                                    RestoreCredService::Splunk => {
-                                        [1].iter().any(|&i| dlg.fields[i].trim().is_empty())
-                                    }
-                                    // OpenCart: DB user(1), DB pass(2), admin pass(7)
-                                    RestoreCredService::OpenCart => {
-                                        [1, 2, 7].iter().any(|&i| dlg.fields[i].trim().is_empty())
-                                    }
-                                    // PrestaShop: DB user(3), DB pass(4), admin pass(6)
-                                    RestoreCredService::PrestaShop => {
-                                        [3, 4, 6].iter().any(|&i| dlg.fields[i].trim().is_empty())
-                                    }
-                                };
-                                if missing {
-                                    // Required field empty: stay on the dialog. `return` here
-                                    // would exit the whole TUI.
-                                    continue;
-                                }
-                                // Last field confirmed — start restore.
-                                let dialog = app.restore_cred_dialog.take().unwrap();
-                                let service_id = match svc {
-                                    RestoreCredService::Splunk => "splunk",
-                                    RestoreCredService::OpenCart => "opencart",
-                                    RestoreCredService::PrestaShop => "prestashop",
-                                };
-                                let creds = dialog.into_credentials();
-                                app.start_restore(service_id, Some(creds));
-                            } else {
-                                // Advance to next field.
-                                if let Some(ref mut dlg) = app.restore_cred_dialog {
-                                    dlg.focused = dlg.focused.next(svc);
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        if let Some(ref mut dlg) = app.restore_cred_dialog {
-                            let idx = dlg.focused as usize;
-                            dlg.fields[idx].pop();
-                        }
-                    }
-                    KeyCode::Char(c) => {
-                        if let Some(ref mut dlg) = app.restore_cred_dialog {
-                            let idx = dlg.focused as usize;
-                            dlg.fields[idx].push(c);
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            if let Some(ref mut dlg) = app.router_config_dialog {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.router_config_dialog = None;
-                    }
-                    KeyCode::Tab | KeyCode::Down => {
-                        dlg.focused = (dlg.focused + 1).min(dlg.field_count() - 1);
-                    }
-                    KeyCode::BackTab | KeyCode::Up => {
-                        dlg.focused = dlg.focused.saturating_sub(1);
-                    }
-                    KeyCode::Enter => {
-                        let max_field = dlg.field_count() - 1;
-                        if dlg.focused == max_field {
-                            let pass_idx = match dlg.step {
-                                RouterDialogStep::Harden => 1,
-                                RouterDialogStep::ConsoleLockdown => 0,
-                            };
-                            if dlg.fields[pass_idx].trim().is_empty() {
-                                // Required password is empty; stay on dialog
-                                continue;
-                            }
-                            let dialog = app.router_config_dialog.take().unwrap();
-                            let (step_id, cli_args) = dialog.into_cli_args();
-                            app.start_router(step_id, Some(cli_args));
-                        } else {
-                            dlg.focused += 1;
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        let idx = dlg.focused;
-                        dlg.fields[idx].pop();
-                    }
-                    KeyCode::Char(c) => {
-                        let idx = dlg.focused;
-                        dlg.fields[idx].push(c);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            if let Some(ref mut pending) = app.router_pending_confirm
-                && pending.modal_open
-            {
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        if !app.router_running {
-                            pending.modal_open = false;
-                            app.start_router(
-                                "confirm",
-                                Some(crate::router::CliArgs {
-                                    confirm: true,
-                                    ..Default::default()
-                                }),
-                            );
-                        }
-                    }
-                    KeyCode::Esc => {
-                        pending.modal_open = false;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Char(d @ '1'..='9') => {
-                    if let Some(tab) = Tab::from_digit(d, app.box_type) {
-                        app.tab = tab;
-                    }
-                }
-                KeyCode::Esc => {
-                    if app.show_finding_detail {
-                        app.show_finding_detail = false;
-                        app.action_feedback = None;
-                    }
-                }
-                KeyCode::Up => match app.tab {
-                    Tab::Tools => {
-                        use crate::tui::tools_view::SelectedTool;
-                        let total = SelectedTool::total();
-                        if total > 0 {
-                            app.tools_cursor = app.tools_cursor.checked_sub(1).unwrap_or(total - 1);
-                        }
-                    }
-                    Tab::Logs => {
-                        if let Some(p) = app.log_dashboard.active_pane_mut() {
-                            p.scroll_up();
-                        }
-                    }
-                    Tab::Scan => match app.scan_focus {
-                        ScanFocus::Modules => {
-                            app.scan_cursor = app
-                                .scan_cursor
-                                .checked_sub(1)
-                                .unwrap_or(SCAN_MODULES.len() - 1);
-                        }
-                        ScanFocus::Findings => {
-                            let n = app.display_findings().len();
-                            if n > 0 {
-                                app.findings_cursor =
-                                    app.findings_cursor.checked_sub(1).unwrap_or(n - 1);
-                            }
-                        }
-                    },
-                    Tab::Hardening => {
-                        app.hardening_cursor = app
-                            .hardening_cursor
-                            .checked_sub(1)
-                            .unwrap_or(HARDENING_STEPS.len() - 1);
-                    }
-                    Tab::Monitor => {
-                        if app.monitor_running {
-                            // Scroll output log up (toward older lines)
-                            app.monitor_log_scroll = app.monitor_log_scroll.saturating_add(1);
-                        } else if !MONITOR_MODULES.is_empty() {
-                            app.monitor_cursor = app
-                                .monitor_cursor
-                                .checked_sub(1)
-                                .unwrap_or(MONITOR_MODULES.len() - 1);
-                        }
-                    }
-                    Tab::Backups => {
-                        app.backups_cursor = app
-                            .backups_cursor
-                            .checked_sub(1)
-                            .unwrap_or(BACKUP_STEPS.len() - 1);
-                    }
-                    Tab::ServiceRestore => {
-                        app.restore_cursor = app
-                            .restore_cursor
-                            .checked_sub(1)
-                            .unwrap_or(RESTORE_SERVICES.len() - 1);
-                    }
-                    Tab::Router => {
-                        app.router_cursor = app
-                            .router_cursor
-                            .checked_sub(1)
-                            .unwrap_or(crate::router::ROUTER_STEPS.len() - 1);
-                    }
-                    _ => {}
-                },
-                KeyCode::Down => match app.tab {
-                    Tab::Tools => {
-                        use crate::tui::tools_view::SelectedTool;
-                        let total = SelectedTool::total();
-                        if total > 0 {
-                            app.tools_cursor = (app.tools_cursor + 1) % total;
-                        }
-                    }
-                    Tab::Logs => {
-                        if let Some(p) = app.log_dashboard.active_pane_mut() {
-                            p.scroll_down();
-                        }
-                    }
-                    Tab::Scan => match app.scan_focus {
-                        ScanFocus::Modules => {
-                            app.scan_cursor = (app.scan_cursor + 1) % SCAN_MODULES.len();
-                        }
-                        ScanFocus::Findings => {
-                            let n = app.display_findings().len();
-                            if n > 0 {
-                                app.findings_cursor = (app.findings_cursor + 1) % n;
-                            }
-                        }
-                    },
-                    Tab::Hardening => {
-                        app.hardening_cursor = (app.hardening_cursor + 1) % HARDENING_STEPS.len();
-                    }
-                    Tab::Monitor => {
-                        if app.monitor_running {
-                            // Scroll output log down (toward newer lines); 0 = bottom
-                            app.monitor_log_scroll = app.monitor_log_scroll.saturating_sub(1);
-                        } else if !MONITOR_MODULES.is_empty() {
-                            app.monitor_cursor = (app.monitor_cursor + 1) % MONITOR_MODULES.len();
-                        }
-                    }
-                    Tab::Backups => {
-                        app.backups_cursor = (app.backups_cursor + 1) % BACKUP_STEPS.len();
-                    }
-                    Tab::ServiceRestore => {
-                        app.restore_cursor = (app.restore_cursor + 1) % RESTORE_SERVICES.len();
-                    }
-                    Tab::Router => {
-                        app.router_cursor =
-                            (app.router_cursor + 1) % crate::router::ROUTER_STEPS.len();
-                    }
-                    _ => {}
-                },
-                KeyCode::Enter => {
-                    if app.tab == Tab::Scan
-                        && app.scan_focus == ScanFocus::Findings
-                        && !app.findings.is_empty()
-                    {
-                        app.show_finding_detail = !app.show_finding_detail;
-                        app.action_feedback = None;
-                    } else if app.tab == Tab::Hardening && !app.hardening_running {
-                        let step_id = HARDENING_STEPS[app.hardening_cursor].0;
-                        app.start_hardening(step_id);
-                    } else if app.tab == Tab::Monitor && !app.monitor_running {
-                        let module_id = MONITOR_MODULES[app.monitor_cursor].0;
-                        app.start_monitor(module_id);
-                    } else if app.tab == Tab::Backups && !app.backups_running {
-                        let step_id = BACKUP_STEPS[app.backups_cursor].0;
-                        app.start_backup(step_id);
-                    } else if app.tab == Tab::ServiceRestore && !app.restore_running {
-                        let service_id = RESTORE_SERVICES[app.restore_cursor].0;
-                        match service_id {
-                            "splunk" => {
-                                app.restore_cred_dialog =
-                                    Some(RestoreCredDialog::new(RestoreCredService::Splunk));
-                            }
-                            "opencart" => {
-                                app.restore_cred_dialog =
-                                    Some(RestoreCredDialog::new(RestoreCredService::OpenCart));
-                            }
-                            "prestashop" => {
-                                app.restore_cred_dialog =
-                                    Some(RestoreCredDialog::new(RestoreCredService::PrestaShop));
-                            }
-                            _ => app.start_restore(service_id, None),
-                        }
-                    } else if app.tab == Tab::Router && !app.router_running {
-                        let step_id = crate::router::ROUTER_STEPS[app.router_cursor].id;
-                        if app.router_pending_confirm.is_some()
-                            && (step_id == "harden" || step_id == "console_lockdown")
-                        {
-                            app.router_log.push(
-                                "[WARN] Cannot start Phase 1 or Phase 2 while confirmation is pending. Press 'c' to confirm or wait for rollback."
-                                    .to_string(),
-                            );
-                            continue;
-                        }
-                        match step_id {
-                            "harden" => {
-                                app.router_config_dialog =
-                                    Some(RouterConfigDialog::new(RouterDialogStep::Harden));
-                            }
-                            "console_lockdown" => {
-                                app.router_config_dialog = Some(RouterConfigDialog::new(
-                                    RouterDialogStep::ConsoleLockdown,
-                                ));
-                            }
-                            _ => {
-                                app.start_router(step_id, None);
-                            }
-                        }
-                    }
-                }
-                KeyCode::Char('x') => {
-                    if app.tab == Tab::Scan && app.show_finding_detail {
-                        let cursor = app.findings_cursor;
-                        // Resolve cursor against display_findings (log findings excluded)
-                        if let Some(action) = app
-                            .display_findings()
-                            .get(cursor)
-                            .and_then(|f| f.actions.first())
-                            .cloned()
-                        {
-                            match execute_action(&action) {
-                                Ok(msg) => {
-                                    app.action_feedback = Some(format!("Done: {}", msg));
-                                    // Find and mark the same finding resolved in the full list
-                                    if let Some(f) = app
-                                        .findings
-                                        .iter_mut()
-                                        .filter(|f| f.module != "log")
-                                        .nth(cursor)
-                                    {
-                                        f.resolved = true;
-                                    }
-                                }
-                                Err(e) => {
-                                    app.action_feedback = Some(format!("Failed: {}", e));
-                                }
-                            }
-                        }
-                    }
-                }
-                KeyCode::Char(' ') => {
-                    if app.tab == Tab::Scan
-                        && !app.scan_running
-                        && app.scan_focus == ScanFocus::Modules
-                    {
-                        let i = app.scan_cursor;
-                        app.scan_selected[i] = !app.scan_selected[i];
-                    }
-                }
-                KeyCode::Char('s') => {
-                    if app.tab == Tab::Scan && app.scan_focus == ScanFocus::Modules {
-                        app.start_scan();
-                    }
-                }
-                KeyCode::Char('S') => {
-                    if app.tab == Tab::Scan
-                        && !app.scan_running
-                        && app.scan_focus == ScanFocus::Modules
-                    {
-                        app.scan_selected.fill(true);
-                        app.start_scan();
-                    }
-                }
-                KeyCode::Char('a') => {
-                    if app.tab == Tab::Scan
-                        && !app.scan_running
-                        && app.scan_focus == ScanFocus::Modules
-                    {
-                        let all_on = app.scan_selected.iter().all(|&b| b);
-                        app.scan_selected.fill(!all_on);
-                    }
-                }
-                KeyCode::Char('w') => {
-                    if app.tab == Tab::Scan {
-                        app.auto_scan_enabled = !app.auto_scan_enabled;
-                        if app.auto_scan_enabled {
-                            // Clear last-run times so all due modules start immediately.
-                            app.auto_scan_last_run.clear();
-                        }
-                    } else if app.tab == Tab::Dashboard {
-                        app.watchdog_enabled = !app.watchdog_enabled;
-                        if app.watchdog_enabled {
-                            // Reset restart counts when watchdog is freshly enabled.
-                            app.watchdog_restart_count.clear();
-                        }
-                    }
-                }
-                KeyCode::Char('u') => {
-                    if app.tab == Tab::Dashboard {
-                        app.user_input_active = true;
-                        app.user_input_buf.clear();
-                    }
-                }
-                KeyCode::Char('b') => {
-                    if app.tab == Tab::Dashboard {
-                        // Jump straight to Backups and queue an --all run
-                        app.tab = Tab::Backups;
-                        app.start_backup("all");
-                    }
-                }
-                KeyCode::Char('c') => {
-                    if app.tab == Tab::Router
-                        && let Some(ref mut pending) = app.router_pending_confirm
-                    {
-                        pending.modal_open = true;
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if app.tab == Tab::Scan && app.scan_focus == ScanFocus::Findings {
-                        match app.export_ir_report() {
-                            Ok(path) => app.action_feedback = Some(format!("Exported: {}", path)),
-                            Err(e) => app.action_feedback = Some(format!("Export failed: {}", e)),
-                        }
-                    }
-                }
-                KeyCode::Char('d') => {
-                    if app.tab == Tab::Tools {
-                        use crate::tui::tools_view::SelectedTool;
-                        if let SelectedTool::Binary(_) = SelectedTool::from_cursor(app.tools_cursor)
-                        {
-                            use crate::tools::catalog::NFTBUILD;
-                            app.download_status = Some("nftbuild: downloading…".into());
-                            let tool = NFTBUILD.clone();
-                            let (dl_tx, dl_rx) = mpsc::channel::<String>();
-                            app.download_result_rx = dl_rx;
-                            std::thread::spawn(move || {
-                                let msg = match crate::tools::downloader::download(&tool) {
-                                    Ok(result) => {
-                                        format!("nftbuild: downloaded to {}", result.path.display())
-                                    }
-                                    Err(e) => format!("nftbuild: download failed — {}", e),
-                                };
-                                let _ = dl_tx.send(msg);
-                            });
-                        }
-                    }
-                }
-                KeyCode::Char('r') => {
-                    if app.tab == Tab::Tools {
-                        use crate::tui::tools_view::SelectedTool;
-                        match SelectedTool::from_cursor(app.tools_cursor) {
-                            SelectedTool::Binary(_) => {
-                                // nftbuild applies rules immediately and can cut
-                                // scored services off: require a second press.
-                                let confirmed = app
-                                    .nftbuild_confirm_at
-                                    .is_some_and(|t| t.elapsed() <= NFTBUILD_CONFIRM_WINDOW);
-                                if !confirmed {
-                                    app.nftbuild_confirm_at = Some(Instant::now());
-                                    app.action_feedback = Some(format!(
-                                        "nftbuild APPLIES {} firewall rules NOW and may drop scored \
-                                         services. Press r again within {}s to confirm.",
-                                        app.box_type.label(),
-                                        NFTBUILD_CONFIRM_WINDOW.as_secs()
-                                    ));
-                                    continue;
-                                }
-                                app.nftbuild_confirm_at = None;
-                                // Run nftbuild in background — avoids blocking the TUI event loop
-                                let box_type = app.box_type;
-                                let opts = crate::tools::nftbuild::RunOptions::default();
-                                let (nft_tx, nft_rx) = mpsc::channel::<Result<String, String>>();
-                                app.nftbuild_result_rx = nft_rx;
-                                app.action_feedback = Some("nftbuild: running…".into());
-                                std::thread::spawn(move || {
-                                    let result = match crate::tools::nftbuild::run(box_type, &opts)
-                                    {
-                                        Ok(r) => Ok(r.config),
-                                        Err(e) => Err(e.to_string()),
-                                    };
-                                    let _ = nft_tx.send(result);
-                                });
-                            }
-                            SelectedTool::Wizard(idx) => {
-                                if let Some(w) =
-                                    crate::wizards::ActiveWizard::new(idx, app.box_type)
-                                {
-                                    app.active_wizard = Some(w);
-                                }
-                            }
-                        }
-                    }
-                }
-                KeyCode::PageUp | KeyCode::Char('[') => match app.tab {
-                    Tab::Router => {
-                        let max = app.router_log.len().saturating_sub(1);
-                        app.router_log_scroll = (app.router_log_scroll + 5).min(max);
-                    }
-                    Tab::Hardening => {
-                        let max = app.hardening_log.len().saturating_sub(1);
-                        app.hardening_log_scroll = (app.hardening_log_scroll + 5).min(max);
-                    }
-                    Tab::Backups => {
-                        let max = app.backups_log.len().saturating_sub(1);
-                        app.backups_log_scroll = (app.backups_log_scroll + 5).min(max);
-                    }
-                    Tab::ServiceRestore => {
-                        let max = app.restore_log.len().saturating_sub(1);
-                        app.restore_log_scroll = (app.restore_log_scroll + 5).min(max);
-                    }
-                    _ => {}
-                },
-                KeyCode::PageDown | KeyCode::Char(']') => match app.tab {
-                    Tab::Router => {
-                        app.router_log_scroll = app.router_log_scroll.saturating_sub(5);
-                    }
-                    Tab::Hardening => {
-                        app.hardening_log_scroll = app.hardening_log_scroll.saturating_sub(5);
-                    }
-                    Tab::Backups => {
-                        app.backups_log_scroll = app.backups_log_scroll.saturating_sub(5);
-                    }
-                    Tab::ServiceRestore => {
-                        app.restore_log_scroll = app.restore_log_scroll.saturating_sub(5);
-                    }
-                    _ => {}
-                },
-                KeyCode::Home => {
-                    if app.tab == Tab::Router {
-                        app.router_log_scroll = app.router_log.len().saturating_sub(1);
-                    }
-                }
-                KeyCode::End => {
-                    if app.tab == Tab::Logs
-                        && let Some(p) = app.log_dashboard.active_pane_mut()
-                    {
-                        p.scroll_to_bottom();
-                    } else if app.tab == Tab::Router {
-                        app.router_log_scroll = 0;
-                    }
-                }
-                KeyCode::Tab => {
-                    if app.tab == Tab::Logs {
-                        app.log_dashboard.next_pane();
-                    } else if app.tab == Tab::Scan {
-                        app.scan_focus = match app.scan_focus {
-                            ScanFocus::Modules => ScanFocus::Findings,
-                            ScanFocus::Findings => ScanFocus::Modules,
-                        };
-                    }
-                }
-                KeyCode::BackTab => {
-                    if app.tab == Tab::Logs {
-                        app.log_dashboard.prev_pane();
-                    }
-                }
-                KeyCode::Char('p') if app.tab == Tab::Logs => {
-                    if let Some(p) = app.log_dashboard.active_pane_mut() {
-                        p.paused = !p.paused;
-                    }
-                }
-                _ => {}
-            }
+            Event::Resize(..) => dirty = true,
+            _ => {}
         }
     }
 
@@ -2476,11 +2117,30 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
 fn render(f: &mut ratatui::Frame, app: &mut App) {
     let size = f.area();
 
+    // A pending confirmation outranks the last result; either shows on
+    // every tab, so no warning or outcome is ever hidden behind a popup.
+    let notice = app
+        .confirm
+        .prompt()
+        .map(|p| {
+            (
+                p.to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .or_else(|| {
+            app.action_feedback
+                .as_ref()
+                .map(|m| (m.clone(), notice_style(m)))
+        });
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(0),
+            Constraint::Length(u16::from(notice.is_some())),
             Constraint::Length(1),
         ])
         .split(size);
@@ -2495,82 +2155,13 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
         app.tabs(),
     );
 
-    match app.tab {
-        Tab::Dashboard => {
-            render_dashboard(
-                f,
-                rows[1],
-                app.box_type,
-                &app.services,
-                &app.findings,
-                app.nft_config.as_deref(),
-                &app.sessions,
-                &app.auth_events,
-                &app.authorized_users,
-            );
-        }
-        Tab::Logs => {
-            render_logs(f, rows[1], app);
-        }
-        Tab::Scan => {
-            render_scan(f, rows[1], app);
-        }
-        Tab::Hardening => {
-            render_hardening(f, rows[1], app);
-        }
-        Tab::Monitor => {
-            render_monitor(f, rows[1], app);
-        }
-        Tab::Tools => {
-            use crate::tui::tools_view::SelectedTool;
-            let selected = SelectedTool::from_cursor(app.tools_cursor);
-            crate::tui::tools_view::render(
-                f,
-                rows[1],
-                selected,
-                app.download_status.as_deref(),
-                app.nft_config.as_deref(),
-            );
-        }
-        Tab::Backups => {
-            render_backups(f, rows[1], app);
-        }
-        Tab::ServiceRestore => {
-            render_service_restore(f, rows[1], app);
-        }
-        Tab::Router => {
-            render_router(f, rows[1], app);
-        }
-    }
+    views::view(app.tab).render(f, rows[1], app);
+    views::render_overlays(f, size, app);
 
-    // Wizard overlay renders on top of the full terminal area.
-    if let Some(ref wizard) = app.active_wizard {
-        wizard.render(f, size);
+    if let Some((msg, style)) = notice {
+        f.render_widget(Paragraph::new(format!(" {msg}")).style(style), rows[2]);
     }
-
-    // Credential dialog renders on top of the service restore tab.
-    if let Some(ref dlg) = app.restore_cred_dialog {
-        render_restore_cred_dialog(f, size, dlg);
-    }
-
-    // Router configuration dialog renders on top of the router tab.
-    if let Some(ref dlg) = app.router_config_dialog {
-        render_router_config_dialog(f, size, dlg);
-    }
-
-    // Router pending confirmation modal renders on top of the router tab.
-    if let Some(ref pending) = app.router_pending_confirm
-        && pending.modal_open
-    {
-        render_router_confirm_modal(f, size, pending);
-    }
-
-    // User input modal renders on top of everything.
-    if app.user_input_active {
-        render_user_input_modal(f, size, &app.user_input_buf);
-    }
-
-    render_statusbar(f, rows[2], app);
+    render_statusbar(f, rows[3], app);
 }
 
 /// Render the one-line tab bar at the top of the terminal.
@@ -2681,7 +2272,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
     }
 
     // scan / auto-scan status
-    if app.scan_running {
+    if app.scan_job.is_running() {
         left.push(Span::styled("  │  ", Style::default().fg(sep_color)));
         left.push(Span::styled(
             format!("scanning: {}", app.scan_progress),
@@ -2799,7 +2390,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
         },
         Tab::Hardening => {
-            if app.hardening_running {
+            if app.hardening.job.is_running() {
                 right.push(Span::styled("running…", Style::default().fg(warn_color)));
             } else {
                 right.extend(kb("↑↓", "select", key_color));
@@ -2807,12 +2398,13 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
         }
         Tab::Monitor => {
-            if app.monitor_running {
+            if app.monitor.job.is_running() {
                 right.push(Span::styled("running…", Style::default().fg(warn_color)));
             } else {
                 right.extend(kb("↑↓", "select", key_color));
                 right.extend(kb("Enter", "run module", key_color));
             }
+            right.extend(kb("PgUp/PgDn", "scroll", key_color));
         }
         Tab::Tools => {
             right.extend(kb("↑↓", "navigate", key_color));
@@ -2820,7 +2412,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             right.extend(kb("r", "run", key_color));
         }
         Tab::Backups => {
-            if app.backups_running {
+            if app.backups.job.is_running() {
                 right.push(Span::styled("running…", Style::default().fg(warn_color)));
             } else {
                 right.extend(kb("↑↓", "select", key_color));
@@ -2828,7 +2420,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
         }
         Tab::ServiceRestore => {
-            if app.restore_running {
+            if app.restore.job.is_running() {
                 right.push(Span::styled("restoring…", Style::default().fg(warn_color)));
             } else {
                 right.extend(kb("↑↓", "select", key_color));
@@ -2836,7 +2428,7 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
         }
         Tab::Router => {
-            if app.router_running {
+            if app.router.job.is_running() {
                 right.push(Span::styled("running…", Style::default().fg(warn_color)));
             } else {
                 right.extend(kb("↑↓", "select", key_color));
@@ -2863,950 +2455,6 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
             .alignment(ratatui::layout::Alignment::Right),
         cols[1],
     );
-}
-
-/// Render the Scan tab: module checklist on the left, findings list on the right.
-fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .split(area);
-
-    // Left: module checklist
-    let modules_focused = app.scan_focus == ScanFocus::Modules && !app.show_finding_detail;
-    let title = if app.scan_running {
-        format!(" Scan — {} ", app.scan_progress)
-    } else if app.auto_scan_enabled {
-        " Scan Modules [AUTO ●30s ◑5m] ".to_string()
-    } else {
-        " Scan Modules ".to_string()
-    };
-
-    let items: Vec<ListItem> = SCAN_MODULES
-        .iter()
-        .enumerate()
-        .map(|(i, (id, label, _, interval))| {
-            let checked = app.scan_selected[i];
-            let is_cursor = modules_focused && i == app.scan_cursor;
-            let checkbox = if checked { "[✓]" } else { "[ ]" };
-            let interval_tag = if app.auto_scan_enabled {
-                match interval {
-                    ScanInterval::Continuous => " ●",
-                    ScanInterval::Frequent => " ◑",
-                    ScanInterval::OnDemand => "",
-                }
-            } else {
-                ""
-            };
-            let running_tag = if app.auto_scan_running.contains(id) {
-                " ↻"
-            } else {
-                ""
-            };
-            let line_style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else if app.auto_scan_running.contains(id) {
-                Style::default().fg(Color::Cyan)
-            } else if checked {
-                Style::default()
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            ListItem::new(Line::from(Span::styled(
-                format!("{} {}{}{}", checkbox, label, interval_tag, running_tag),
-                line_style,
-            )))
-        })
-        .collect();
-
-    let modules_border = if modules_focused {
-        Style::default().fg(Color::Yellow)
-    } else if app.scan_running {
-        Style::default().fg(Color::LightYellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(modules_border),
-        ),
-        cols[0],
-    );
-
-    // Right: findings list (log-module diagnostic findings are suppressed)
-    let findings_focused = app.scan_focus == ScanFocus::Findings && !app.show_finding_detail;
-    let display_findings = app.display_findings();
-    let findings_title = format!(" Findings ({}) ", display_findings.len());
-    let findings_border = if findings_focused {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-    let findings_block = Block::default()
-        .title(findings_title)
-        .borders(Borders::ALL)
-        .border_style(findings_border);
-
-    if display_findings.is_empty() {
-        let msg = if app.scan_running {
-            "Scanning…"
-        } else {
-            "No findings — [Tab] to module list, [s] to start scan"
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .block(findings_block)
-                .style(Style::default().fg(Color::DarkGray)),
-            cols[1],
-        );
-    } else {
-        let inner = findings_block.inner(cols[1]);
-        f.render_widget(findings_block, cols[1]);
-
-        let visible = inner.height as usize;
-        // scroll so the cursor stays in view
-        let start = if app.findings_cursor >= visible {
-            app.findings_cursor + 1 - visible
-        } else {
-            0
-        };
-
-        let finding_items: Vec<ListItem> = display_findings
-            .into_iter()
-            .enumerate()
-            .skip(start)
-            .take(visible)
-            .map(|(i, finding)| {
-                let is_cursor = findings_focused && i == app.findings_cursor;
-                let resolved_mark = if finding.resolved { "✓ " } else { "" };
-                let base_style = if is_cursor {
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                let module_prefix =
-                    format!("{:<10}", crate::core::truncate_chars(finding.module, 10));
-                let line = Line::from(vec![
-                    Span::styled(
-                        format!("[{}]", finding.severity.label()),
-                        base_style
-                            .fg(finding.severity.color())
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" ", base_style),
-                    Span::styled(module_prefix, base_style.fg(Color::DarkGray)),
-                    Span::styled(" ", base_style),
-                    Span::styled(
-                        format!("{:<7}", finding.verdict.label()),
-                        base_style.fg(finding.verdict.color()),
-                    ),
-                    Span::styled(format!(" {}{}", resolved_mark, finding.summary), base_style),
-                ]);
-                ListItem::new(line)
-            })
-            .collect();
-
-        f.render_widget(List::new(finding_items), inner);
-    }
-
-    // Detail overlay — drawn on top of the full scan area
-    if app.show_finding_detail
-        && let Some(finding) = app.display_findings().get(app.findings_cursor).copied()
-    {
-        render_finding_detail(f, area, finding, app.action_feedback.as_deref());
-    }
-}
-
-/// Render a centred floating overlay with full details for the selected finding.
-fn render_finding_detail(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    finding: &Finding,
-    feedback: Option<&str>,
-) {
-    // Floating panel: 90% of the scan area, centred.
-    let w = (area.width * 9 / 10).max(40);
-    let h = (area.height * 9 / 10).max(10);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let popup = Rect::new(x, y, w, h);
-
-    f.render_widget(Clear, popup);
-
-    let title = format!(
-        " [{}] {} — {} ",
-        finding.severity.label(),
-        finding.verdict.label(),
-        finding.module
-    );
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(
-            Style::default()
-                .fg(finding.verdict.color())
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    // Build the content lines
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Summary
-    lines.push(Line::from(Span::styled(
-        finding.summary.clone(),
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(""));
-
-    // Timestamp
-    {
-        let label_width = 16usize;
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {:<width$}", "found", width = label_width),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                finding.timestamp.format("%H:%M:%S").to_string(),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-
-    // Path (if present) -- shown before detail so operators can copy it quickly
-    if let Some(path) = &finding.path {
-        let label_width = 16usize;
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {:<width$}", "path", width = label_width),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(path.display().to_string(), Style::default().fg(Color::Cyan)),
-        ]));
-        lines.push(Line::from(""));
-    }
-
-    // Detail (extended narrative written by the detecting module)
-    if !finding.detail.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "── Detail ───────────────────────────────────────────────",
-            Style::default().fg(Color::DarkGray),
-        )));
-        let wrap_width = inner.width.saturating_sub(4) as usize;
-        for chunk in wrap_text(&finding.detail, wrap_width) {
-            lines.push(Line::from(format!("  {}", chunk)));
-        }
-        lines.push(Line::from(""));
-    }
-
-    // Context rows
-    if !finding.context.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "── Context ──────────────────────────────────────────────",
-            Style::default().fg(Color::DarkGray),
-        )));
-        for (label, value) in &finding.context {
-            let label_width = 16usize;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<width$}", label, width = label_width),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::raw(value),
-            ]));
-        }
-        lines.push(Line::from(""));
-    }
-
-    // Recommendation
-    if !finding.recommendation.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "── Recommendation ───────────────────────────────────────",
-            Style::default().fg(Color::DarkGray),
-        )));
-        // word-wrap to panel width
-        let wrap_width = inner.width.saturating_sub(4) as usize;
-        for chunk in wrap_text(&finding.recommendation, wrap_width) {
-            lines.push(Line::from(format!("  {}", chunk)));
-        }
-        lines.push(Line::from(""));
-    }
-
-    // Actions
-    if !finding.actions.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "── Actions ──────────────────────────────────────────────",
-            Style::default().fg(Color::DarkGray),
-        )));
-        for action in &finding.actions {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "  [x] ",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(action.description()),
-            ]));
-        }
-        lines.push(Line::from(""));
-    }
-
-    // Feedback from last execution
-    if let Some(fb) = feedback {
-        let color = if fb.starts_with("Done") {
-            Color::Green
-        } else {
-            Color::Red
-        };
-        lines.push(Line::from(Span::styled(
-            fb.to_string(),
-            Style::default().fg(color),
-        )));
-        lines.push(Line::from(""));
-    }
-
-    // Footer
-    let resolved_str = if finding.resolved {
-        "✓ Resolved"
-    } else {
-        "○ Not resolved"
-    };
-    lines.push(Line::from(vec![
-        Span::styled(
-            resolved_str,
-            Style::default().fg(if finding.resolved {
-                Color::Green
-            } else {
-                Color::DarkGray
-            }),
-        ),
-        Span::raw("    "),
-        Span::styled("[Esc] back", Style::default().fg(Color::DarkGray)),
-        if !finding.actions.is_empty() {
-            Span::styled("  [x] execute", Style::default().fg(Color::Yellow))
-        } else {
-            Span::raw("")
-        },
-    ]));
-
-    f.render_widget(Paragraph::new(lines), inner);
-}
-
-/// Very simple word-wrapper: splits on spaces, respects `width`.
-fn wrap_text(s: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![s.to_string()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in s.split_whitespace() {
-        if current.is_empty() {
-            current.push_str(word);
-        } else if current.len() + 1 + word.len() <= width {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            lines.push(current.clone());
-            current = word.to_string();
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-/// Render the Logs tab: tiled panes each showing a live-tailed log file.
-fn render_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
-    let pane_count = app.log_dashboard.panes.len();
-    if pane_count == 0 {
-        let p = Paragraph::new("No log sources found for this box type.")
-            .block(Block::default().borders(Borders::ALL).title(" Logs "));
-        f.render_widget(p, area);
-        return;
-    }
-
-    let cols_per_row = if area.width > 180 {
-        3
-    } else if area.width > 120 {
-        2
-    } else {
-        1
-    };
-
-    let rows_needed = pane_count.div_ceil(cols_per_row);
-    let row_height = (area.height / rows_needed as u16).max(1);
-
-    let row_constraints: Vec<Constraint> = (0..rows_needed)
-        .map(|_| Constraint::Length(row_height))
-        .collect();
-
-    let row_areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(row_constraints)
-        .split(area);
-
-    let col_constraints: Vec<Constraint> = (0..cols_per_row)
-        .map(|_| Constraint::Ratio(1, cols_per_row as u32))
-        .collect();
-
-    let active_idx = app.log_dashboard.active;
-
-    for (row_idx, row_area) in row_areas.iter().enumerate() {
-        let col_areas = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints.clone())
-            .split(*row_area);
-
-        for col_idx in 0..cols_per_row {
-            let pane_idx = row_idx * cols_per_row + col_idx;
-            if pane_idx >= pane_count {
-                break;
-            }
-            let pane = &app.log_dashboard.panes[pane_idx];
-            let cell = col_areas[col_idx];
-
-            let is_active = pane_idx == active_idx;
-            let border_style = if is_active {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Blue)
-            };
-
-            let status = pane.active_path.as_deref().unwrap_or("(not found)");
-            let paused_tag = if pane.paused { " [PAUSED]" } else { "" };
-            let title = format!(" {} — {}{} ", pane.title, status, paused_tag);
-
-            let block = Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(border_style);
-
-            let inner = block.inner(cell);
-            f.render_widget(block, cell);
-
-            let visible_height = inner.height as usize;
-            let total = pane.lines.len();
-            let start = if total > visible_height {
-                let auto_bottom = total.saturating_sub(visible_height);
-                if pane.scroll == 0 || pane.scroll >= auto_bottom {
-                    auto_bottom
-                } else {
-                    pane.scroll
-                }
-            } else {
-                0
-            };
-
-            let lines: Vec<Line> = pane
-                .lines
-                .iter()
-                .skip(start)
-                .take(visible_height)
-                .map(|ll| Line::from(Span::styled(ll.text.clone(), ll.style)))
-                .collect();
-
-            f.render_widget(Paragraph::new(lines), inner);
-        }
-    }
-}
-
-/// Render the Hardening tab: step list on the left, output log on the right.
-fn render_hardening(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .split(area);
-
-    // Left pane: step list
-    let left_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(0)])
-        .split(cols[0]);
-
-    let root_notice = Paragraph::new(Line::from(vec![Span::styled(
-        "[!] Steps 1-2 require root",
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    f.render_widget(root_notice, left_rows[0]);
-
-    let items: Vec<ListItem> = HARDENING_STEPS
-        .iter()
-        .enumerate()
-        .map(|(i, (_, label))| {
-            let is_cursor = i == app.hardening_cursor;
-            let needs_root = i < 2;
-            let prefix = if is_cursor { "▶ " } else { "  " };
-            let root_tag = if needs_root { " [root]" } else { "" };
-            let running_tag = if app.hardening_running && is_cursor {
-                " ↻"
-            } else {
-                ""
-            };
-            let style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            ListItem::new(Line::from(Span::styled(
-                format!("{}{}{}{}", prefix, label, root_tag, running_tag),
-                style,
-            )))
-        })
-        .collect();
-
-    let list_title = if app.hardening_running {
-        " Hardening Steps — running… "
-    } else {
-        " Hardening Steps "
-    };
-    let list_border = if app.hardening_running {
-        Style::default().fg(Color::LightYellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
-        left_rows[1],
-    );
-
-    // Right pane: output log
-    let log_block = Block::default()
-        .title(" Output ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue));
-    let inner = log_block.inner(cols[1]);
-    f.render_widget(log_block, cols[1]);
-
-    if app.hardening_log.is_empty() {
-        f.render_widget(
-            Paragraph::new("Select a step and press [Enter] to run.")
-                .style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
-    } else {
-        let visible = inner.height as usize;
-        let total = app.hardening_log.len();
-        let start = total.saturating_sub(visible + app.hardening_log_scroll);
-        let lines: Vec<Line> = app
-            .hardening_log
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|s| {
-                let style = if s.starts_with("[CRIT") || s.starts_with("[HIGH") {
-                    Style::default().fg(Color::Red)
-                } else if s.starts_with("[MED") {
-                    Style::default().fg(Color::Yellow)
-                } else if s.starts_with("ERROR") {
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                } else if s.starts_with("Done") {
-                    Style::default().fg(Color::Green)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(s.clone(), style))
-            })
-            .collect();
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-/// Render the Monitor tab: module list on the left, output log on the right.
-fn render_monitor(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .split(area);
-
-    // Left: module list
-    let list_title = if app.monitor_running {
-        " Monitor — running… "
-    } else {
-        " Monitor Modules "
-    };
-    let list_border = if app.monitor_running {
-        Style::default().fg(Color::LightYellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-
-    let items: Vec<ListItem> = MONITOR_MODULES
-        .iter()
-        .enumerate()
-        .map(|(i, (_id, label))| {
-            let is_cursor = i == app.monitor_cursor;
-            let style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let prefix = if is_cursor { "▶ " } else { "  " };
-            ListItem::new(Line::from(Span::styled(
-                format!("{}{}", prefix, label),
-                style,
-            )))
-        })
-        .collect();
-
-    // Scroll to keep cursor in view
-    let left_inner = Block::default()
-        .title(list_title)
-        .borders(Borders::ALL)
-        .border_style(list_border)
-        .inner(cols[0]);
-
-    let visible_left = left_inner.height as usize;
-    let left_start = if app.monitor_cursor >= visible_left {
-        app.monitor_cursor + 1 - visible_left
-    } else {
-        0
-    };
-
-    let visible_items: Vec<ListItem> = items.into_iter().skip(left_start).collect();
-
-    f.render_widget(
-        List::new(visible_items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
-        cols[0],
-    );
-
-    // Right: output log
-    let log_border = Style::default().fg(Color::Blue);
-    let log_block = Block::default()
-        .title(" Output ")
-        .borders(Borders::ALL)
-        .border_style(log_border);
-
-    if app.monitor_log.is_empty() {
-        let msg = if app.monitor_running {
-            "Running…"
-        } else {
-            "Select a module and press [Enter] to run it"
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
-            cols[1],
-        );
-    } else {
-        let inner = log_block.inner(cols[1]);
-        f.render_widget(log_block, cols[1]);
-
-        let visible = inner.height as usize;
-        let total = app.monitor_log.len();
-        let start = if app.monitor_log_scroll > 0 {
-            total
-                .saturating_sub(visible)
-                .saturating_sub(app.monitor_log_scroll)
-        } else {
-            total.saturating_sub(visible)
-        };
-
-        let lines: Vec<Line> = app
-            .monitor_log
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|l| {
-                let lower = l.to_lowercase();
-                let style = if l.starts_with("[CRIT") || l.starts_with("[HIGH") {
-                    Style::default().fg(Color::Red)
-                } else if l.starts_with("[MED") {
-                    Style::default().fg(Color::Yellow)
-                } else if lower.contains("error") || lower.contains("fail") {
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                } else if lower.contains("warn") {
-                    Style::default().fg(Color::Yellow)
-                } else if l.starts_with("[✓]")
-                    || lower.contains("done")
-                    || lower.contains("complete")
-                    || lower.contains("success")
-                {
-                    Style::default().fg(Color::Green)
-                } else if l.starts_with("[+]") {
-                    Style::default().fg(Color::Cyan)
-                } else if l.starts_with("[!]") {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(l.clone(), style))
-            })
-            .collect();
-
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-/// Render the Backups tab: backup options on the left, output log on the right.
-fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .split(area);
-
-    // Left: backup step list
-    let list_title = if app.backups_running {
-        " Backups — running… "
-    } else {
-        " Backup Operations "
-    };
-    let list_border = if app.backups_running {
-        Style::default().fg(Color::LightYellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-
-    let items: Vec<ListItem> = BACKUP_STEPS
-        .iter()
-        .enumerate()
-        .map(|(i, (_id, label))| {
-            let is_cursor = i == app.backups_cursor;
-            let running_tag = if app.backups_running && is_cursor {
-                " ↻"
-            } else {
-                ""
-            };
-            let style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let prefix = if is_cursor { "▶ " } else { "  " };
-            ListItem::new(Line::from(Span::styled(
-                format!("{}{}{}", prefix, label, running_tag),
-                style,
-            )))
-        })
-        .collect();
-
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
-        cols[0],
-    );
-
-    // Right: output log
-    let log_block = Block::default()
-        .title(" Output ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue));
-
-    if app.backups_log.is_empty() {
-        let msg = if app.backups_running {
-            "Running…"
-        } else {
-            "Select a backup operation and press [Enter] to run"
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
-            cols[1],
-        );
-    } else {
-        let inner = log_block.inner(cols[1]);
-        f.render_widget(log_block, cols[1]);
-
-        let visible = inner.height as usize;
-        let total = app.backups_log.len();
-        let start = total.saturating_sub(visible + app.backups_log_scroll);
-
-        let lines: Vec<Line> = app
-            .backups_log
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|s| {
-                let style = if s.starts_with('✓') {
-                    Style::default().fg(Color::Green)
-                } else if s.starts_with('✗') || s.starts_with("Error") {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(s.clone(), style))
-            })
-            .collect();
-
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-/// Render the Service Restore tab: service list on the left, output log on the right.
-fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
-        .split(area);
-
-    // Left: service list
-    let list_title = if app.restore_running {
-        " Service Restore — running… "
-    } else {
-        " Service Restore "
-    };
-    let list_border = if app.restore_running {
-        Style::default().fg(Color::LightYellow)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-
-    let items: Vec<ListItem> = RESTORE_SERVICES
-        .iter()
-        .enumerate()
-        .map(|(i, (_id, label))| {
-            let is_cursor = i == app.restore_cursor;
-            let running_tag = if app.restore_running && is_cursor {
-                " ↻"
-            } else {
-                ""
-            };
-            let style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let prefix = if is_cursor { "▶ " } else { "  " };
-            ListItem::new(Line::from(Span::styled(
-                format!("{}{}{}", prefix, label, running_tag),
-                style,
-            )))
-        })
-        .collect();
-
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title)
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
-        cols[0],
-    );
-
-    // Right: output log
-    let log_block = Block::default()
-        .title(" Output ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue));
-
-    if app.restore_log.is_empty() {
-        let msg = if app.restore_running {
-            "Restoring…"
-        } else {
-            "Select a service and press [Enter] to restore it"
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
-            cols[1],
-        );
-    } else {
-        let inner = log_block.inner(cols[1]);
-        f.render_widget(log_block, cols[1]);
-
-        let visible = inner.height as usize;
-        let total = app.restore_log.len();
-        let start = total.saturating_sub(visible + app.restore_log_scroll);
-
-        let lines: Vec<Line> = app
-            .restore_log
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|s| {
-                let style = if s.starts_with('✓') {
-                    Style::default().fg(Color::Green)
-                } else if s.starts_with('✗') || s.starts_with("Error") {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(s.clone(), style))
-            })
-            .collect();
-
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-/// Render the "Add Authorized User" text-input modal overlay.
-fn render_user_input_modal(f: &mut ratatui::Frame, area: Rect, buf: &str) {
-    let w = 44u16.min(area.width.saturating_sub(4));
-    let h = 5u16;
-    let x = (area.width.saturating_sub(w)) / 2;
-    let y = (area.height.saturating_sub(h)) / 2;
-    let popup = Rect::new(x, y, w, h);
-
-    f.render_widget(Clear, popup);
-
-    let block = Block::default()
-        .title(" Add Authorized User ")
-        .borders(Borders::ALL)
-        .border_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
-
-    let lines = vec![
-        Line::from(Span::styled(
-            "Username:",
-            Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(
-            format!("> {}_", buf),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "[Enter] confirm  [Esc] cancel",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Run an interactive selection loop to pick the competition box type.
@@ -3922,371 +2570,58 @@ fn draw_box_select(
     f.render_widget(help, inner_rows[4]);
 }
 
-/// Render the credential input dialog for web-app restores.
-fn render_restore_cred_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RestoreCredDialog) {
-    use crate::wizards::modal_popup;
-
-    let title = match dlg.service {
-        RestoreCredService::Splunk => " Splunk Admin Credentials ",
-        RestoreCredService::OpenCart => " OpenCart Credentials ",
-        RestoreCredService::PrestaShop => " PrestaShop Credentials ",
-    };
-    let inner = modal_popup(f, area, 60, 80, title);
-
-    let n = dlg.field_count();
-    let mut constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Length(3)).collect();
-    constraints.push(Constraint::Min(0));
-    constraints.push(Constraint::Length(2));
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(inner);
-
-    let focused_idx = dlg.focused as usize;
-    for i in 0..n {
-        let is_focused = i == focused_idx;
-        let label = dlg.field_label(i);
-        let value = &dlg.fields[i];
-        // Mask password fields (indices with "Password" in the label).
-        let display = if label.to_lowercase().contains("password") {
-            "*".repeat(value.len())
-        } else {
-            value.clone()
-        };
-        let border_style = if is_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let text = if is_focused {
-            format!("{}_", display)
-        } else {
-            display
-        };
-        f.render_widget(
-            Paragraph::new(text).block(
-                Block::default()
-                    .title(format!(" {} ", label))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            ),
-            rows[i],
-        );
-    }
-
-    let hint = if focused_idx == n - 1 {
-        "[Tab/↓] prev field   [Enter] start restore   [Esc] cancel"
-    } else {
-        "[Tab/↓] next field   [↑] prev field   [Enter] advance   [Esc] cancel"
-    };
-    f.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-        rows[n + 1],
-    );
-}
-
-/// Render the configuration input dialog for router Phase 1 / Phase 2 operations.
-fn render_router_config_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RouterConfigDialog) {
-    use crate::wizards::modal_popup;
-
-    let title = match dlg.step {
-        RouterDialogStep::Harden => " Phase 1: Router Hardening Configuration ",
-        RouterDialogStep::ConsoleLockdown => " Phase 2: Console Lockdown (Nuke SSH) ",
-    };
-    let inner = modal_popup(f, area, 65, 75, title);
-
-    let n = dlg.field_count();
-    let mut constraints: Vec<Constraint> = (0..n).map(|_| Constraint::Length(3)).collect();
-    constraints.push(Constraint::Min(0));
-    constraints.push(Constraint::Length(2));
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(inner);
-
-    for i in 0..n {
-        let is_focused = i == dlg.focused;
-        let label = dlg.field_label(i);
-        let value = &dlg.fields[i];
-        let display = if label.to_lowercase().contains("password") {
-            "*".repeat(value.len())
-        } else {
-            value.clone()
-        };
-        let border_style = if is_focused {
-            Style::default().fg(Color::Yellow)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let text = if is_focused {
-            format!("{}_", display)
-        } else {
-            display
-        };
-        f.render_widget(
-            Paragraph::new(text).block(
-                Block::default()
-                    .title(format!(" {} ", label))
-                    .borders(Borders::ALL)
-                    .border_style(border_style),
-            ),
-            rows[i],
-        );
-    }
-
-    let hint = if dlg.focused == n - 1 {
-        "[Tab/↓] prev field   [Enter] apply & run   [Esc] cancel"
-    } else {
-        "[Tab/↓] next field   [↑] prev field   [Enter] advance   [Esc] cancel"
-    };
-    f.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-        rows[n + 1],
-    );
-}
-
-/// Render the commit-confirm pending modal dialog.
-fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &RouterPendingConfirm) {
-    use crate::wizards::modal_popup;
-
-    let remaining_secs = pending
-        .deadline
-        .saturating_duration_since(Instant::now())
-        .as_secs();
-    let countdown = crate::router::format_countdown(remaining_secs);
-
-    let title = format!(" VyOS Confirmation Required [Rollback in {}] ", countdown);
-    let inner = modal_popup(f, area, 65, 55, &title);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // Warning banner
-            Constraint::Length(5), // Verification instructions
-            Constraint::Length(3), // Countdown box
-            Constraint::Min(1),    // Spacing
-            Constraint::Length(2), // Action keys hint
-        ])
-        .split(inner);
-
-    let warning_lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "⚠ WARNING: ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Phase 1 changes are applied, but "),
-            Span::styled(
-                "NOT permanent!",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from("VyOS will automatically roll back to previous settings unless confirmed."),
-    ];
-    f.render_widget(Paragraph::new(warning_lines), chunks[0]);
-
-    let instructions = vec![
-        Line::from(Span::styled(
-            "Verification steps:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  1. Open a separate terminal window now."),
-        Line::from("  2. Verify you can SSH into the router with the NEW password:"),
-        Line::from(Span::styled(
-            "     ssh vyos@172.17.0.1",
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from("  3. Only confirm if login succeeds and access is verified!"),
-    ];
-    f.render_widget(Paragraph::new(instructions), chunks[1]);
-
-    let timer_color = if remaining_secs < 60 {
-        Color::Red
-    } else {
-        Color::Yellow
-    };
-    let timer_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(timer_color))
-        .title(" Rollback Timer ");
-    let timer_text = vec![Line::from(vec![
-        Span::raw(" Time Remaining: "),
-        Span::styled(
-            format!("{} (mm:ss)", countdown),
-            Style::default()
-                .fg(timer_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])];
-    f.render_widget(Paragraph::new(timer_text).block(timer_block), chunks[2]);
-
-    let hint = Line::from(vec![
-        Span::styled(
-            "[y] ",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("keep changes (confirm + save)   "),
-        Span::styled(
-            "[Esc] ",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("hide dialog"),
-    ]);
-    f.render_widget(Paragraph::new(hint), chunks[4]);
-}
-
-/// Render the Router tab: operations list on the left, output log on the right.
-fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(area);
-
-    let (list_title, list_border) = if app.router_running {
-        (
-            " VyOS Operations — running… ".to_string(),
-            Style::default().fg(Color::Yellow),
-        )
-    } else if let Some(ref pending) = app.router_pending_confirm {
-        let remaining = pending
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs();
-        let countdown = crate::router::format_countdown(remaining);
-        (
-            format!(" VyOS Operations [⚠ PENDING: {} — press 'c'] ", countdown),
-            Style::default().fg(Color::Yellow),
-        )
-    } else {
-        (
-            " VyOS Operations ".to_string(),
-            Style::default().fg(Color::Cyan),
-        )
-    };
-
-    let items: Vec<ListItem> = crate::router::ROUTER_STEPS
-        .iter()
-        .enumerate()
-        .map(|(i, step)| {
-            let is_cursor = i == app.router_cursor;
-            let running_tag = if app.router_running && is_cursor {
-                " ↻"
-            } else {
-                ""
-            };
-            let blocked_tag = if app.router_pending_confirm.is_some()
-                && (step.id == "harden" || step.id == "console_lockdown")
-            {
-                " [BLOCKED - pending confirmation]"
-            } else {
-                ""
-            };
-            let style = if is_cursor {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let prefix = if is_cursor { "▶ " } else { "  " };
-            ListItem::new(vec![
-                Line::from(Span::styled(
-                    format!("{}{}{}", prefix, step.label, running_tag),
-                    style,
-                )),
-                Line::from(Span::styled(
-                    format!("    {}{}", step.description, blocked_tag),
-                    if blocked_tag.is_empty() {
-                        Style::default().fg(Color::DarkGray)
-                    } else {
-                        Style::default().fg(Color::Yellow)
-                    },
-                )),
-            ])
-        })
-        .collect();
-
-    f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(list_title.as_str())
-                .borders(Borders::ALL)
-                .border_style(list_border),
-        ),
-        cols[0],
-    );
-
-    // Right: output log
-    let log_title = if app.router_log_scroll > 0 {
-        format!(
-            " Output [Scrolled +{}] (PgUp/PgDn / [/]: scroll, End: bottom) ",
-            app.router_log_scroll
-        )
-    } else {
-        " Output [PgUp/PgDn / [/]: scroll] ".to_string()
-    };
-    let log_block = Block::default()
-        .title(log_title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-
-    if app.router_log.is_empty() {
-        let msg = if app.router_running {
-            "Running…"
-        } else {
-            "Select a VyOS operation and press [Enter] to run"
-        };
-        f.render_widget(
-            Paragraph::new(msg)
-                .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
-            cols[1],
-        );
-    } else {
-        let inner = log_block.inner(cols[1]);
-        f.render_widget(log_block, cols[1]);
-
-        let visible = inner.height as usize;
-        let total = app.router_log.len();
-        let start = total.saturating_sub(visible + app.router_log_scroll);
-
-        let lines: Vec<Line> = app
-            .router_log
-            .iter()
-            .skip(start)
-            .take(visible)
-            .map(|s| {
-                let style = if s.starts_with('✓') || s.contains("[ OK ]") {
-                    Style::default().fg(Color::Green)
-                } else if s.starts_with('✗') || s.contains("[ERR ]") || s.contains("ERROR") {
-                    Style::default().fg(Color::Red)
-                } else if s.starts_with('→') || s.contains("[INFO]") {
-                    Style::default().fg(Color::Cyan)
-                } else if s.contains("[WARN]") || s.contains("[!]") {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(s.clone(), style))
-            })
-            .collect();
-
-        f.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::BoxType;
+
+    /// Every tab, popup and dialog must draw on small terminals without
+    /// panicking: ratatui panics on any write outside the frame buffer.
+    #[test]
+    fn every_view_renders_on_small_terminals() {
+        use ratatui::backend::TestBackend;
+        for box_type in [BoxType::General, BoxType::Web, BoxType::Router] {
+            let (tx, rx) = mpsc::channel();
+            let mut app = App::new(box_type, LogDash::build(box_type, None), tx, rx, None);
+            app.add_finding(Finding::new(Severity::High, "cron", "summary", "detail"));
+            app.action_feedback = Some("Failed: something".into());
+            for (w, h) in [(80, 24), (36, 12), (20, 6), (1, 1)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                let mut draw = |app: &mut App| {
+                    term.draw(|f| render(f, app)).unwrap();
+                };
+                for &tab in app.tabs() {
+                    app.tab = tab;
+                    app.show_finding_detail = false;
+                    draw(&mut app);
+                    if tab == Tab::Scan {
+                        app.show_finding_detail = true;
+                        draw(&mut app);
+                        app.show_finding_detail = false;
+                    }
+                }
+                app.user_input_active = true;
+                draw(&mut app);
+                app.user_input_active = false;
+                for svc in [RestoreCredService::OpenCart, RestoreCredService::PrestaShop] {
+                    app.restore_cred_dialog = Some(RestoreCredDialog::new(svc));
+                    draw(&mut app);
+                }
+                app.restore_cred_dialog = None;
+                for step in [RouterDialogStep::Harden, RouterDialogStep::ConsoleLockdown] {
+                    app.router_config_dialog = Some(RouterConfigDialog::new(step));
+                    draw(&mut app);
+                }
+                app.router_config_dialog = None;
+                app.router_pending_confirm = Some(RouterPendingConfirm {
+                    deadline: Instant::now() + Duration::from_secs(300),
+                    modal_open: true,
+                });
+                draw(&mut app);
+                app.router_pending_confirm = None;
+            }
+        }
+    }
 
     #[test]
     fn non_router_tabs_exclude_router_and_include_service_restore() {
@@ -4369,6 +2704,53 @@ mod tests {
 #[cfg(test)]
 mod auto_scan_tests {
     use super::*;
+
+    #[test]
+    fn repeated_findings_merge_and_log_lines_stay_out() {
+        let mut findings = Vec::new();
+        let mut index = HashMap::new();
+        let mut log = std::collections::VecDeque::new();
+        let f = || Finding::new(Severity::High, "cron", "bad job", "");
+        merge_finding(&mut findings, &mut index, &mut log, f());
+        findings[0].resolved = true;
+        // Five minutes later the auto-scan reports it again.
+        merge_finding(&mut findings, &mut index, &mut log, f());
+        merge_finding(
+            &mut findings,
+            &mut index,
+            &mut log,
+            Finding::new(Severity::Info, "log", "[+] Running", ""),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].seen, 2);
+        assert!(
+            !findings[0].resolved,
+            "a finding that came back is reopened"
+        );
+        assert_eq!(log.len(), 1);
+    }
+
+    #[test]
+    fn watchdog_resets_after_recovery_and_respects_cooldown() {
+        let long = Some(Duration::from_secs(600));
+        assert_eq!(watchdog_decision(false, 0, None), WatchdogDecision::Restart);
+        assert_eq!(
+            watchdog_decision(false, 1, Some(Duration::from_secs(5))),
+            WatchdogDecision::Wait
+        );
+        assert_eq!(watchdog_decision(false, 2, long), WatchdogDecision::Restart);
+        assert_eq!(watchdog_decision(false, 3, long), WatchdogDecision::GiveUp);
+        assert_eq!(watchdog_decision(false, 4, long), WatchdogDecision::Wait);
+        assert_eq!(watchdog_decision(true, 4, long), WatchdogDecision::Reset);
+    }
+
+    #[test]
+    fn remediating_modules_start_unticked() {
+        let sel = default_scan_selection();
+        for (i, (id, ..)) in SCAN_MODULES.iter().enumerate() {
+            assert_eq!(sel[i], !REMEDIATING_MODULES.contains(id), "{id}");
+        }
+    }
 
     #[test]
     fn remediating_modules_are_never_auto_scanned() {

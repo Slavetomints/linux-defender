@@ -55,11 +55,14 @@ impl UserAccount {
     /// assert!(alice.can_log_in());
     /// assert!(!daemon.can_log_in());
     /// ```
+    ///
+    /// An empty shell field means `/bin/sh` to login(1) and sshd, so such an
+    /// account *can* log in and its dotfiles are checked.
     pub fn can_log_in(&self) -> bool {
-        !self.shell.is_empty()
-            && !self.shell.ends_with("/nologin")
-            && !self.shell.ends_with("/false")
-            && !self.shell.ends_with("/sync")
+        self.shell != "/dev/null"
+            && !["/nologin", "/false", "/sync", "/halt", "/shutdown"]
+                .iter()
+                .any(|s| self.shell.ends_with(s))
     }
 }
 
@@ -117,6 +120,160 @@ pub fn prompt_yes(question: &str) -> Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
+/// Read one line from the controlling terminal with echo off, for secrets.
+///
+/// Uses `/dev/tty` rather than stdin so nothing redirected can supply or
+/// capture the answer. Returns `None` when there is no terminal or on EOF.
+///
+/// The terminal is put in non-canonical mode with echo and signal keys off,
+/// and the line is edited here (see [`HiddenLine`]). With signal keys on, a
+/// Ctrl-C would kill the process before echo came back, leaving the shell
+/// blind. Instead ^C restores the terminal first and then raises `SIGINT`,
+/// so the process ends exactly as it would have.
+///
+/// An entry with an arrow, Tab or other control key in it is refused and
+/// asked for again (see [`HiddenLine::ControlKeys`]): those bytes would
+/// otherwise become part of a password nobody can type at a login prompt.
+pub fn prompt_hidden(prompt: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let fd = tty.as_raw_fd();
+    // SAFETY: termios is plain data; tcgetattr fills it or fails.
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let have = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
+    if have {
+        let mut quiet = old;
+        quiet.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        quiet.c_cc[libc::VMIN] = 1;
+        quiet.c_cc[libc::VTIME] = 0;
+        // SAFETY: fd is the open tty; quiet is a valid termios copy.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
+    }
+    let outcome = loop {
+        let _ = write!(tty, "{prompt}");
+        let _ = tty.flush();
+        // Unbuffered on purpose: a buffer would swallow keys typed after
+        // Enter, which belong to whatever reads the terminal next.
+        #[allow(clippy::unbuffered_bytes)]
+        let bytes = (&tty).bytes().map_while(|b| b.ok());
+        match read_hidden_line(bytes, old.c_cc[libc::VERASE]) {
+            HiddenLine::ControlKeys => {
+                let _ = writeln!(
+                    tty,
+                    "\n[!] Arrow, Tab or other control keys are not allowed here. Try again."
+                );
+            }
+            other => break other,
+        }
+    };
+    if have {
+        // SAFETY: restores the attributes read above on the same fd.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
+    }
+    let _ = writeln!(tty);
+    match outcome {
+        HiddenLine::Line(line) => Some(line),
+        HiddenLine::Eof | HiddenLine::ControlKeys => None,
+        HiddenLine::Interrupt => {
+            // SAFETY: raise(3) delivers SIGINT to this process, which then
+            // behaves as if ^C had reached it with the terminal intact.
+            unsafe { libc::raise(libc::SIGINT) };
+            None
+        }
+    }
+}
+
+/// How reading a hidden line ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HiddenLine {
+    /// Enter was pressed; the line without its terminator.
+    Line(String),
+    /// ^C was pressed.
+    Interrupt,
+    /// ^D on an empty line, or the terminal closed.
+    Eof,
+    /// Enter was pressed, but a control key or escape sequence (an arrow
+    /// key's `ESC [ A`, Tab, ^Z, ...) was typed on the way. The bytes were not
+    /// kept, so the line is not what the operator thinks they typed: it is
+    /// refused rather than returned.
+    ControlKeys,
+}
+
+/// Edit one line from raw terminal bytes: Enter ends it, `erase` (the
+/// terminal's VERASE, usually DEL) and ^H delete the last character, ^U
+/// clears the line, ^C interrupts and ^D on an empty line is end of input.
+///
+/// Any other byte below 0x20, and every escape sequence (CSI `ESC [ ... final`,
+/// SS3 `ESC O x`, or `ESC x` from Alt), is swallowed whole and makes the
+/// result [`HiddenLine::ControlKeys`].
+pub fn read_hidden_line(bytes: impl IntoIterator<Item = u8>, erase: u8) -> HiddenLine {
+    /// Where the reader is inside an escape sequence.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Esc {
+        /// Not in one.
+        None,
+        /// Just read ESC.
+        Start,
+        /// In `ESC [`: parameters until a final byte 0x40..=0x7e.
+        Csi,
+        /// In `ESC O`: exactly one more byte.
+        Ss3,
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut esc = Esc::None;
+    let mut garbled = false;
+    for b in bytes {
+        match esc {
+            Esc::Start => {
+                esc = match b {
+                    b'[' => Esc::Csi,
+                    b'O' => Esc::Ss3,
+                    _ => Esc::None,
+                };
+                continue;
+            }
+            Esc::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    esc = Esc::None;
+                }
+                continue;
+            }
+            Esc::Ss3 => {
+                esc = Esc::None;
+                continue;
+            }
+            Esc::None => {}
+        }
+        match b {
+            b'\r' | b'\n' if garbled => return HiddenLine::ControlKeys,
+            b'\r' | b'\n' => return HiddenLine::Line(String::from_utf8_lossy(&buf).into_owned()),
+            0x03 => return HiddenLine::Interrupt,
+            0x04 if buf.is_empty() && !garbled => return HiddenLine::Eof,
+            0x15 => buf.clear(),
+            b if b == erase || b == 0x08 || b == 0x7f => {
+                // Drop UTF-8 continuation bytes, then the lead byte, so a
+                // multibyte character goes in one keypress.
+                while buf.pop().is_some_and(|c| c & 0xC0 == 0x80) {}
+            }
+            0x1b => {
+                esc = Esc::Start;
+                garbled = true;
+            }
+            // Tab, ^Z, ^\, mid-line ^D and the rest of C0: never typed into
+            // a password.
+            0x00..=0x1f => garbled = true,
+            b => buf.push(b),
+        }
+    }
+    HiddenLine::Eof
+}
+
 /// Ask the operator for a free-form string value.
 pub fn prompt_string(question: &str) -> Result<String> {
     print!("{}\n> ", question);
@@ -155,7 +312,7 @@ pub fn prompt_string_default(question: &str, default: &str) -> Result<String> {
 /// ```
 /// use linux_defender::core::truncate_chars;
 ///
-/// assert_eq!(truncate_chars("hello", 3), "hel");
+/// assert_eq!(truncate_chars("hello", 4), "hell");
 /// assert_eq!(truncate_chars("héllo", 2), "hé");
 /// assert_eq!(truncate_chars("short", 80), "short");
 /// ```
@@ -164,6 +321,50 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
         Some((idx, _)) => &s[..idx],
         None => s,
     }
+}
+
+/// True when the program name `name` is one of `patterns`, or a variant of
+/// one: a version (`python3`, `php8.2`, `php8.2-fpm`, `foo-2`) or any suffix
+/// after a `.` (`python3.11`, `nc.openbsd`, `nc.traditional`,
+/// `sh.distrib`). Debian runs netcat as `nc.openbsd` through the
+/// alternatives symlink, so `/proc/<pid>/exe` never says `nc`.
+///
+/// A word after `-` or `_` is a different program (`make-ssl-cert` is not
+/// `make`), so hyphenated variants that matter are listed as patterns of
+/// their own (`php-fpm`, `php-cgi`, `httpd-prefork`). So is anything glued
+/// on: a bare prefix test let `sh` match `sha256sum`, `shuf` and
+/// `shutdown`, `go` match `gocryptfs`, and `ssh` match `sshd`.
+///
+/// # Examples
+///
+/// ```
+/// use linux_defender::core::program_name_matches;
+///
+/// assert!(program_name_matches("python3.11", &["python3"]));
+/// assert!(program_name_matches("php8.2-fpm", &["php"]));
+/// assert!(program_name_matches("/usr/bin/nc.openbsd", &["nc"]));
+/// assert!(program_name_matches("php-fpm8.2", &["php-fpm"]));
+/// assert!(!program_name_matches("make-ssl-cert", &["make"]));
+/// assert!(!program_name_matches("sha256sum", &["sh"]));
+/// assert!(!program_name_matches("gocryptfs", &["go"]));
+/// assert!(!program_name_matches("sshd", &["ssh"]));
+/// ```
+pub fn program_name_matches(name: &str, patterns: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = base.trim_end_matches(" (deleted)");
+    let is_digit = |c: char| c.is_ascii_digit();
+    patterns.iter().any(|p| {
+        let Some(rest) = base.strip_prefix(&p.to_ascii_lowercase()) else {
+            return false;
+        };
+        rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with(is_digit)
+            || rest
+                .strip_prefix(['-', '_'])
+                .is_some_and(|r| r.starts_with(is_digit))
+    })
 }
 
 /// Strip ANSI/VT100 escape sequences so raw output renders cleanly in ratatui.
@@ -183,8 +384,16 @@ pub fn strip_ansi(s: &str) -> String {
                 }
                 Some(&']') => {
                     chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2 == '\x07' || c2 == '\x1b' {
+                    // OSC ends with BEL or ST (`ESC \\`); consume the `\\` of
+                    // ST too, or it leaks into the output.
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\x07' {
+                            break;
+                        }
+                        if c2 == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
                             break;
                         }
                     }
@@ -203,6 +412,57 @@ pub fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hidden(input: &[u8]) -> HiddenLine {
+        read_hidden_line(input.iter().copied(), 0x7f)
+    }
+
+    #[test]
+    fn hidden_line_ends_at_enter() {
+        assert_eq!(hidden(b"hunter2\r"), HiddenLine::Line("hunter2".into()));
+        assert_eq!(hidden(b"a b\n"), HiddenLine::Line("a b".into()));
+    }
+
+    #[test]
+    fn hidden_line_edits_like_a_terminal() {
+        assert_eq!(hidden(b"abx\x7fc\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"abx\x08c\r"), HiddenLine::Line("abc".into()));
+        assert_eq!(hidden(b"junk\x15ok\r"), HiddenLine::Line("ok".into()));
+        // "é" is two bytes; one erase removes both.
+        assert_eq!(hidden("aé\x7f\r".as_bytes()), HiddenLine::Line("a".into()));
+        assert_eq!(hidden(b"\x7f\x7fx\r"), HiddenLine::Line("x".into()));
+    }
+
+    #[test]
+    fn hidden_line_interrupt_and_eof() {
+        assert_eq!(hidden(b"pass\x03word\r"), HiddenLine::Interrupt);
+        assert_eq!(hidden(b"\x04"), HiddenLine::Eof);
+        assert_eq!(hidden(b"ab\x04c\r"), HiddenLine::ControlKeys);
+        assert_eq!(hidden(b"no newline"), HiddenLine::Eof);
+    }
+
+    #[test]
+    fn hidden_line_refuses_arrows_and_control_keys() {
+        // An arrow key tapped mid-password: ESC [ A must not end up in it.
+        assert_eq!(hidden(b"pa\x1b[Ass\r"), HiddenLine::ControlKeys);
+        assert_eq!(
+            hidden(b"pa\x1bOAss\r"),
+            HiddenLine::ControlKeys,
+            "SS3 arrow"
+        );
+        assert_eq!(
+            hidden(b"pa\x1b[1;5Css\r"),
+            HiddenLine::ControlKeys,
+            "Ctrl-Right"
+        );
+        assert_eq!(hidden(b"\x1bxpass\r"), HiddenLine::ControlKeys, "Alt-x");
+        for key in [b'\t', 0x1a, 0x1c, 0x00] {
+            assert_eq!(hidden(&[b'a', key, b'b', b'\r']), HiddenLine::ControlKeys);
+        }
+        // ^C still interrupts, and erasing a typed key does not flag anything.
+        assert_eq!(hidden(b"a\x1b[A\x03"), HiddenLine::Interrupt);
+        assert_eq!(hidden(b"ab\x7f\r"), HiddenLine::Line("a".into()));
+    }
 
     const SAMPLE: &str = "\
 root:x:0:0:root:/root:/bin/bash
@@ -223,6 +483,13 @@ weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
         // Replacement characters from a lossy decode of binary garbage.
         let lossy = String::from_utf8_lossy(&[0xff; 100]).into_owned();
         assert_eq!(truncate_chars(&lossy, 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn osc_with_string_terminator_is_fully_stripped() {
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\\done"), "done");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
     }
 
     #[test]

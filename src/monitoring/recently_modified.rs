@@ -49,7 +49,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
             Finding::new(
                 hit.severity,
                 "recently_modified",
-                format!("System binary modified recently: {}", hit.path.display()),
+                format!(
+                    "System binary changed recently (mtime/ctime): {}",
+                    hit.path.display()
+                ),
                 format!("path: {}\nmtime: {}", hit.path.display(), age),
             )
             .with_path(hit.path.clone())
@@ -85,10 +88,14 @@ fn scan_dirs(cutoff: SystemTime) -> Vec<ModifiedBinary> {
         (HIGH_BIN_DIRS, Severity::High),
     ];
 
+    // On merged-/usr systems /bin -> /usr/bin; walk each real dir once.
+    let mut seen = std::collections::HashSet::new();
     for (dirs, severity) in dir_sets {
         for dir in *dirs {
             let path = Path::new(dir);
-            if !path.is_dir() {
+            if !path.is_dir()
+                || !seen.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+            {
                 continue;
             }
 
@@ -99,7 +106,14 @@ fn scan_dirs(cutoff: SystemTime) -> Vec<ModifiedBinary> {
                 .filter(|e| e.path().is_file())
             {
                 let Ok(meta) = entry.metadata() else { continue };
-                let Ok(mtime) = meta.modified() else { continue };
+                // `touch -r /bin/ls /bin/evil` resets mtime but not ctime,
+                // which userspace cannot set: use whichever is newer.
+                use std::os::unix::fs::MetadataExt;
+                let ctime = std::time::UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(meta.ctime()).unwrap_or(0));
+                let Ok(mtime) = meta.modified().map(|m| m.max(ctime)) else {
+                    continue;
+                };
 
                 if mtime > cutoff {
                     hits.push(ModifiedBinary {

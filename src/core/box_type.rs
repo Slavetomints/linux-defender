@@ -175,6 +175,13 @@ const SCORED_UNITS: &[&str] = &[
     "systemd-resolved",
 ];
 
+/// The bare unit names (lowercase, no `.service`) of the scored-unit list. Used to
+/// spot scored software by package name, so the list of scored services lives
+/// in one place.
+pub fn scored_unit_names() -> &'static [&'static str] {
+    SCORED_UNITS
+}
+
 /// True when `unit` (e.g. `Splunkd.service`, `php8.1-fpm`, `postfix@-.service`)
 /// backs a scored service and must never be auto-remediated.
 pub fn is_scored_unit(unit: &str) -> bool {

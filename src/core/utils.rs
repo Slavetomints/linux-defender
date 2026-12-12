@@ -155,7 +155,7 @@ pub fn prompt_string_default(question: &str, default: &str) -> Result<String> {
 /// ```
 /// use linux_defender::core::truncate_chars;
 ///
-/// assert_eq!(truncate_chars("hello", 3), "hel");
+/// assert_eq!(truncate_chars("hello", 2), "he");
 /// assert_eq!(truncate_chars("héllo", 2), "hé");
 /// assert_eq!(truncate_chars("short", 80), "short");
 /// ```
@@ -198,6 +198,16 @@ pub fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Strip any text preceding carriage returns (\r) to prevent overstrike corruption in TUI.
+pub fn sanitize_cr(s: &str) -> &str {
+    let trimmed = s.trim_end_matches('\r');
+    if let Some(pos) = trimmed.rfind('\r') {
+        &trimmed[pos + 1..]
+    } else {
+        trimmed
+    }
 }
 
 #[cfg(test)]
@@ -276,5 +286,16 @@ weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
 
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].name, "root");
+    }
+
+    #[test]
+    fn test_sanitize_cr() {
+        assert_eq!(sanitize_cr("plain line"), "plain line");
+        assert_eq!(sanitize_cr("overwritten\rnew line"), "new line");
+        assert_eq!(sanitize_cr("foo\rbar\rbaz"), "baz");
+        assert_eq!(
+            sanitize_cr("line with trailing cr\r"),
+            "line with trailing cr"
+        );
     }
 }

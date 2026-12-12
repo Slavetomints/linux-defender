@@ -15,12 +15,13 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use chrono::Local;
 
 use crate::core::{
-    BoxType, DefenderContext, Finding, Severity, detect_box_type, execute_action, strip_ansi,
+    BoxType, DefenderContext, Finding, ScanInterval, Severity, detect_box_type, execute_action,
+    strip_ansi,
 };
 use crate::score_check::{ServiceHistory, build_histories, poll_all};
 use crate::tui::logs::dashboard::LogDashboard as LogDash;
@@ -37,15 +38,22 @@ pub(crate) enum ScanFocus {
     Findings,
 }
 
-/// How often a module runs in auto-scan mode.
+/// Which pane of the Router tab currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScanInterval {
-    /// Re-runs every 30 seconds — ephemeral state an attacker can change in real time.
-    Continuous,
-    /// Re-runs every 5 minutes — filesystem changes that take time to appear.
-    Frequent,
-    /// Manual only — expensive filesystem walks or rarely-changing config.
-    OnDemand,
+pub(crate) enum RouterFocus {
+    /// Left pane: Operations list
+    Operations,
+    /// Right pane: Output log
+    Log,
+}
+
+/// Which pane of the Palo Alto tab currently has keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaloFocus {
+    /// Left pane: Findings list
+    Findings,
+    /// Right pane: Configuration inputs and action controls
+    Controls,
 }
 
 /// Registry of monitoring modules available from the Monitor tab: (id, display label).
@@ -78,15 +86,6 @@ const MONITOR_MODULES: &[(&str, &str)] = &[
     ("bind_mounts", "Bind/overlay mount detection"),
 ];
 
-/// Backup operations: (id, display label).
-const BACKUP_STEPS: &[(&str, &str)] = &[
-    ("all", "Full Config Backup"),
-    ("mail", "Mail Stack"),
-    ("splunk", "Splunk Config"),
-    ("users", "User/Group/Shadow DBs"),
-    ("ecomm", "E-Commerce Stack"),
-];
-
 /// Service restore operations: (id, display label).
 const RESTORE_SERVICES: &[(&str, &str)] = &[
     ("postfix", "Postfix (SMTP)"),
@@ -102,249 +101,7 @@ const RESTORE_SERVICES: &[(&str, &str)] = &[
 /// Modules that change the system (quarantine files, rewrite crontabs or rc
 /// files, stop units) are `OnDemand`: they only run when the operator starts a
 /// scan, never from the background auto-scan. See `REMEDIATING_MODULES`.
-const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = &[
-    // ── Anti-persistence ─────────────────────────────────────────────────
-    (
-        "ssh_keys",
-        "SSH authorized_keys",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    ("cron", "Cron jobs", true, ScanInterval::OnDemand),
-    ("at_jobs", "AT job queue", true, ScanInterval::OnDemand),
-    ("users", "User accounts", true, ScanInterval::OnDemand),
-    (
-        "webshells",
-        "Web shells (PHP/ASP/ASPX/Python/Ruby)",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    ("suid", "SUID binaries", true, ScanInterval::OnDemand),
-    (
-        "capabilities",
-        "Binary capabilities",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    ("systemd", "Systemd services", true, ScanInterval::OnDemand),
-    (
-        "kernel_modules",
-        "Kernel modules",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "ld_preload",
-        "LD_PRELOAD hijacking",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "immutable",
-        "Immutable file flags",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "startup_scripts",
-        "Startup scripts + skel",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "rc_local",
-        "rc.local / rc.d scripts",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "prompt_command",
-        "PROMPT_COMMAND backdoors",
-        true,
-        ScanInterval::Frequent,
-    ),
-    ("pam", "PAM configuration", true, ScanInterval::OnDemand),
-    ("grub", "GRUB bootloader", true, ScanInterval::OnDemand),
-    (
-        "initramfs",
-        "initramfs integrity",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "logrotate",
-        "logrotate scripts",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    ("udev", "udev rules", true, ScanInterval::OnDemand),
-    (
-        "xdg_autostart",
-        "XDG autostart entries",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "ssh_config",
-        "sshd_config audit",
-        true,
-        ScanInterval::Frequent,
-    ),
-    ("sudoers", "sudoers audit", true, ScanInterval::Frequent),
-    (
-        "cron_system",
-        "System cron dirs",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "systemd_timers",
-        "Systemd timers",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "shell_aliases",
-        "Shell alias backdoors",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    ("polkit", "polkit rules audit", true, ScanInterval::OnDemand),
-    (
-        "mail_intercept",
-        "Mail intercept (postfix)",
-        true,
-        ScanInterval::OnDemand,
-    ),
-    // ── Monitoring ─────────────────────────────────────────────────────────
-    (
-        "hidden_elf",
-        "Hidden ELF binaries",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "deleted_binaries",
-        "Deleted running binaries",
-        false,
-        ScanInterval::Continuous,
-    ),
-    (
-        "suspicious_services",
-        "Suspicious service units",
-        false,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "auth_log",
-        "Auth log analysis",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "process_tree",
-        "Process tree anomalies",
-        false,
-        ScanInterval::Continuous,
-    ),
-    (
-        "recently_modified",
-        "Recently-modified binaries",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "world_writable",
-        "World-writable paths",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "outbound_connections",
-        "Outbound svc-acct connections",
-        false,
-        ScanInterval::Continuous,
-    ),
-    ("fail2ban", "Fail2ban status", false, ScanInterval::Frequent),
-    (
-        "ai_artifacts",
-        "AI-generated script tells",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "elf_disguise",
-        "ELF/script disguise check",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "perm_anomalies",
-        "Permission/ownership anomalies",
-        false,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "attacker_tools",
-        "Attacker tool detection",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "c2_detection",
-        "C2/implant detection",
-        false,
-        ScanInterval::Continuous,
-    ),
-    (
-        "rootkit_cross_check",
-        "Rootkit PID/port cross-check",
-        false,
-        ScanInterval::Continuous,
-    ),
-    (
-        "proc_maps",
-        "RWX anonymous memory maps",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "binary_integrity",
-        "Binary integrity baseline",
-        false,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "git_hooks",
-        "Malicious git hooks",
-        false,
-        ScanInterval::OnDemand,
-    ),
-    (
-        "webserver_config",
-        "Webserver config audit",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "apt_sources",
-        "APT source integrity",
-        false,
-        ScanInterval::Frequent,
-    ),
-    (
-        "bind_mounts",
-        "Bind/overlay mount detection",
-        false,
-        ScanInterval::Continuous,
-    ),
-    (
-        "malicious_binaries",
-        "Malicious/modified binaries",
-        false,
-        ScanInterval::OnDemand,
-    ),
-];
+pub const SCAN_MODULES: &[(&str, &str, bool, ScanInterval)] = crate::core::STANDARD_SCAN_MODULES;
 
 /// Hardening steps with their IDs and display labels.
 const HARDENING_STEPS: &[(&str, &str)] = &[
@@ -354,7 +111,7 @@ const HARDENING_STEPS: &[(&str, &str)] = &[
     ("configs", "Deploy Hardened Configs"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Dashboard,
     Logs,
@@ -365,11 +122,12 @@ pub enum Tab {
     Tools,
     ServiceRestore,
     Router,
+    PaloAlto,
 }
 
 impl Tab {
-    /// All tabs for non-router boxes (Web, Mail, Splunk, General):
-    /// Router tab is omitted, leaving 8 active tabs.
+    /// All tabs for non-router server boxes (Web, Mail, Splunk):
+    /// Router and PaloAlto tabs are omitted, leaving 8 active tabs with Svc Restore.
     pub const NON_ROUTER: &'static [Tab] = &[
         Tab::Dashboard,
         Tab::Logs,
@@ -381,15 +139,27 @@ impl Tab {
         Tab::ServiceRestore,
     ];
 
-    /// All tabs for Router box type:
-    /// Router is placed at tab 2, and Svc Restore is hidden,
-    /// keeping all 8 remaining tabs accessible.
-    pub const ROUTER: &'static [Tab] = &[
+    /// All tabs for Workstation (General):
+    /// Svc Restore is replaced with dedicated Palo Alto audit scan tab.
+    pub const WORKSTATION: &'static [Tab] = &[
         Tab::Dashboard,
-        Tab::Router,
         Tab::Logs,
         Tab::Scan,
         Tab::Hardening,
+        Tab::Backups,
+        Tab::Monitor,
+        Tab::Tools,
+        Tab::PaloAlto,
+    ];
+
+    /// All tabs for Router box type:
+    /// Router is placed at tab 4 (matching Hardening on other boxes), and Svc Restore is omitted,
+    /// giving the router exactly 7 streamlined tabs.
+    pub const ROUTER: &'static [Tab] = &[
+        Tab::Dashboard,
+        Tab::Logs,
+        Tab::Scan,
+        Tab::Router,
         Tab::Backups,
         Tab::Monitor,
         Tab::Tools,
@@ -406,12 +176,14 @@ impl Tab {
         Tab::Tools,
         Tab::ServiceRestore,
         Tab::Router,
+        Tab::PaloAlto,
     ];
 
     /// Return the slice of tabs displayed for the given box type.
     pub fn for_box_type(box_type: BoxType) -> &'static [Tab] {
         match box_type {
             BoxType::Router => Self::ROUTER,
+            BoxType::General => Self::WORKSTATION,
             _ => Self::NON_ROUTER,
         }
     }
@@ -428,6 +200,7 @@ impl Tab {
             Tab::Tools => "Tools",
             Tab::ServiceRestore => "Svc Restore",
             Tab::Router => "Router",
+            Tab::PaloAlto => "Palo Alto",
         }
     }
 
@@ -436,6 +209,13 @@ impl Tab {
         let tabs = Self::for_box_type(box_type);
         let idx = d.to_digit(10)?.checked_sub(1)? as usize;
         tabs.get(idx).copied()
+    }
+
+    /// Return the single digit key character ('1'..'9') that activates this tab for the given box type.
+    pub fn digit_for(self, box_type: BoxType) -> Option<char> {
+        let tabs = Self::for_box_type(box_type);
+        let idx = tabs.iter().position(|&t| t == self)?;
+        char::from_digit((idx + 1) as u32, 10)
     }
 }
 
@@ -680,6 +460,10 @@ pub(crate) enum RouterDialogStep {
     Harden,
     /// Phase 2 console lockdown: disable SSH entirely and terminate active sessions.
     ConsoleLockdown,
+    /// Restore CCDC DNAT Rules 10-14 & configure outbound PAT.
+    RestoreNat,
+    /// Separately rotate vyos and root passwords; sanitize authorized_keys.
+    RotatePasswords,
 }
 
 /// Modal configuration dialog for Router Phase 1 & Phase 2 operations.
@@ -692,7 +476,7 @@ pub(crate) struct RouterConfigDialog {
     focused: usize,
 }
 
-/// Auto-detect CCDC team number from WAN interface IP `172.31.{20+T}.2/29`.
+/// Auto-detect CCDC team number from WAN interface IP `172.31.{20+T}.2/29` or practice `172.31.40.2/29`.
 fn detect_vyos_team_number() -> Option<u8> {
     use std::process::Command;
     let out = Command::new("ip")
@@ -707,9 +491,19 @@ fn detect_vyos_team_number() -> Option<u8> {
                 && parts[0] == "172"
                 && parts[1] == "31"
                 && let Ok(octet) = parts[2].parse::<u8>()
-                && (21..=40).contains(&octet)
             {
-                return Some(octet - 20);
+                if octet == 40 {
+                    // Distinguish Team 20 (172.25.40.x) from Practice Team 0 (172.25.20.x)
+                    if let Ok(cfg) = std::fs::read_to_string("/config/config.boot")
+                        && cfg.contains("172.25.40.")
+                    {
+                        return Some(20);
+                    }
+                    return Some(0);
+                } else if (21..=39).contains(&octet) {
+                    // Competition teams 1..19
+                    return Some(octet - 20);
+                }
             }
         }
     }
@@ -718,21 +512,27 @@ fn detect_vyos_team_number() -> Option<u8> {
 
 impl RouterConfigDialog {
     /// Create a new modal configuration dialog for the given step with sensible defaults.
-    fn new(step: RouterDialogStep) -> Self {
+    fn new(step: RouterDialogStep, default_team: Option<u8>) -> Self {
+        let team_str = default_team
+            .or_else(detect_vyos_team_number)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+
         let fields = match step {
-            RouterDialogStep::Harden => {
-                let team_str = detect_vyos_team_number()
-                    .map(|t| t.to_string())
-                    .unwrap_or_default();
-                [
-                    team_str,
-                    String::new(),
-                    "172.17.0.0/24".into(),
-                    String::new(),
-                ]
-            }
+            RouterDialogStep::Harden => [
+                team_str,
+                String::new(),
+                "172.17.0.0/24".into(),
+                String::new(),
+            ],
             RouterDialogStep::ConsoleLockdown => {
                 [String::new(), "no".into(), String::new(), String::new()]
+            }
+            RouterDialogStep::RestoreNat => {
+                [team_str, "private".into(), "baseline".into(), "no".into()]
+            }
+            RouterDialogStep::RotatePasswords => {
+                [String::new(), String::new(), "yes".into(), String::new()]
             }
         };
         Self {
@@ -747,6 +547,8 @@ impl RouterConfigDialog {
         match self.step {
             RouterDialogStep::Harden => 4,
             RouterDialogStep::ConsoleLockdown => 2,
+            RouterDialogStep::RestoreNat => 4,
+            RouterDialogStep::RotatePasswords => 3,
         }
     }
 
@@ -754,7 +556,7 @@ impl RouterConfigDialog {
     fn field_label(&self, idx: usize) -> &'static str {
         match self.step {
             RouterDialogStep::Harden => match idx {
-                0 => "CCDC Team Number [1-20]",
+                0 => "CCDC Team Number [0-20]",
                 1 => "New 'vyos' Admin Password",
                 2 => "Management Subnet (wkst)",
                 3 => "SSH Public Key (optional)",
@@ -763,6 +565,19 @@ impl RouterConfigDialog {
             RouterDialogStep::ConsoleLockdown => match idx {
                 0 => "New 'vyos' Console Password",
                 1 => "Force Override Active SSH Check? (yes/no)",
+                _ => "",
+            },
+            RouterDialogStep::RestoreNat => match idx {
+                0 => "CCDC Team Number [0-20]",
+                1 => "DNAT Target [private / public]",
+                2 => "Restore Mode [baseline / detected / backup]",
+                3 => "Enable Outbound PAT? [yes / no]",
+                _ => "",
+            },
+            RouterDialogStep::RotatePasswords => match idx {
+                0 => "New Password for 'vyos' (Operator)",
+                1 => "New Password for Linux 'root' (Superuser)",
+                2 => "Sanitize authorized_keys? [yes / no]",
                 _ => "",
             },
         }
@@ -809,12 +624,53 @@ impl RouterConfigDialog {
                     },
                 )
             }
+            RouterDialogStep::RestoreNat => {
+                let team: Option<u8> = self.fields[0].trim().parse().ok();
+                let dnat_target = if self.fields[1].trim().is_empty() {
+                    Some("private".to_string())
+                } else {
+                    Some(self.fields[1].trim().to_string())
+                };
+                let restore_mode = if self.fields[2].trim().is_empty() {
+                    Some("baseline".to_string())
+                } else {
+                    Some(self.fields[2].trim().to_string())
+                };
+                let enable_outbound_pat = self.fields[3].trim().eq_ignore_ascii_case("yes");
+                (
+                    "router_nat",
+                    crate::router::CliArgs {
+                        restore_nat: true,
+                        team,
+                        dnat_target,
+                        restore_mode,
+                        enable_outbound_pat,
+                        ..Default::default()
+                    },
+                )
+            }
+            RouterDialogStep::RotatePasswords => {
+                let vyos_pass = self.fields[0].clone();
+                let root_pass = self.fields[1].clone();
+                (
+                    "rotate_passwords",
+                    crate::router::CliArgs {
+                        rotate_passwords: true,
+                        user: Some("vyos".into()),
+                        pass: Some(vyos_pass.clone()),
+                        vyos_pass: Some(vyos_pass),
+                        root_pass: Some(root_pass),
+                        ..Default::default()
+                    },
+                )
+            }
         }
     }
 }
 
 pub struct App {
     pub box_type: BoxType,
+    pub team: Option<u8>,
     pub tab: Tab,
     pub findings: Vec<Finding>,
     /// Scored-service check histories (latency, uptime %, last result).
@@ -850,6 +706,8 @@ pub struct App {
     nftbuild_result_rx: Receiver<Result<String, String>>,
     /// Flat cursor in the Tools tab (binaries first, then wizards).
     pub tools_cursor: usize,
+    /// Vertical scroll offset for active nftables configuration in the Tools tab.
+    pub tools_nft_scroll: usize,
     /// Currently open TUI wizard overlay, if any.
     pub active_wizard: Option<crate::wizards::ActiveWizard>,
     /// Currently logged-in sessions, polled every 5s.
@@ -937,6 +795,8 @@ pub struct App {
     /// Credential input dialog shown before OpenCart / PrestaShop restore.
     restore_cred_dialog: Option<RestoreCredDialog>,
     // ── Router tab state ─────────────────────────────────────────────────────
+    /// Which pane of the Router tab currently has keyboard focus.
+    pub(crate) router_focus: RouterFocus,
     /// Cursor position in the router step list.
     pub router_cursor: usize,
     /// True while a router operation is running in the background.
@@ -957,6 +817,29 @@ pub struct App {
     pub(crate) router_active_step: Option<&'static str>,
     /// CliArgs of the currently active router background run.
     pub(crate) router_active_args: Option<crate::router::CliArgs>,
+    // ── Palo Alto tab state (Workstation BoxType::General) ───────────────────
+    /// Full path to running-config.xml.
+    pub palo_config_path: String,
+    /// Optional full path to baseline XML for drift comparison.
+    pub palo_baseline_path: String,
+    /// Optional CCDC team number (1-20 or 0).
+    pub palo_team: String,
+    /// Which pane currently has keyboard focus on the Palo Alto tab.
+    pub palo_focus: PaloFocus,
+    /// Cursor index among right-pane controls (0-2: fields, 3-5: buttons).
+    pub palo_control_cursor: usize,
+    /// Core findings produced by the Palo Alto audit engine.
+    pub palo_findings: Vec<Finding>,
+    /// Raw audit findings with remediation commands for script generation.
+    pub palo_findings_raw: Vec<crate::tools::palo_alto::PaloAltoFinding>,
+    /// Cursor position in the findings list.
+    pub palo_findings_cursor: usize,
+    /// Whether the full finding detail overlay is visible.
+    pub palo_show_finding_detail: bool,
+    /// Path of the last exported remediation script, if any.
+    pub palo_last_export: Option<String>,
+    /// Status message displayed in the diagnostics box: (text, is_error).
+    pub palo_status_msg: Option<(String, bool)>,
 }
 
 /// State for tracking a pending VyOS commit-confirm rollback window.
@@ -976,6 +859,7 @@ impl App {
         finding_tx: Sender<Finding>,
         finding_rx: Receiver<Finding>,
         nft_config: Option<String>,
+        team: Option<u8>,
     ) -> Self {
         if box_type == BoxType::Mail {
             crate::score_check::ensure_mail_test_account();
@@ -992,11 +876,12 @@ impl App {
         let (_download_result_tx_placeholder, download_result_rx) = mpsc::channel::<String>();
         let (_nftbuild_result_tx_placeholder, nftbuild_result_rx) =
             mpsc::channel::<Result<String, String>>();
-        let scan_selected = vec![true; SCAN_MODULES.len()];
+        let scan_selected = vec![true; box_type.scan_modules().len()];
         let authorized_users = vec!["root".to_string()];
         let sessions = poll_sessions(&authorized_users);
         Self {
             box_type,
+            team,
             tab: Tab::Dashboard,
             findings: Vec::new(),
             services,
@@ -1021,6 +906,7 @@ impl App {
             download_result_rx,
             nftbuild_result_rx,
             tools_cursor: 0,
+            tools_nft_scroll: 0,
             active_wizard: None,
             sessions,
             auth_events: poll_auth_events(),
@@ -1062,6 +948,7 @@ impl App {
             restore_progress_rx,
             baseline_present: Self::detect_baseline(),
             restore_cred_dialog: None,
+            router_focus: RouterFocus::Operations,
             router_cursor: 0,
             router_running: false,
             router_log: Vec::new(),
@@ -1072,6 +959,23 @@ impl App {
             router_pending_confirm: None,
             router_active_step: None,
             router_active_args: None,
+            palo_config_path: if std::path::Path::new("/home/sysadmin/Downloads/running-config.xml")
+                .exists()
+            {
+                "/home/sysadmin/Downloads/running-config.xml".to_string()
+            } else {
+                String::new()
+            },
+            palo_baseline_path: String::new(),
+            palo_team: team.map(|t| t.to_string()).unwrap_or_default(),
+            palo_focus: PaloFocus::Controls,
+            palo_control_cursor: 0,
+            palo_findings: Vec::new(),
+            palo_findings_raw: Vec::new(),
+            palo_findings_cursor: 0,
+            palo_show_finding_detail: false,
+            palo_last_export: None,
+            palo_status_msg: None,
         }
     }
 
@@ -1294,7 +1198,8 @@ impl App {
 
     /// Spawn background threads for any auto-scan module that is now due.
     fn tick_auto_scan(&mut self) {
-        for (id, _, is_ap, interval) in SCAN_MODULES {
+        let box_type = self.box_type;
+        for (id, _, is_ap, interval) in self.box_type.scan_modules() {
             let threshold = match interval {
                 ScanInterval::Continuous => Duration::from_secs(30),
                 ScanInterval::Frequent => Duration::from_secs(300),
@@ -1324,12 +1229,9 @@ impl App {
 
             std::thread::spawn(move || {
                 let report = crate::core::log_path("autoscan.log");
-                let mut ctx = DefenderContext::new(report, false);
+                let mut ctx = DefenderContext::new(report, false).with_silent_progress();
                 ctx.finding_tx = Some(finding_tx);
-                let (progress_sink_tx, progress_sink_rx) = mpsc::channel::<String>();
-                std::thread::spawn(move || while progress_sink_rx.recv().is_ok() {});
-                ctx.progress_tx = Some(progress_sink_tx);
-                run_scan_module(id_str, is_ap, &ctx);
+                run_scan_module(id_str, is_ap, &ctx, box_type);
                 let _ = done_tx.send(id_str);
             });
         }
@@ -1341,10 +1243,12 @@ impl App {
             return;
         }
 
-        let selected: Vec<(&'static str, bool)> = SCAN_MODULES
+        let selected: Vec<(&'static str, bool)> = self
+            .box_type
+            .scan_modules()
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.scan_selected[*i])
+            .filter(|(i, _)| self.scan_selected.get(*i).copied().unwrap_or(false))
             .map(|(_, (id, _, is_ap, _))| (*id, *is_ap))
             .collect();
 
@@ -1360,21 +1264,207 @@ impl App {
 
         let finding_tx = self.finding_tx.clone();
         let progress_tx = self.scan_progress_tx.clone();
+        let box_type = self.box_type;
 
         std::thread::spawn(move || {
             let report = crate::core::log_path("scan.log");
-            let mut ctx = DefenderContext::new(report, false);
+            let mut ctx = DefenderContext::new(report, false).with_silent_progress();
             ctx.finding_tx = Some(finding_tx);
-            let (progress_sink_tx, progress_sink_rx) = mpsc::channel::<String>();
-            std::thread::spawn(move || while progress_sink_rx.recv().is_ok() {});
-            ctx.progress_tx = Some(progress_sink_tx);
 
             for (id, is_ap) in selected {
                 let _ = progress_tx.send(id.to_string());
-                run_scan_module(id, is_ap, &ctx);
+                run_scan_module(id, is_ap, &ctx, box_type);
             }
             let _ = progress_tx.send(String::new()); // signal done
         });
+    }
+
+    /// Execute the Palo Alto XML audit scan on the workstation.
+    pub fn run_palo_scan(&mut self) {
+        let path = self.palo_config_path.trim();
+        if path.is_empty() {
+            self.palo_status_msg = Some((
+                "Config XML path is required. Press [w] for the Guided Wizard to generate the default PAN-OS config script.".to_string(),
+                true,
+            ));
+            return;
+        }
+        let config_str = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.palo_status_msg = Some((
+                    format!(
+                        "Config XML not found at '{}'. Press [w] for the Guided Wizard to generate the default PAN-OS config script.",
+                        path
+                    ),
+                    true,
+                ));
+                return;
+            }
+            Err(e) => {
+                self.palo_status_msg = Some((
+                    format!(
+                        "Failed to read config XML '{}': {}. Press [w] for the Guided Wizard if needed.",
+                        path, e
+                    ),
+                    true,
+                ));
+                return;
+            }
+        };
+        let root = match crate::tools::palo_alto::XmlNode::parse(&config_str) {
+            Ok(r) => r,
+            Err(e) => {
+                self.palo_status_msg = Some((format!("Failed to parse config XML: {}", e), true));
+                return;
+            }
+        };
+
+        let team_num: Option<u8> = self.palo_team.trim().parse().ok().or(self.team);
+
+        let mut all_raw = crate::tools::palo_alto::audit_config(&root, team_num);
+
+        // Baseline diff if provided
+        let b_path = self.palo_baseline_path.trim();
+        if !b_path.is_empty() {
+            match std::fs::read_to_string(b_path) {
+                Ok(b_str) => match crate::tools::palo_alto::XmlNode::parse(&b_str) {
+                    Ok(b_root) => {
+                        let diff_findings = crate::tools::palo_alto::diff_baseline(&root, &b_root);
+                        all_raw.extend(diff_findings);
+                    }
+                    Err(e) => {
+                        self.palo_status_msg =
+                            Some((format!("Failed to parse baseline XML: {}", e), true));
+                        return;
+                    }
+                },
+                Err(e) => {
+                    self.palo_status_msg =
+                        Some((format!("Failed to read baseline XML: {}", e), true));
+                    return;
+                }
+            }
+        }
+
+        let converted: Vec<Finding> = all_raw.iter().map(|f| f.to_core_finding()).collect();
+        self.palo_findings_raw = all_raw;
+        self.palo_findings = converted.clone();
+        self.palo_findings_cursor = 0;
+
+        // Synchronize into main app findings: remove any old palo-alto findings, then append new ones
+        self.findings.retain(|f| f.module != "palo-alto");
+        self.findings.extend(converted);
+
+        let crit = self
+            .palo_findings
+            .iter()
+            .filter(|f| f.severity == Severity::Critical)
+            .count();
+        let high = self
+            .palo_findings
+            .iter()
+            .filter(|f| f.severity == Severity::High)
+            .count();
+        let has_remediation = self
+            .palo_findings_raw
+            .iter()
+            .any(|f| !f.remediation.is_empty());
+        let status = if has_remediation {
+            format!(
+                "Audit complete: {} findings ({} critical, {} high) — press [e] to export remediation script to {}/",
+                self.palo_findings.len(),
+                crit,
+                high,
+                crate::tools::palo_alto::PA_OUTPUT_DIR
+            )
+        } else {
+            format!(
+                "Audit complete: {} findings ({} critical, {} high) — no automated remediation commands needed",
+                self.palo_findings.len(),
+                crit,
+                high
+            )
+        };
+        self.palo_status_msg = Some((status, false));
+        self.palo_focus = PaloFocus::Findings;
+    }
+
+    /// Export the PAN-OS CLI remediation script generated from current findings.
+    pub fn export_palo_remediation(&mut self) {
+        if self.palo_findings_raw.is_empty() {
+            self.palo_status_msg = Some((
+                "No audit findings to generate remediation from".to_string(),
+                true,
+            ));
+            return;
+        }
+
+        let mut script = crate::tools::palo_alto::RemediationScript::new();
+        for f in &self.palo_findings_raw {
+            for cmd in &f.remediation {
+                script.add(cmd.clone());
+            }
+        }
+
+        if script.commands.is_empty() {
+            self.palo_status_msg = Some((
+                "All findings are informational or require manual review; no automated commands"
+                    .to_string(),
+                false,
+            ));
+            return;
+        }
+
+        let out_dir = std::path::Path::new(crate::tools::palo_alto::PA_OUTPUT_DIR);
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            self.palo_status_msg = Some((
+                format!("Failed to create {}: {}", out_dir.display(), e),
+                true,
+            ));
+            return;
+        }
+
+        let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+        let primary_path = format!(
+            "{}/remediation_{}.set",
+            crate::tools::palo_alto::PA_OUTPUT_DIR,
+            timestamp
+        );
+        let rendered = script.render();
+
+        if let Err(e) = std::fs::write(&primary_path, &rendered) {
+            self.palo_status_msg = Some((format!("Failed to write {}: {}", primary_path, e), true));
+            return;
+        }
+
+        self.palo_last_export = Some(primary_path.clone());
+        self.palo_status_msg = Some((
+            format!("Remediation script exported ({})", primary_path),
+            false,
+        ));
+    }
+
+    /// Open the Palo Alto Default Config Wizard modal, pre-filling team if entered.
+    fn open_palo_wizard(&mut self) {
+        let team_num: Option<u8> = self.palo_team.trim().parse().ok().or(self.team);
+        self.active_wizard = Some(crate::wizards::ActiveWizard::PaloAlto(
+            crate::wizards::palo_alto::PaloAltoWizard::with_team(team_num),
+        ));
+    }
+
+    /// Close the active wizard and sync any Palo Alto default script export to Tab 8.
+    fn close_active_wizard(&mut self) {
+        if let Some(crate::wizards::ActiveWizard::PaloAlto(ref w)) = self.active_wizard
+            && let Some(path) = w.export_path()
+        {
+            self.palo_last_export = Some(path.to_string());
+            self.palo_status_msg = Some((
+                format!("Default PAN-OS config script exported ({})", path),
+                false,
+            ));
+        }
+        self.active_wizard = None;
     }
 
     /// Spawn a background thread to run the selected hardening step.
@@ -1452,7 +1542,9 @@ impl App {
         self.backups_log_scroll = 0;
 
         let progress_tx = self.backups_progress_tx.clone();
-        let label = BACKUP_STEPS
+        let label = self
+            .box_type
+            .backup_steps()
             .iter()
             .find(|(id, _)| *id == step_id)
             .map(|(_, l)| *l)
@@ -1471,6 +1563,7 @@ impl App {
                 restore: false,
                 splunk: false,
                 users: false,
+                router: step_id == "router",
                 save_location: None,
             };
             match step_id {
@@ -1479,6 +1572,7 @@ impl App {
                 "splunk" => args.splunk = true,
                 "users" => args.users = true,
                 "ecomm" => args.ecomm = true,
+                "router" => args.router = true,
                 _ => {}
             }
             match crate::backups::run(&ctx, &args) {
@@ -1569,6 +1663,7 @@ impl App {
         self.router_running = true;
         let label = match step_id {
             "confirm" => "Confirm Changes (confirm + save)",
+            "rollback" => "Rollback Changes (cancel commit-confirm)",
             other => crate::router::ROUTER_STEPS
                 .iter()
                 .find(|s| s.id == other)
@@ -1584,31 +1679,52 @@ impl App {
             audit: step_id == "audit",
             diff: if step_id == "diff" { Some(None) } else { None },
             harden: step_id == "harden",
+            restore_nat: matches!(step_id, "router_nat" | "restore_nat"),
+            rotate_passwords: step_id == "rotate_passwords",
+            sanitize_hooks: step_id == "sanitize_hooks",
+            sanitize_cron: step_id == "sanitize_cron",
+            clean_rootkits: step_id == "clean_rootkits",
+            purge_containers: step_id == "purge_containers",
             console_lockdown: step_id == "console_lockdown",
             confirm: step_id == "confirm",
-            interactive: false,
-            team: None,
-            mgmt_subnet: None,
-            user: None,
-            pass: None,
-            ssh_key: None,
-            commit_timeout: None,
-            no_confirm: false,
-            force: false,
-            dry_run: false,
+            rollback: step_id == "rollback",
+            team: self.team,
+            ..Default::default()
         });
 
         self.router_active_step = Some(step_id);
         self.router_active_args = Some(args.clone());
 
+        let finding_tx = self.finding_tx.clone();
+        let box_type = self.box_type;
         std::thread::spawn(move || {
             let report = PathBuf::from("/tmp/defender-router.log");
-            let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
-            if let Err(e) = crate::router::run(&ctx, &args) {
-                let _ = progress_tx.send(format!("ERROR: {}", e));
-                let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_ERROR.to_string());
+            let mut ctx = DefenderContext::new(report, false)
+                .with_progress(progress_tx.clone())
+                .with_box_type(box_type);
+            ctx.finding_tx = Some(finding_tx);
+
+            if step_id == "services" || step_id == "user_permissions" {
+                let hardening_args = crate::system_hardening::CliArgs {
+                    user_permissions: step_id == "user_permissions",
+                    services: step_id == "services",
+                    programs: false,
+                    configs: false,
+                    install_tools: false,
+                };
+                if let Err(e) = crate::system_hardening::run(&ctx, &hardening_args) {
+                    let _ = progress_tx.send(format!("ERROR: {}", e));
+                    let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_ERROR.to_string());
+                } else {
+                    let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_OK.to_string());
+                }
             } else {
-                let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_OK.to_string());
+                if let Err(e) = crate::router::run(&ctx, &args) {
+                    let _ = progress_tx.send(format!("ERROR: {}", e));
+                    let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_ERROR.to_string());
+                } else {
+                    let _ = progress_tx.send(crate::router::ROUTER_PROGRESS_DONE_OK.to_string());
+                }
             }
         });
     }
@@ -1640,6 +1756,77 @@ impl App {
                     .push("✓ VyOS configuration confirmed and saved permanently.".to_string());
                 // When confirm fails, keep the pending state so the operator can retry.
                 // The error line is already recorded in router_log.
+            } else if id == "rollback" && success {
+                self.router_pending_confirm = None;
+                self.router_log.push(
+                    "✓ VyOS configuration rolled back. Pending changes cancelled.".to_string(),
+                );
+            }
+
+            if success
+                && matches!(
+                    id,
+                    "harden"
+                        | "router_nat"
+                        | "restore_nat"
+                        | "confirm"
+                        | "rollback"
+                        | "sanitize_hooks"
+                        | "sanitize_cron"
+                        | "rotate_passwords"
+                        | "clean_rootkits"
+                        | "services"
+                )
+            {
+                // Clear stale findings so fresh post-remediation audit findings populate
+                self.findings.retain(|f| match id {
+                    "sanitize_hooks" => {
+                        f.module != "router_boot_hooks" && f.module != "router_commit_hooks"
+                    }
+                    "sanitize_cron" => f.module != "router_task_scheduler",
+                    "rotate_passwords" => f.module != "router_users",
+                    "clean_rootkits" => f.module != "router_dyn_linker",
+                    "services" => f.module != "router_services_whitelist",
+                    _ => {
+                        f.module != "router_nat"
+                            && f.module != "router_interfaces"
+                            && f.module != "router_protocols"
+                    }
+                });
+
+                let finding_tx = self.finding_tx.clone();
+                let box_type = self.box_type;
+                let step_id_owned = id.to_string();
+                std::thread::spawn(move || {
+                    let report = crate::core::log_path("router_remediation_refresh.log");
+                    let mut ctx = DefenderContext::new(report, false)
+                        .with_box_type(box_type)
+                        .with_silent_progress();
+                    ctx.finding_tx = Some(finding_tx);
+                    match step_id_owned.as_str() {
+                        "sanitize_hooks" => {
+                            crate::router::scan::run_module("router_boot_hooks", &ctx);
+                            crate::router::scan::run_module("router_commit_hooks", &ctx);
+                        }
+                        "sanitize_cron" => {
+                            crate::router::scan::run_module("router_task_scheduler", &ctx);
+                        }
+                        "rotate_passwords" => {
+                            crate::router::scan::run_module("router_users", &ctx);
+                        }
+                        "clean_rootkits" => {
+                            crate::router::scan::run_module("router_dyn_linker", &ctx);
+                        }
+                        "services" => {
+                            crate::router::scan::run_module("router_services_whitelist", &ctx);
+                        }
+                        _ => {
+                            crate::router::scan::run_module("router_nat", &ctx);
+                            crate::router::scan::run_module("router_interfaces", &ctx);
+                            crate::router::scan::run_module("router_protocols", &ctx);
+                        }
+                    }
+                });
             }
         }
     }
@@ -1806,12 +1993,19 @@ const REMEDIATING_MODULES: &[&str] = &[
 /// one panics, the worker must still reach its "done" signal, otherwise the
 /// scan stays marked as running forever and an auto-scan module never runs
 /// again. The crash is surfaced as a finding instead.
-fn run_scan_module(id: &'static str, is_anti_persistence: bool, ctx: &DefenderContext) {
+fn run_scan_module(
+    id: &'static str,
+    is_anti_persistence: bool,
+    ctx: &DefenderContext,
+    box_type: BoxType,
+) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if is_anti_persistence {
-            crate::anti_persistence::run_module(id, ctx)
+        if box_type == BoxType::Router {
+            crate::router::scan::run_module(id, ctx);
+        } else if is_anti_persistence {
+            let _ = crate::anti_persistence::run_module(id, ctx);
         } else {
-            crate::monitoring::run_module(id, ctx)
+            let _ = crate::monitoring::run_module(id, ctx);
         }
     }));
     if outcome.is_err() {
@@ -1830,6 +2024,13 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
     let detected = detect_box_type();
     let box_type = select_box_type(terminal, detected)?;
 
+    let detected_team = detect_vyos_team_number();
+    let team = if box_type == BoxType::Router {
+        Some(prompt_team_number(terminal, detected_team)?)
+    } else {
+        detected_team
+    };
+
     let source_paths = LogDash::source_paths(box_type);
     let source_refs: Vec<&str> = source_paths.iter().map(|s| s.as_str()).collect();
     let preserve_cfg = if nix::unistd::geteuid().is_root() {
@@ -1842,7 +2043,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
 
     let (finding_tx, finding_rx) = mpsc::channel::<Finding>();
     // nft_config starts empty — populated only after explicit operator action in Tools tab
-    let mut app = App::new(box_type, log_dashboard, finding_tx, finding_rx, None);
+    let mut app = App::new(box_type, log_dashboard, finding_tx, finding_rx, None, team);
 
     loop {
         app.tick();
@@ -1882,16 +2083,16 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
             }
 
             // When a wizard is open, route all keys to it; Esc always closes.
-            if let Some(ref mut wizard) = app.active_wizard {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.active_wizard = None;
-                    }
-                    _ => {
-                        if let crate::wizards::WizardAction::Close = wizard.handle_key(key.code) {
-                            app.active_wizard = None;
-                        }
-                    }
+            if app.active_wizard.is_some() {
+                let should_close = match key.code {
+                    KeyCode::Esc => true,
+                    _ => matches!(
+                        app.active_wizard.as_mut().map(|w| w.handle_key(key.code)),
+                        Some(crate::wizards::WizardAction::Close)
+                    ),
+                };
+                if should_close {
+                    app.close_active_wizard();
                 }
                 continue;
             }
@@ -1986,12 +2187,19 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     KeyCode::Enter => {
                         let max_field = dlg.field_count() - 1;
                         if dlg.focused == max_field {
-                            let pass_idx = match dlg.step {
-                                RouterDialogStep::Harden => 1,
-                                RouterDialogStep::ConsoleLockdown => 0,
+                            let valid = match dlg.step {
+                                RouterDialogStep::Harden => !dlg.fields[1].trim().is_empty(),
+                                RouterDialogStep::ConsoleLockdown => {
+                                    !dlg.fields[0].trim().is_empty()
+                                }
+                                RouterDialogStep::RestoreNat => !dlg.fields[0].trim().is_empty(),
+                                RouterDialogStep::RotatePasswords => {
+                                    !dlg.fields[0].trim().is_empty()
+                                        && !dlg.fields[1].trim().is_empty()
+                                }
                             };
-                            if dlg.fields[pass_idx].trim().is_empty() {
-                                // Required password is empty; stay on dialog
+                            if !valid {
+                                // Required fields are empty; stay on dialog
                                 continue;
                             }
                             let dialog = app.router_config_dialog.take().unwrap();
@@ -2030,12 +2238,86 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             );
                         }
                     }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        if !app.router_running {
+                            pending.modal_open = false;
+                            app.start_router(
+                                "rollback",
+                                Some(crate::router::CliArgs {
+                                    rollback: true,
+                                    ..Default::default()
+                                }),
+                            );
+                        }
+                    }
                     KeyCode::Esc => {
                         pending.modal_open = false;
                     }
                     _ => {}
                 }
                 continue;
+            }
+
+            // Palo Alto tab text field editing (when cursor is on fields 0..=2)
+            if app.tab == Tab::PaloAlto
+                && app.palo_focus == PaloFocus::Controls
+                && app.palo_control_cursor < 3
+                && !app.palo_show_finding_detail
+            {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.palo_focus = PaloFocus::Findings;
+                        continue;
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        app.palo_control_cursor = (app.palo_control_cursor + 1) % 6;
+                        continue;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        app.palo_control_cursor =
+                            app.palo_control_cursor.checked_sub(1).unwrap_or(5);
+                        continue;
+                    }
+                    KeyCode::Enter => {
+                        if app.palo_control_cursor < 2 {
+                            app.palo_control_cursor += 1;
+                        } else {
+                            app.palo_control_cursor = 3;
+                        }
+                        continue;
+                    }
+                    KeyCode::Backspace => {
+                        match app.palo_control_cursor {
+                            0 => {
+                                app.palo_config_path.pop();
+                            }
+                            1 => {
+                                app.palo_baseline_path.pop();
+                            }
+                            2 => {
+                                app.palo_team.pop();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    KeyCode::Char(c) => {
+                        match app.palo_control_cursor {
+                            0 => {
+                                app.palo_config_path.push(c);
+                            }
+                            1 => {
+                                app.palo_baseline_path.push(c);
+                            }
+                            2 if c.is_ascii_digit() => {
+                                app.palo_team.push(c);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
             }
 
             match key.code {
@@ -2049,12 +2331,14 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     if app.show_finding_detail {
                         app.show_finding_detail = false;
                         app.action_feedback = None;
+                    } else if app.palo_show_finding_detail {
+                        app.palo_show_finding_detail = false;
                     }
                 }
                 KeyCode::Up => match app.tab {
                     Tab::Tools => {
                         use crate::tui::tools_view::SelectedTool;
-                        let total = SelectedTool::total();
+                        let total = SelectedTool::total(app.box_type);
                         if total > 0 {
                             app.tools_cursor = app.tools_cursor.checked_sub(1).unwrap_or(total - 1);
                         }
@@ -2066,10 +2350,11 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     }
                     Tab::Scan => match app.scan_focus {
                         ScanFocus::Modules => {
+                            let len = app.box_type.scan_modules().len();
                             app.scan_cursor = app
                                 .scan_cursor
                                 .checked_sub(1)
-                                .unwrap_or(SCAN_MODULES.len() - 1);
+                                .unwrap_or(len.saturating_sub(1));
                         }
                         ScanFocus::Findings => {
                             let n = app.display_findings().len();
@@ -2097,10 +2382,11 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         }
                     }
                     Tab::Backups => {
-                        app.backups_cursor = app
-                            .backups_cursor
-                            .checked_sub(1)
-                            .unwrap_or(BACKUP_STEPS.len() - 1);
+                        let steps = app.box_type.backup_steps();
+                        if !steps.is_empty() {
+                            app.backups_cursor =
+                                app.backups_cursor.checked_sub(1).unwrap_or(steps.len() - 1);
+                        }
                     }
                     Tab::ServiceRestore => {
                         app.restore_cursor = app
@@ -2108,18 +2394,37 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             .checked_sub(1)
                             .unwrap_or(RESTORE_SERVICES.len() - 1);
                     }
-                    Tab::Router => {
-                        app.router_cursor = app
-                            .router_cursor
-                            .checked_sub(1)
-                            .unwrap_or(crate::router::ROUTER_STEPS.len() - 1);
-                    }
+                    Tab::Router => match app.router_focus {
+                        RouterFocus::Operations => {
+                            app.router_cursor = app
+                                .router_cursor
+                                .checked_sub(1)
+                                .unwrap_or(crate::router::ROUTER_STEPS.len() - 1);
+                        }
+                        RouterFocus::Log => {
+                            let max = app.router_log.len().saturating_sub(1);
+                            app.router_log_scroll = (app.router_log_scroll + 1).min(max);
+                        }
+                    },
+                    Tab::PaloAlto => match app.palo_focus {
+                        PaloFocus::Findings => {
+                            let n = app.palo_findings.len();
+                            if n > 0 {
+                                app.palo_findings_cursor =
+                                    app.palo_findings_cursor.checked_sub(1).unwrap_or(n - 1);
+                            }
+                        }
+                        PaloFocus::Controls => {
+                            app.palo_control_cursor =
+                                app.palo_control_cursor.checked_sub(1).unwrap_or(5);
+                        }
+                    },
                     _ => {}
                 },
                 KeyCode::Down => match app.tab {
                     Tab::Tools => {
                         use crate::tui::tools_view::SelectedTool;
-                        let total = SelectedTool::total();
+                        let total = SelectedTool::total(app.box_type);
                         if total > 0 {
                             app.tools_cursor = (app.tools_cursor + 1) % total;
                         }
@@ -2131,7 +2436,10 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     }
                     Tab::Scan => match app.scan_focus {
                         ScanFocus::Modules => {
-                            app.scan_cursor = (app.scan_cursor + 1) % SCAN_MODULES.len();
+                            let len = app.box_type.scan_modules().len();
+                            if len > 0 {
+                                app.scan_cursor = (app.scan_cursor + 1) % len;
+                            }
                         }
                         ScanFocus::Findings => {
                             let n = app.display_findings().len();
@@ -2152,15 +2460,34 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         }
                     }
                     Tab::Backups => {
-                        app.backups_cursor = (app.backups_cursor + 1) % BACKUP_STEPS.len();
+                        let steps = app.box_type.backup_steps();
+                        if !steps.is_empty() {
+                            app.backups_cursor = (app.backups_cursor + 1) % steps.len();
+                        }
                     }
                     Tab::ServiceRestore => {
                         app.restore_cursor = (app.restore_cursor + 1) % RESTORE_SERVICES.len();
                     }
-                    Tab::Router => {
-                        app.router_cursor =
-                            (app.router_cursor + 1) % crate::router::ROUTER_STEPS.len();
-                    }
+                    Tab::Router => match app.router_focus {
+                        RouterFocus::Operations => {
+                            app.router_cursor =
+                                (app.router_cursor + 1) % crate::router::ROUTER_STEPS.len();
+                        }
+                        RouterFocus::Log => {
+                            app.router_log_scroll = app.router_log_scroll.saturating_sub(1);
+                        }
+                    },
+                    Tab::PaloAlto => match app.palo_focus {
+                        PaloFocus::Findings => {
+                            let n = app.palo_findings.len();
+                            if n > 0 {
+                                app.palo_findings_cursor = (app.palo_findings_cursor + 1) % n;
+                            }
+                        }
+                        PaloFocus::Controls => {
+                            app.palo_control_cursor = (app.palo_control_cursor + 1) % 6;
+                        }
+                    },
                     _ => {}
                 },
                 KeyCode::Enter => {
@@ -2177,8 +2504,10 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         let module_id = MONITOR_MODULES[app.monitor_cursor].0;
                         app.start_monitor(module_id);
                     } else if app.tab == Tab::Backups && !app.backups_running {
-                        let step_id = BACKUP_STEPS[app.backups_cursor].0;
-                        app.start_backup(step_id);
+                        let steps = app.box_type.backup_steps();
+                        if let Some(&(step_id, _)) = steps.get(app.backups_cursor) {
+                            app.start_backup(step_id);
+                        }
                     } else if app.tab == Tab::ServiceRestore && !app.restore_running {
                         let service_id = RESTORE_SERVICES[app.restore_cursor].0;
                         match service_id {
@@ -2199,26 +2528,111 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     } else if app.tab == Tab::Router && !app.router_running {
                         let step_id = crate::router::ROUTER_STEPS[app.router_cursor].id;
                         if app.router_pending_confirm.is_some()
-                            && (step_id == "harden" || step_id == "console_lockdown")
+                            && (step_id == "harden"
+                                || step_id == "console_lockdown"
+                                || step_id == "router_nat")
                         {
                             app.router_log.push(
-                                "[WARN] Cannot start Phase 1 or Phase 2 while confirmation is pending. Press 'c' to confirm or wait for rollback."
+                                "[WARN] Cannot start configuration while confirmation is pending. Press 'c' to confirm/rollback or wait for timer."
                                     .to_string(),
                             );
                             continue;
                         }
                         match step_id {
                             "harden" => {
-                                app.router_config_dialog =
-                                    Some(RouterConfigDialog::new(RouterDialogStep::Harden));
+                                app.router_config_dialog = Some(RouterConfigDialog::new(
+                                    RouterDialogStep::Harden,
+                                    app.team,
+                                ));
                             }
                             "console_lockdown" => {
                                 app.router_config_dialog = Some(RouterConfigDialog::new(
                                     RouterDialogStep::ConsoleLockdown,
+                                    app.team,
                                 ));
+                            }
+                            "router_nat" => {
+                                app.router_config_dialog = Some(RouterConfigDialog::new(
+                                    RouterDialogStep::RestoreNat,
+                                    app.team,
+                                ));
+                            }
+                            "rotate_passwords" => {
+                                app.router_config_dialog = Some(RouterConfigDialog::new(
+                                    RouterDialogStep::RotatePasswords,
+                                    app.team,
+                                ));
+                            }
+                            "confirm" => {
+                                app.start_router(
+                                    "confirm",
+                                    Some(crate::router::CliArgs {
+                                        confirm: true,
+                                        ..Default::default()
+                                    }),
+                                );
+                            }
+                            "rollback" => {
+                                app.start_router(
+                                    "rollback",
+                                    Some(crate::router::CliArgs {
+                                        rollback: true,
+                                        ..Default::default()
+                                    }),
+                                );
                             }
                             _ => {
                                 app.start_router(step_id, None);
+                            }
+                        }
+                    } else if app.tab == Tab::Tools {
+                        use crate::tui::tools_view::SelectedTool;
+                        if let SelectedTool::Wizard(idx) =
+                            SelectedTool::from_cursor(app.tools_cursor)
+                        {
+                            let wizards = crate::tools::catalog::wizards_for_box_type(app.box_type);
+                            if let Some(w_def) = wizards.get(idx)
+                                && w_def.name == "palo_alto_audit"
+                                && app.box_type == BoxType::General
+                            {
+                                app.tab = Tab::PaloAlto;
+                                app.palo_focus = PaloFocus::Controls;
+                                app.action_feedback =
+                                    Some("Switched to Palo Alto Audit tab [8]".into());
+                                continue;
+                            }
+                            if let Some(w) = crate::wizards::ActiveWizard::new(idx, app.box_type) {
+                                app.active_wizard = Some(w);
+                            }
+                        }
+                    } else if app.tab == Tab::PaloAlto {
+                        if app.palo_show_finding_detail {
+                            app.palo_show_finding_detail = false;
+                        } else {
+                            match app.palo_focus {
+                                PaloFocus::Findings => {
+                                    if !app.palo_findings.is_empty() {
+                                        app.palo_show_finding_detail = true;
+                                    }
+                                }
+                                PaloFocus::Controls => match app.palo_control_cursor {
+                                    0 | 1 => {
+                                        app.palo_control_cursor += 1;
+                                    }
+                                    2 => {
+                                        app.palo_control_cursor = 3;
+                                    }
+                                    3 => {
+                                        app.run_palo_scan();
+                                    }
+                                    4 => {
+                                        app.export_palo_remediation();
+                                    }
+                                    5 => {
+                                        app.open_palo_wizard();
+                                    }
+                                    _ => {}
+                                },
                             }
                         }
                     }
@@ -2265,6 +2679,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 KeyCode::Char('s') => {
                     if app.tab == Tab::Scan && app.scan_focus == ScanFocus::Modules {
                         app.start_scan();
+                    } else if app.tab == Tab::PaloAlto {
+                        app.run_palo_scan();
                     }
                 }
                 KeyCode::Char('S') => {
@@ -2298,6 +2714,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             // Reset restart counts when watchdog is freshly enabled.
                             app.watchdog_restart_count.clear();
                         }
+                    } else if app.tab == Tab::PaloAlto {
+                        app.open_palo_wizard();
                     }
                 }
                 KeyCode::Char('u') => {
@@ -2313,7 +2731,7 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         app.start_backup("all");
                     }
                 }
-                KeyCode::Char('c') => {
+                KeyCode::Char('c') | KeyCode::Char('n') => {
                     if app.tab == Tab::Router
                         && let Some(ref mut pending) = app.router_pending_confirm
                     {
@@ -2326,6 +2744,8 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             Ok(path) => app.action_feedback = Some(format!("Exported: {}", path)),
                             Err(e) => app.action_feedback = Some(format!("Export failed: {}", e)),
                         }
+                    } else if app.tab == Tab::PaloAlto {
+                        app.export_palo_remediation();
                     }
                 }
                 KeyCode::Char('d') => {
@@ -2387,6 +2807,18 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                 });
                             }
                             SelectedTool::Wizard(idx) => {
+                                let wizards =
+                                    crate::tools::catalog::wizards_for_box_type(app.box_type);
+                                if let Some(w_def) = wizards.get(idx)
+                                    && w_def.name == "palo_alto_audit"
+                                    && app.box_type == BoxType::General
+                                {
+                                    app.tab = Tab::PaloAlto;
+                                    app.palo_focus = PaloFocus::Controls;
+                                    app.action_feedback =
+                                        Some("Switched to Palo Alto Audit tab [8]".into());
+                                    continue;
+                                }
                                 if let Some(w) =
                                     crate::wizards::ActiveWizard::new(idx, app.box_type)
                                 {
@@ -2397,10 +2829,6 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     }
                 }
                 KeyCode::PageUp | KeyCode::Char('[') => match app.tab {
-                    Tab::Router => {
-                        let max = app.router_log.len().saturating_sub(1);
-                        app.router_log_scroll = (app.router_log_scroll + 5).min(max);
-                    }
                     Tab::Hardening => {
                         let max = app.hardening_log.len().saturating_sub(1);
                         app.hardening_log_scroll = (app.hardening_log_scroll + 5).min(max);
@@ -2413,12 +2841,16 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                         let max = app.restore_log.len().saturating_sub(1);
                         app.restore_log_scroll = (app.restore_log_scroll + 5).min(max);
                     }
+                    Tab::Router => {
+                        let max = app.router_log.len().saturating_sub(1);
+                        app.router_log_scroll = (app.router_log_scroll + 5).min(max);
+                    }
+                    Tab::Tools => {
+                        app.tools_nft_scroll = app.tools_nft_scroll.saturating_sub(5);
+                    }
                     _ => {}
                 },
                 KeyCode::PageDown | KeyCode::Char(']') => match app.tab {
-                    Tab::Router => {
-                        app.router_log_scroll = app.router_log_scroll.saturating_sub(5);
-                    }
                     Tab::Hardening => {
                         app.hardening_log_scroll = app.hardening_log_scroll.saturating_sub(5);
                     }
@@ -2427,6 +2859,12 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                     }
                     Tab::ServiceRestore => {
                         app.restore_log_scroll = app.restore_log_scroll.saturating_sub(5);
+                    }
+                    Tab::Router => {
+                        app.router_log_scroll = app.router_log_scroll.saturating_sub(5);
+                    }
+                    Tab::Tools => {
+                        app.tools_nft_scroll = app.tools_nft_scroll.saturating_add(5);
                     }
                     _ => {}
                 },
@@ -2452,11 +2890,26 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                             ScanFocus::Modules => ScanFocus::Findings,
                             ScanFocus::Findings => ScanFocus::Modules,
                         };
+                    } else if app.tab == Tab::Router {
+                        app.router_focus = match app.router_focus {
+                            RouterFocus::Operations => RouterFocus::Log,
+                            RouterFocus::Log => RouterFocus::Operations,
+                        };
+                    } else if app.tab == Tab::PaloAlto {
+                        app.palo_focus = match app.palo_focus {
+                            PaloFocus::Findings => PaloFocus::Controls,
+                            PaloFocus::Controls => PaloFocus::Findings,
+                        };
                     }
                 }
                 KeyCode::BackTab => {
                     if app.tab == Tab::Logs {
                         app.log_dashboard.prev_pane();
+                    } else if app.tab == Tab::PaloAlto {
+                        app.palo_focus = match app.palo_focus {
+                            PaloFocus::Findings => PaloFocus::Controls,
+                            PaloFocus::Controls => PaloFocus::Findings,
+                        };
                     }
                 }
                 KeyCode::Char('p') if app.tab == Tab::Logs => {
@@ -2530,6 +2983,8 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
                 selected,
                 app.download_status.as_deref(),
                 app.nft_config.as_deref(),
+                app.tools_nft_scroll,
+                app.box_type,
             );
         }
         Tab::Backups => {
@@ -2540,6 +2995,9 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
         }
         Tab::Router => {
             render_router(f, rows[1], app);
+        }
+        Tab::PaloAlto => {
+            crate::tui::palo_view::render(f, rows[1], app);
         }
     }
 
@@ -2568,6 +3026,14 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
     // User input modal renders on top of everything.
     if app.user_input_active {
         render_user_input_modal(f, size, &app.user_input_buf);
+    }
+
+    // Palo Alto finding detail overlay
+    if app.tab == Tab::PaloAlto
+        && app.palo_show_finding_detail
+        && let Some(finding) = app.palo_findings.get(app.palo_findings_cursor)
+    {
+        render_finding_detail(f, rows[1], finding, app.action_feedback.as_deref());
     }
 
     render_statusbar(f, rows[2], app);
@@ -2835,18 +3301,49 @@ fn render_statusbar(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 right.extend(kb("Enter", "restore", key_color));
             }
         }
-        Tab::Router => {
-            if app.router_running {
-                right.push(Span::styled("running…", Style::default().fg(warn_color)));
-            } else {
-                right.extend(kb("↑↓", "select", key_color));
-                right.extend(kb("Enter", "run operation", key_color));
+        Tab::Router => match app.router_focus {
+            RouterFocus::Operations => {
+                if app.router_running {
+                    right.push(Span::styled("running…", Style::default().fg(warn_color)));
+                } else {
+                    right.extend(kb("Tab", "→ log", key_color));
+                    right.extend(kb("↑↓", "select", key_color));
+                    right.extend(kb("Enter", "run", key_color));
+                }
+                if app.router_pending_confirm.is_some() {
+                    right.extend(kb("c/n", "confirm/rollback", Color::Yellow));
+                }
             }
-            if app.router_pending_confirm.is_some() {
-                right.extend(kb("c", "confirm dialog", Color::Yellow));
+            RouterFocus::Log => {
+                right.extend(kb("Tab", "→ ops", key_color));
+                right.extend(kb("↑↓", "scroll", key_color));
+                right.extend(kb("End", "bottom", key_color));
+                if app.router_pending_confirm.is_some() {
+                    right.extend(kb("c/n", "confirm/rollback", Color::Yellow));
+                }
             }
-            right.extend(kb("PgUp/PgDn", "scroll", key_color));
+        },
+        Tab::PaloAlto if app.palo_show_finding_detail => {
+            right.extend(kb("Esc", "close", key_color));
         }
+        Tab::PaloAlto => match app.palo_focus {
+            PaloFocus::Findings => {
+                right.extend(kb("Tab", "→ config", key_color));
+                right.extend(kb("↑↓", "select", key_color));
+                right.extend(kb("Enter", "detail", key_color));
+                right.extend(kb("s", "scan", key_color));
+                right.extend(kb("e", "export", key_color));
+                right.extend(kb("w", "wizard", key_color));
+            }
+            PaloFocus::Controls => {
+                right.extend(kb("Tab", "→ findings", key_color));
+                right.extend(kb("↑↓", "field", key_color));
+                right.extend(kb("Enter", "action/next", key_color));
+                right.extend(kb("s", "scan", key_color));
+                right.extend(kb("e", "export", key_color));
+                right.extend(kb("w", "wizard", key_color));
+            }
+        },
     }
 
     // ── Layout: left flush, right flush ──────────────────────────────────────
@@ -2882,7 +3379,9 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
         " Scan Modules ".to_string()
     };
 
-    let items: Vec<ListItem> = SCAN_MODULES
+    let items: Vec<ListItem> = app
+        .box_type
+        .scan_modules()
         .iter()
         .enumerate()
         .map(|(i, (id, label, _, interval))| {
@@ -2962,7 +3461,8 @@ fn render_scan(f: &mut ratatui::Frame, area: Rect, app: &App) {
         f.render_widget(
             Paragraph::new(msg)
                 .block(findings_block)
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
@@ -3118,13 +3618,20 @@ fn render_finding_detail(
         )));
         for (label, value) in &finding.context {
             let label_width = 16usize;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<width$}", label, width = label_width),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::raw(value),
-            ]));
+            let val_lines: Vec<&str> = value.split('\n').collect();
+            if let Some((first, rest)) = val_lines.split_first() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {:<width$}", label, width = label_width),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::raw(*first),
+                ]));
+                let indent = " ".repeat(label_width + 2);
+                for r in rest {
+                    lines.push(Line::from(vec![Span::raw(indent.clone()), Span::raw(*r)]));
+                }
+            }
         }
         lines.push(Line::from(""));
     }
@@ -3201,7 +3708,7 @@ fn render_finding_detail(
         },
     ]));
 
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// Very simple word-wrapper: splits on spaces, respects `width`.
@@ -3238,12 +3745,12 @@ fn render_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    let cols_per_row = if area.width > 180 {
-        3
-    } else if area.width > 120 {
-        2
-    } else {
+    let cols_per_row = if app.box_type == BoxType::Router || area.width <= 140 {
         1
+    } else if area.width > 180 {
+        3
+    } else {
+        2
     };
 
     let rows_needed = pane_count.div_ceil(cols_per_row);
@@ -3318,7 +3825,7 @@ fn render_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
                 .map(|ll| Line::from(Span::styled(ll.text.clone(), ll.style)))
                 .collect();
 
-            f.render_widget(Paragraph::new(lines), inner);
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
     }
 }
@@ -3429,7 +3936,7 @@ fn render_hardening(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 Line::from(Span::styled(s.clone(), style))
             })
             .collect();
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -3514,7 +4021,8 @@ fn render_monitor(f: &mut ratatui::Frame, area: Rect, app: &App) {
         f.render_widget(
             Paragraph::new(msg)
                 .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
@@ -3563,7 +4071,7 @@ fn render_monitor(f: &mut ratatui::Frame, area: Rect, app: &App) {
             })
             .collect();
 
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -3586,7 +4094,9 @@ fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
         Style::default().fg(Color::Blue)
     };
 
-    let items: Vec<ListItem> = BACKUP_STEPS
+    let items: Vec<ListItem> = app
+        .box_type
+        .backup_steps()
         .iter()
         .enumerate()
         .map(|(i, (_id, label))| {
@@ -3636,7 +4146,8 @@ fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
         f.render_widget(
             Paragraph::new(msg)
                 .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
@@ -3664,7 +4175,7 @@ fn render_backups(f: &mut ratatui::Frame, area: Rect, app: &App) {
             })
             .collect();
 
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -3737,7 +4248,8 @@ fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
         f.render_widget(
             Paragraph::new(msg)
                 .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
@@ -3765,7 +4277,7 @@ fn render_service_restore(f: &mut ratatui::Frame, area: Rect, app: &App) {
             })
             .collect();
 
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -3806,7 +4318,7 @@ fn render_user_input_modal(f: &mut ratatui::Frame, area: Rect, buf: &str) {
             Style::default().fg(Color::DarkGray),
         )),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 /// Run an interactive selection loop to pick the competition box type.
@@ -3836,6 +4348,93 @@ fn select_box_type(
                 KeyCode::Enter => return Ok(options[selected]),
                 KeyCode::Char('q') => {
                     return Err(anyhow::anyhow!("Quit before selecting box type"));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Interactive modal dialog prompting for CCDC team number [0-20] at startup.
+fn prompt_team_number(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    detected_team: Option<u8>,
+) -> anyhow::Result<u8> {
+    let default_val = detected_team.unwrap_or(0).to_string();
+    let mut input = default_val;
+    let mut error_msg: Option<String> = None;
+
+    loop {
+        terminal.draw(|f| {
+            let area = f.area();
+            let inner = crate::wizards::modal_popup(f, area, 50, 25, " CCDC Team Number Setup ");
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Length(3),
+                    Constraint::Length(2),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            f.render_widget(
+                Paragraph::new("Enter Team Number [0-20] (0 = Practice, 1-20 = Competition):")
+                    .style(Style::default().fg(Color::Cyan)),
+                rows[0],
+            );
+
+            let border_style = if error_msg.is_some() {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
+            f.render_widget(
+                Paragraph::new(input.as_str()).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(border_style),
+                ),
+                rows[1],
+            );
+
+            if let Some(ref err) = error_msg {
+                f.render_widget(
+                    Paragraph::new(err.as_str()).style(Style::default().fg(Color::Red)),
+                    rows[2],
+                );
+            }
+
+            f.render_widget(
+                Paragraph::new("[Enter] Confirm   [Backspace] Edit")
+                    .style(Style::default().fg(Color::DarkGray)),
+                rows[3],
+            );
+        })?;
+
+        if event::poll(Duration::from_millis(200))?
+            && let Event::Key(key) = event::read()?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    if let Ok(t) = input.trim().parse::<u8>()
+                        && t <= 20
+                    {
+                        return Ok(t);
+                    } else {
+                        error_msg = Some("Invalid team! Must be 0 to 20.".into());
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    error_msg = None;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 3 => {
+                    input.push(c);
+                    error_msg = None;
                 }
                 _ => {}
             }
@@ -3993,6 +4592,8 @@ fn render_router_config_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RouterC
     let title = match dlg.step {
         RouterDialogStep::Harden => " Phase 1: Router Hardening Configuration ",
         RouterDialogStep::ConsoleLockdown => " Phase 2: Console Lockdown (Nuke SSH) ",
+        RouterDialogStep::RestoreNat => " Restore NAT Baseline on Router ",
+        RouterDialogStep::RotatePasswords => " Dual Password Rotation & SSH Key Sanitization ",
     };
     let inner = modal_popup(f, area, 65, 75, title);
 
@@ -4058,7 +4659,7 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
     let countdown = crate::router::format_countdown(remaining_secs);
 
     let title = format!(" VyOS Confirmation Required [Rollback in {}] ", countdown);
-    let inner = modal_popup(f, area, 65, 55, &title);
+    let inner = modal_popup(f, area, 70, 55, &title);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -4133,6 +4734,11 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
         ),
         Span::raw("keep changes (confirm + save)   "),
         Span::styled(
+            "[n] ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("cancel & rollback now   "),
+        Span::styled(
             "[Esc] ",
             Style::default()
                 .fg(Color::DarkGray)
@@ -4145,9 +4751,14 @@ fn render_router_confirm_modal(f: &mut ratatui::Frame, area: Rect, pending: &Rou
 
 /// Render the Router tab: operations list on the left, output log on the right.
 fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
+    let ratio = if area.width <= 130 {
+        [Constraint::Percentage(32), Constraint::Percentage(68)]
+    } else {
+        [Constraint::Percentage(38), Constraint::Percentage(62)]
+    };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .constraints(ratio)
         .split(area);
 
     let (list_title, list_border) = if app.router_running {
@@ -4163,6 +4774,11 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
         let countdown = crate::router::format_countdown(remaining);
         (
             format!(" VyOS Operations [⚠ PENDING: {} — press 'c'] ", countdown),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if app.router_focus == RouterFocus::Operations {
+        (
+            " VyOS Operations ".to_string(),
             Style::default().fg(Color::Yellow),
         )
     } else {
@@ -4227,16 +4843,23 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
     // Right: output log
     let log_title = if app.router_log_scroll > 0 {
         format!(
-            " Output [Scrolled +{}] (PgUp/PgDn / [/]: scroll, End: bottom) ",
+            " Output [Scrolled +{}] (↑↓: scroll, End: bottom) ",
             app.router_log_scroll
         )
+    } else if app.router_focus == RouterFocus::Log {
+        " Output [↑↓: scroll, End: bottom] ".to_string()
     } else {
-        " Output [PgUp/PgDn / [/]: scroll] ".to_string()
+        " Output ".to_string()
+    };
+    let log_border = if app.router_focus == RouterFocus::Log {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::Cyan)
     };
     let log_block = Block::default()
         .title(log_title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(log_border);
 
     if app.router_log.is_empty() {
         let msg = if app.router_running {
@@ -4247,7 +4870,8 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
         f.render_widget(
             Paragraph::new(msg)
                 .block(log_block)
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
@@ -4264,12 +4888,15 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
             .skip(start)
             .take(visible)
             .map(|s| {
-                let style = if s.starts_with('✓') || s.contains("[ OK ]") {
+                let style = if s.starts_with('✓') || s.contains("[ OK ]") || s.contains("PROOF:")
+                {
                     Style::default().fg(Color::Green)
                 } else if s.starts_with('✗') || s.contains("[ERR ]") || s.contains("ERROR") {
                     Style::default().fg(Color::Red)
-                } else if s.starts_with('→') || s.contains("[INFO]") {
+                } else if s.starts_with('→') || s.contains("[INFO]") || s.contains("[RESTORE]") {
                     Style::default().fg(Color::Cyan)
+                } else if s.contains("[CMD]") {
+                    Style::default().fg(Color::Magenta)
                 } else if s.contains("[WARN]") || s.contains("[!]") {
                     Style::default().fg(Color::Yellow)
                 } else {
@@ -4279,7 +4906,7 @@ fn render_router(f: &mut ratatui::Frame, area: Rect, app: &App) {
             })
             .collect();
 
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 }
 
@@ -4289,13 +4916,8 @@ mod tests {
     use crate::core::BoxType;
 
     #[test]
-    fn non_router_tabs_exclude_router_and_include_service_restore() {
-        for bt in [
-            BoxType::Web,
-            BoxType::Mail,
-            BoxType::Splunk,
-            BoxType::General,
-        ] {
+    fn server_tabs_include_service_restore() {
+        for bt in [BoxType::Web, BoxType::Mail, BoxType::Splunk] {
             let tabs = Tab::for_box_type(bt);
             assert_eq!(tabs.len(), 8, "Expected 8 tabs for {:?}", bt);
             assert_eq!(
@@ -4312,6 +4934,7 @@ mod tests {
                 ]
             );
             assert!(!tabs.contains(&Tab::Router));
+            assert!(!tabs.contains(&Tab::PaloAlto));
             assert_eq!(tabs[0], Tab::Dashboard);
             assert_eq!(tabs[1], Tab::Logs);
             assert_eq!(tabs[7], Tab::ServiceRestore);
@@ -4330,39 +4953,147 @@ mod tests {
     }
 
     #[test]
-    fn router_tabs_move_router_to_tab_2_and_hide_service_restore() {
-        let tabs = Tab::for_box_type(BoxType::Router);
-        assert_eq!(tabs.len(), 8, "Router should have 8 total accessible tabs");
+    fn workstation_tabs_replace_service_restore_with_palo_alto() {
+        let ws_tabs = Tab::for_box_type(BoxType::General);
+        assert_eq!(ws_tabs.len(), 8, "Expected 8 tabs for General/Workstation");
         assert_eq!(
-            tabs,
+            ws_tabs,
             &[
                 Tab::Dashboard,
-                Tab::Router,
                 Tab::Logs,
                 Tab::Scan,
                 Tab::Hardening,
                 Tab::Backups,
                 Tab::Monitor,
                 Tab::Tools,
+                Tab::PaloAlto,
+            ]
+        );
+        assert!(!ws_tabs.contains(&Tab::ServiceRestore));
+        assert!(!ws_tabs.contains(&Tab::Router));
+        assert_eq!(ws_tabs[0], Tab::Dashboard);
+        assert_eq!(ws_tabs[1], Tab::Logs);
+        assert_eq!(ws_tabs[7], Tab::PaloAlto);
+
+        assert_eq!(Tab::from_digit('1', BoxType::General), Some(Tab::Dashboard));
+        assert_eq!(Tab::from_digit('8', BoxType::General), Some(Tab::PaloAlto));
+        assert_eq!(Tab::from_digit('9', BoxType::General), None);
+
+        assert_eq!(Tab::digit_for(Tab::PaloAlto, BoxType::General), Some('8'));
+        assert_eq!(Tab::digit_for(Tab::ServiceRestore, BoxType::General), None);
+        assert_eq!(Tab::digit_for(Tab::PaloAlto, BoxType::Web), None);
+        assert_eq!(Tab::digit_for(Tab::PaloAlto, BoxType::Router), None);
+    }
+
+    #[test]
+    fn router_tabs_move_router_to_tab_4_and_hide_service_restore() {
+        let tabs = Tab::for_box_type(BoxType::Router);
+        assert_eq!(tabs.len(), 7, "Router should have 7 total accessible tabs");
+        assert_eq!(
+            tabs,
+            &[
+                Tab::Dashboard,
+                Tab::Logs,
+                Tab::Scan,
+                Tab::Router,
+                Tab::Backups,
+                Tab::Monitor,
+                Tab::Tools,
             ]
         );
         assert!(!tabs.contains(&Tab::ServiceRestore));
+        assert!(!tabs.contains(&Tab::Hardening));
         assert_eq!(tabs[0], Tab::Dashboard);
-        assert_eq!(tabs[1], Tab::Router);
-        assert_eq!(tabs[2], Tab::Logs);
-        assert_eq!(tabs[7], Tab::Tools);
+        assert_eq!(tabs[1], Tab::Logs);
+        assert_eq!(tabs[2], Tab::Scan);
+        assert_eq!(tabs[3], Tab::Router);
+        assert_eq!(tabs[6], Tab::Tools);
 
         assert_eq!(Tab::from_digit('1', BoxType::Router), Some(Tab::Dashboard));
-        assert_eq!(Tab::from_digit('2', BoxType::Router), Some(Tab::Router));
-        assert_eq!(Tab::from_digit('3', BoxType::Router), Some(Tab::Logs));
-        assert_eq!(Tab::from_digit('4', BoxType::Router), Some(Tab::Scan));
-        assert_eq!(Tab::from_digit('5', BoxType::Router), Some(Tab::Hardening));
-        assert_eq!(Tab::from_digit('6', BoxType::Router), Some(Tab::Backups));
-        assert_eq!(Tab::from_digit('7', BoxType::Router), Some(Tab::Monitor));
-        assert_eq!(Tab::from_digit('8', BoxType::Router), Some(Tab::Tools));
+        assert_eq!(Tab::from_digit('2', BoxType::Router), Some(Tab::Logs));
+        assert_eq!(Tab::from_digit('3', BoxType::Router), Some(Tab::Scan));
+        assert_eq!(Tab::from_digit('4', BoxType::Router), Some(Tab::Router));
+        assert_eq!(Tab::from_digit('5', BoxType::Router), Some(Tab::Backups));
+        assert_eq!(Tab::from_digit('6', BoxType::Router), Some(Tab::Monitor));
+        assert_eq!(Tab::from_digit('7', BoxType::Router), Some(Tab::Tools));
+        assert_eq!(Tab::from_digit('8', BoxType::Router), None);
         assert_eq!(Tab::from_digit('9', BoxType::Router), None);
         assert_eq!(Tab::from_digit('0', BoxType::Router), None);
-        assert_eq!(Tab::from_digit('a', BoxType::Router), None);
+
+        assert_eq!(Tab::digit_for(Tab::Dashboard, BoxType::Router), Some('1'));
+        assert_eq!(Tab::digit_for(Tab::Logs, BoxType::Router), Some('2'));
+        assert_eq!(Tab::digit_for(Tab::Scan, BoxType::Router), Some('3'));
+        assert_eq!(Tab::digit_for(Tab::Router, BoxType::Router), Some('4'));
+        assert_eq!(Tab::digit_for(Tab::Backups, BoxType::Router), Some('5'));
+        assert_eq!(Tab::digit_for(Tab::Monitor, BoxType::Router), Some('6'));
+        assert_eq!(Tab::digit_for(Tab::Tools, BoxType::Router), Some('7'));
+        assert_eq!(Tab::digit_for(Tab::Hardening, BoxType::Router), None);
+        assert_eq!(Tab::digit_for(Tab::ServiceRestore, BoxType::Router), None);
+
+        assert_eq!(Tab::digit_for(Tab::Scan, BoxType::Web), Some('3'));
+        assert_eq!(Tab::digit_for(Tab::Hardening, BoxType::Web), Some('4'));
+    }
+
+    #[test]
+    fn general_box_tools_wizard_selection_identifies_palo_alto() {
+        let wizards = crate::tools::catalog::wizards_for_box_type(BoxType::General);
+        let pa_idx = wizards.iter().position(|w| w.name == "palo_alto_audit");
+        assert!(
+            pa_idx.is_some(),
+            "Palo Alto wizard should exist for General"
+        );
+        let idx = pa_idx.unwrap();
+        assert_eq!(wizards[idx].name, "palo_alto_audit");
+    }
+
+    fn test_app(team: Option<u8>) -> App {
+        let (tx, rx) = mpsc::channel();
+        let log_dashboard = LogDash {
+            box_type: BoxType::General,
+            panes: Vec::new(),
+            active: 0,
+        };
+        App::new(BoxType::General, log_dashboard, tx, rx, None, team)
+    }
+
+    #[test]
+    fn palo_scan_empty_or_missing_xml_directs_to_wizard() {
+        let mut app = test_app(Some(2));
+        app.palo_config_path.clear();
+        app.run_palo_scan();
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
+        assert!(*is_err);
+        assert!(msg.contains("Press [w]"));
+
+        app.palo_config_path = "/nonexistent/palo/running-config.xml".to_string();
+        app.run_palo_scan();
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
+        assert!(*is_err);
+        assert!(msg.contains("not found"));
+        assert!(msg.contains("Press [w]"));
+    }
+
+    #[test]
+    fn palo_scan_prompts_export_after_finding_remediations() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/palo_alto/drift_public_destinations.xml");
+        let mut app = test_app(Some(1));
+        app.palo_config_path = fixture.to_string_lossy().into_owned();
+        app.run_palo_scan();
+
+        let (msg, is_err) = app
+            .palo_status_msg
+            .as_ref()
+            .expect("status message expected");
+        assert!(!*is_err);
+        assert!(msg.contains("press [e] to export remediation script"));
+        assert!(msg.contains(crate::tools::palo_alto::PA_OUTPUT_DIR));
     }
 }
 

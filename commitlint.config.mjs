@@ -21,6 +21,8 @@ export default {
         "deps",
         "tests",
         "router",
+        "palo-alto",
+        "tui",
       ],
     ],
     // Subject wording is a style preference, not something worth failing a

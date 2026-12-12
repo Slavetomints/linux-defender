@@ -5,7 +5,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
-use crate::tools::catalog::{ALL_TOOLS, ALL_WIZARDS};
+use crate::core::BoxType;
+use crate::tools::catalog::{ALL_TOOLS, wizards_for_box_type};
 use crate::tools::downloader::{is_installed, stored_sha256};
 
 /// Which item the cursor is on in the Tools tab.
@@ -13,14 +14,14 @@ use crate::tools::downloader::{is_installed, stored_sha256};
 pub enum SelectedTool {
     /// Index into `ALL_TOOLS`.
     Binary(usize),
-    /// Index into `ALL_WIZARDS`.
+    /// Index into the box-type-specific wizard slice.
     Wizard(usize),
 }
 
 impl SelectedTool {
-    /// Total navigable rows: binaries + wizards.
-    pub fn total() -> usize {
-        ALL_TOOLS.len() + ALL_WIZARDS.len()
+    /// Total navigable rows: binaries + wizards for the given box type.
+    pub fn total(box_type: BoxType) -> usize {
+        ALL_TOOLS.len() + wizards_for_box_type(box_type).len()
     }
 
     /// Build from a flat cursor position (binaries first, then wizards).
@@ -48,6 +49,8 @@ pub fn render(
     selected: SelectedTool,
     download_status: Option<&str>,
     nft_config: Option<&str>,
+    nft_scroll: usize,
+    box_type: BoxType,
 ) {
     // When a firewall config exists, split horizontally: tool list on left, config on right.
     let (list_area, config_area) = if nft_config.is_some() {
@@ -65,22 +68,28 @@ pub fn render(
         .constraints([Constraint::Min(0), Constraint::Length(3)])
         .split(list_area);
 
-    render_tool_list(f, rows[0], selected, download_status);
-    render_help(f, rows[1], selected);
+    render_tool_list(f, rows[0], selected, download_status, box_type);
+    render_help(f, rows[1], selected, box_type);
 
     if let (Some(cfg_area), Some(cfg)) = (config_area, nft_config) {
-        render_nft_config(f, cfg_area, cfg);
+        render_nft_config(f, cfg_area, cfg, nft_scroll);
     }
 }
 
-/// Render the list of downloadable tools with download-status annotation.
+/// Render the list of downloadable tools with download-status annotation and stateful scrolling.
 fn render_tool_list(
     f: &mut Frame,
     area: Rect,
     selected: SelectedTool,
     download_status: Option<&str>,
+    box_type: BoxType,
 ) {
+    let wizards = wizards_for_box_type(box_type);
     let mut items: Vec<ListItem> = Vec::new();
+    let selected_flat_idx = match selected {
+        SelectedTool::Binary(idx) => 1 + idx,
+        SelectedTool::Wizard(idx) => 2 + ALL_TOOLS.len() + idx,
+    };
 
     // ── Binary tools ──────────────────────────────────────────────────────────
     items.push(ListItem::new(Line::from(Span::styled(
@@ -164,7 +173,7 @@ fn render_tool_list(
         Style::default().fg(Color::DarkGray),
     ))));
 
-    for (idx, wizard) in ALL_WIZARDS.iter().enumerate() {
+    for (idx, wizard) in wizards.iter().enumerate() {
         let is_sel = selected == SelectedTool::Wizard(idx);
         let base = if is_sel {
             Style::default()
@@ -188,12 +197,24 @@ fn render_tool_list(
         items.push(maybe_highlight(ListItem::new(line), is_sel));
     }
 
+    let visible_height = area.height.saturating_sub(2) as usize;
+    let display_items: Vec<ListItem> = if items.len() > visible_height && visible_height > 0 {
+        let start = if selected_flat_idx >= visible_height {
+            (selected_flat_idx + 1).saturating_sub(visible_height)
+        } else {
+            0
+        };
+        items.into_iter().skip(start).take(visible_height).collect()
+    } else {
+        items
+    };
+
     let block = Block::default()
         .title(" Tools ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Blue));
 
-    f.render_widget(List::new(items).block(block), area);
+    f.render_widget(List::new(display_items).block(block), area);
 }
 
 /// Apply a highlight background to `item` if `selected` is true.
@@ -206,11 +227,11 @@ fn maybe_highlight(item: ListItem, selected: bool) -> ListItem {
 }
 
 /// Render contextual key-binding help for the currently selected tool.
-fn render_help(f: &mut Frame, area: Rect, selected: SelectedTool) {
+fn render_help(f: &mut Frame, area: Rect, selected: SelectedTool, box_type: BoxType) {
     let lines = match selected {
         SelectedTool::Binary(_) => vec![Line::from(vec![
             Span::styled(
-                " [↑↓] ",
+                " [Up/Down] ",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -228,29 +249,36 @@ fn render_help(f: &mut Frame, area: Rect, selected: SelectedTool) {
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "run nftbuild  ⚠ APPLIES FIREWALL RULES IMMEDIATELY",
+                "run nftbuild  [!] APPLIES FIREWALL RULES IMMEDIATELY",
                 Style::default().fg(Color::Red),
             ),
         ])],
-        SelectedTool::Wizard(_) => vec![Line::from(vec![
-            Span::styled(
-                " [↑↓] ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("navigate   ", Style::default().fg(Color::White)),
-            Span::styled(
-                "[r] ",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "open wizard (interactive, stays in TUI)",
-                Style::default().fg(Color::White),
-            ),
-        ])],
+        SelectedTool::Wizard(idx) => {
+            let wizards = wizards_for_box_type(box_type);
+            let action_desc = if wizards.get(idx).map(|w| w.name) == Some("palo_alto_audit")
+                && box_type == BoxType::General
+            {
+                "forward to Palo Alto tab [8]"
+            } else {
+                "open wizard (interactive, stays in TUI)"
+            };
+            vec![Line::from(vec![
+                Span::styled(
+                    " [Up/Down] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("navigate   ", Style::default().fg(Color::White)),
+                Span::styled(
+                    "[Enter/r] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(action_desc, Style::default().fg(Color::White)),
+            ])]
+        }
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -258,8 +286,8 @@ fn render_help(f: &mut Frame, area: Rect, selected: SelectedTool) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Render the applied nftables ruleset in the right pane.
-fn render_nft_config(f: &mut Frame, area: Rect, config: &str) {
+/// Render the applied nftables ruleset in the right pane with scroll support.
+fn render_nft_config(f: &mut Frame, area: Rect, config: &str, scroll: usize) {
     let lines: Vec<Line> = config
         .lines()
         .map(|l| {
@@ -279,8 +307,11 @@ fn render_nft_config(f: &mut Frame, area: Rect, config: &str) {
         .collect();
 
     let block = Block::default()
-        .title(" Firewall Ruleset (active) ")
+        .title(" Firewall Ruleset (active) — [PgUp/PgDn] to scroll ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Green));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    let p = Paragraph::new(lines)
+        .block(block)
+        .scroll((scroll as u16, 0));
+    f.render_widget(p, area);
 }

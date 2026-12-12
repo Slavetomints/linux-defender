@@ -428,8 +428,8 @@ set rulebase dos rules MSSQL-DOS service [ any ]
 set rulebase dos rules MSSQL-DOS action protect
 set rulebase dos rules MSSQL-DOS protection aggregate profile CCDC_Protection
 
-set rulebase dos rules ProtectDefault from [ any ]
-set rulebase dos rules ProtectDefault to [ any ]
+set rulebase dos rules ProtectDefault from zone [ any ]
+set rulebase dos rules ProtectDefault to zone [ any ]
 set rulebase dos rules ProtectDefault source [ any ]
 set rulebase dos rules ProtectDefault destination [ any ]
 set rulebase dos rules ProtectDefault service [ any ]

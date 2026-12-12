@@ -74,6 +74,26 @@ const SAMPLE_CLEAN_BASELINE_XML: &str = r#"<?xml version="1.0"?>
                   <action>allow</action>
                   <disabled>no</disabled>
                 </entry>
+                <entry name="AllowSplunk-NTP-AppID">
+                  <from><member>any</member></from>
+                  <to><member>Internal</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>SplunkPrivate</member></destination>
+                  <service><member>application-default</member></service>
+                  <application><member>ntp</member></application>
+                  <action>allow</action>
+                  <disabled>no</disabled>
+                </entry>
+                <entry name="AllowSplunk-NTP-CustomFallback">
+                  <from><member>any</member></from>
+                  <to><member>Internal</member></to>
+                  <source><member>any</member></source>
+                  <destination><member>SplunkPrivate</member></destination>
+                  <service><member>svc-ntp</member></service>
+                  <application><member>any</member></application>
+                  <action>allow</action>
+                  <disabled>no</disabled>
+                </entry>
                 <entry name="AllowAD-AppID">
                   <from><member>External</member></from>
                   <to><member>Internal</member></to>

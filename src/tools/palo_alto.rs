@@ -1,7 +1,7 @@
 //! Palo Alto PA-VM firewall XML config audit, API keygen, and drift remediation engine.
 //!
 //! Provides zero-dependency XML parsing of exported PAN-OS configuration files,
-//! auditing against 22 scored CCDC services across 5 internal hosts, detection of
+//! auditing against 23 scored CCDC services across 5 internal hosts, detection of
 //! public destination mismatches, redundant static NAT rules, disabled scored rules,
 //! rogue allow rules, and generation of executable PAN-OS CLI remediation scripts.
 
@@ -38,7 +38,7 @@ pub struct ScoredHostDef {
     pub default_target: &'static str,
 }
 
-/// Curated mapping of the 22 scored services across 5 internal hosts in MWCCDC.
+/// Curated mapping of the 23 scored services across 5 internal hosts in MWCCDC.
 pub const SCORED_HOST_DEFS: &[ScoredHostDef] = &[
     ScoredHostDef {
         host_name: "Rocky Ecom",
@@ -77,10 +77,18 @@ pub const SCORED_HOST_DEFS: &[ScoredHostDef] = &[
             "splunk-web",
             "splunk-mgmt",
             "splunk-query",
+            "splunk-ntp",
             "splunk-ping",
         ],
-        rule_names: &["AllowSplunk-SSH-AppID", "AllowSplunk-WebMgmt-AppID"],
-        fallback_names: &["AllowSplunk-CustomFallback"],
+        rule_names: &[
+            "AllowSplunk-SSH-AppID",
+            "AllowSplunk-WebMgmt-AppID",
+            "AllowSplunk-NTP-AppID",
+        ],
+        fallback_names: &[
+            "AllowSplunk-CustomFallback",
+            "AllowSplunk-NTP-CustomFallback",
+        ],
         default_target: "SplunkPrivate",
     },
     ScoredHostDef {
@@ -119,6 +127,8 @@ pub const BASELINE_APPROVED_RULES: &[&str] = &[
     "AllowEmail-AppID",
     "AllowSplunk-SSH-AppID",
     "AllowSplunk-WebMgmt-AppID",
+    "AllowSplunk-NTP-AppID",
+    "AllowSplunk-NTP-CustomFallback",
     "AllowAD-AppID",
     "AllowMSSQL-AppID",
     "AllowNTP-To-AD-AppID",
@@ -151,6 +161,8 @@ pub const REQUIRED_SCORED_RULES: &[&str] = &[
     "AllowEmail-AppID",
     "AllowSplunk-SSH-AppID",
     "AllowSplunk-WebMgmt-AppID",
+    "AllowSplunk-NTP-AppID",
+    "AllowSplunk-NTP-CustomFallback",
     "AllowAD-AppID",
     "AllowMSSQL-AppID",
 ];
@@ -1169,7 +1181,7 @@ pub fn extract_interfaces(root: &XmlNode, zones: &[ZoneConfig]) -> Vec<Interface
     interfaces
 }
 
-/// Audit parsed PAN-OS XML tree against baseline rules, 22 scored services, and security posture.
+/// Audit parsed PAN-OS XML tree against baseline rules, 23 scored services, and security posture.
 pub fn audit_config(root: &XmlNode, _team: Option<u8>) -> Vec<PaloAltoFinding> {
     let mut findings = Vec::new();
     let sec_rules = extract_security_rules(root);
@@ -2474,8 +2486,8 @@ pub fn generate_default_config(opts: &DefaultConfigOptions) -> Result<String> {
         }
 
         for cmd in [
-            "set rulebase dos rules ProtectDefault from [ any ]",
-            "set rulebase dos rules ProtectDefault to [ any ]",
+            "set rulebase dos rules ProtectDefault from zone [ any ]",
+            "set rulebase dos rules ProtectDefault to zone [ any ]",
             "set rulebase dos rules ProtectDefault source [ any ]",
             "set rulebase dos rules ProtectDefault destination [ any ]",
             "set rulebase dos rules ProtectDefault service [ any ]",
@@ -2568,5 +2580,26 @@ mod tests {
         assert!(!out.contains("update-schedule"));
         // Splunk NTP custom rule is unconditionally enabled for scoring reliability
         assert!(out.contains("AllowSplunk-NTP-CustomFallback"));
+    }
+
+    #[test]
+    fn dos_rules_use_consistent_from_zone_to_zone_syntax() {
+        let out = generate_default_config(&DefaultConfigOptions::with_team(1)).unwrap();
+        assert!(out.contains("set rulebase dos rules Ecomm-DOS from zone External"));
+        assert!(out.contains("set rulebase dos rules Ecomm-DOS to zone Internal"));
+        assert!(out.contains("set rulebase dos rules ProtectDefault from zone [ any ]"));
+        assert!(out.contains("set rulebase dos rules ProtectDefault to zone [ any ]"));
+        assert!(!out.contains("set rulebase dos rules ProtectDefault from [ any ]"));
+        assert!(!out.contains("set rulebase dos rules ProtectDefault to [ any ]"));
+    }
+
+    #[test]
+    fn baseline_and_scored_defs_include_splunk_ntp_rules() {
+        let total_services: usize = SCORED_HOST_DEFS.iter().map(|h| h.services.len()).sum();
+        assert_eq!(total_services, 23);
+        assert!(BASELINE_APPROVED_RULES.contains(&"AllowSplunk-NTP-AppID"));
+        assert!(BASELINE_APPROVED_RULES.contains(&"AllowSplunk-NTP-CustomFallback"));
+        assert!(REQUIRED_SCORED_RULES.contains(&"AllowSplunk-NTP-AppID"));
+        assert!(REQUIRED_SCORED_RULES.contains(&"AllowSplunk-NTP-CustomFallback"));
     }
 }

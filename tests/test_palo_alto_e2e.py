@@ -71,6 +71,16 @@ class TestPaloAltoBaselineGenerator(unittest.TestCase):
         ):
             self.assertIn(target, out)
 
+    def test_dos_rules_use_from_zone_and_to_zone_syntax(self):
+        """Verify all DoS rules including ProtectDefault use 'from zone' / 'to zone' syntax."""
+        out = build_default_config(team=1)
+        self.assertIn("set rulebase dos rules Ecomm-DOS from zone External", out)
+        self.assertIn("set rulebase dos rules Ecomm-DOS to zone Internal", out)
+        self.assertIn("set rulebase dos rules ProtectDefault from zone [ any ]", out)
+        self.assertIn("set rulebase dos rules ProtectDefault to zone [ any ]", out)
+        self.assertNotIn("set rulebase dos rules ProtectDefault from [ any ]", out)
+        self.assertNotIn("set rulebase dos rules ProtectDefault to [ any ]", out)
+
     def test_feature_toggles_disable_blocks(self):
         """Verify disabling optional flags omits corresponding rules and profiles."""
         out = build_default_config(

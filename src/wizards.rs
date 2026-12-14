@@ -13,6 +13,8 @@ pub mod paranoia;
 pub mod sliver_hunt;
 /// Splunk Universal Forwarder deployment wizard.
 pub mod splunk_forwarder;
+/// Mail AD integration (SSSD) check and repair wizard.
+pub mod sssd_mail;
 
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +49,8 @@ pub enum ActiveWizard {
     Paranoia(paranoia::ParanoiaWizard),
     /// Sliver C2 implant hunter wizard.
     SliverHunt(sliver_hunt::SliverHuntWizard),
+    /// Mail AD integration (SSSD) wizard.
+    SssdMail(sssd_mail::SssdMailWizard),
 }
 
 impl ActiveWizard {
@@ -65,6 +69,7 @@ impl ActiveWizard {
             5 => Some(ActiveWizard::SliverHunt(
                 sliver_hunt::SliverHuntWizard::new(),
             )),
+            6 => Some(ActiveWizard::SssdMail(sssd_mail::SssdMailWizard::new())),
             _ => None,
         }
     }
@@ -78,6 +83,7 @@ impl ActiveWizard {
             ActiveWizard::SplunkForwarder(w) => w.render(f, area),
             ActiveWizard::Paranoia(w) => w.render(f, area),
             ActiveWizard::SliverHunt(w) => w.render(f, area),
+            ActiveWizard::SssdMail(w) => w.render(f, area),
         }
     }
 
@@ -90,6 +96,7 @@ impl ActiveWizard {
             ActiveWizard::SplunkForwarder(w) => w.handle_key(key),
             ActiveWizard::Paranoia(w) => w.handle_key(key),
             ActiveWizard::SliverHunt(w) => w.handle_key(key),
+            ActiveWizard::SssdMail(w) => w.handle_key(key),
         }
     }
 }
@@ -271,6 +278,17 @@ pub(crate) fn spawn_to_log(
     log: &Arc<Mutex<Vec<String>>>,
     done: &Arc<Mutex<bool>>,
 ) -> std::io::Result<ChildGuard> {
+    spawn_to_log_env(args, &[], log, done)
+}
+
+/// [`spawn_to_log`] with extra environment variables for the child, the
+/// way to hand it a secret without putting it on its command line.
+pub(crate) fn spawn_to_log_env(
+    args: &[String],
+    env: &[(&str, String)],
+    log: &Arc<Mutex<Vec<String>>>,
+    done: &Arc<Mutex<bool>>,
+) -> std::io::Result<ChildGuard> {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
@@ -280,6 +298,7 @@ pub(crate) fn spawn_to_log(
         .ok_or_else(|| std::io::Error::other("empty command"))?;
     let mut child = std::process::Command::new(program)
         .args(rest)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         // stdin=null so a password prompt fails fast rather than hanging.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -506,6 +525,20 @@ mod tests {
                 Duration::from_secs(3)
             ),
             "background member of the group is gone"
+        );
+    }
+
+    #[test]
+    fn every_catalog_wizard_opens() {
+        for (i, def) in crate::tools::catalog::ALL_WIZARDS.iter().enumerate() {
+            assert!(
+                ActiveWizard::new(i, BoxType::General).is_some(),
+                "{} at {i} has no ActiveWizard arm",
+                def.name
+            );
+        }
+        assert!(
+            ActiveWizard::new(crate::tools::catalog::ALL_WIZARDS.len(), BoxType::General).is_none()
         );
     }
 

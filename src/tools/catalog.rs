@@ -90,7 +90,14 @@ pub const WIZARD_SLIVER_HUNT: WizardDef = WizardDef {
     description: "Hunt (and optionally kill) Sliver C2 implants via YARA + heuristics",
 };
 
-/// Every TUI wizard available in the Tools tab.
+/// Mail AD integration (SSSD) check and repair wizard.
+pub const WIZARD_SSSD_MAIL: WizardDef = WizardDef {
+    name: "sssd_mail",
+    description: "Check the mail box's AD integration and repair what drifted (SSSD, PAM, Dovecot, Postfix)",
+};
+
+/// Every TUI wizard available in the Tools tab. The order is the index
+/// `ActiveWizard::new` matches on.
 pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_FAIL2BAN,
     &WIZARD_FIREWALL,
@@ -98,4 +105,5 @@ pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_SPLUNK,
     &WIZARD_PARANOIA,
     &WIZARD_SLIVER_HUNT,
+    &WIZARD_SSSD_MAIL,
 ];

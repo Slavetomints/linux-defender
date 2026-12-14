@@ -29,6 +29,7 @@ pub mod prestashop;
 pub mod roundcube;
 pub mod splunk;
 pub mod ssh;
+pub mod sssd_mail;
 pub mod webserver;
 
 /// Pre-supplied credentials for web-app restores (avoids blocking stdin prompts).
@@ -116,6 +117,25 @@ pub struct CliArgs {
     /// Keep the backup's DNS servers even when the topology names others
     #[arg(long)]
     pub network_keep_backup_dns: bool,
+
+    /// Check the mail box's AD integration (SSSD, Kerberos, PAM, Dovecot and
+    /// Postfix auth) against the known-good setup and repair what drifted
+    #[arg(long)]
+    pub sssd_mail: bool,
+
+    /// With --sssd-mail: report drift, change nothing
+    #[arg(long)]
+    pub sssd_mail_check: bool,
+
+    /// With --sssd-mail: AD account for a rejoin (password from a hidden
+    /// prompt or LINUX_DEFENDER_AD_PASSWORD)
+    #[arg(long)]
+    pub sssd_admin: Option<String>,
+
+    /// With --sssd-mail: AD user to verify lookups and IMAP login with
+    /// (password from a hidden prompt or LINUX_DEFENDER_TEST_PASSWORD)
+    #[arg(long)]
+    pub sssd_test_user: Option<String>,
 }
 
 impl Default for CliArgs {
@@ -139,6 +159,10 @@ impl Default for CliArgs {
             network_timeout: 120,
             network_from: None,
             network_keep_backup_dns: false,
+            sssd_mail: false,
+            sssd_mail_check: false,
+            sssd_admin: None,
+            sssd_test_user: None,
         }
     }
 }
@@ -161,6 +185,17 @@ pub fn run(
                 timeout_secs: args.network_timeout,
                 from: args.network_from,
                 keep_backup_dns: args.network_keep_backup_dns,
+            },
+        )?;
+    }
+    if args.sssd_mail {
+        ctx.progress("[+] Mail AD integration (SSSD)");
+        sssd_mail::run(
+            ctx,
+            &sssd_mail::Options {
+                check_only: args.sssd_mail_check,
+                admin: args.sssd_admin.clone(),
+                test_user: args.sssd_test_user.clone(),
             },
         )?;
     }

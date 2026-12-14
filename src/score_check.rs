@@ -824,10 +824,14 @@ fn check_smtp_send(host: &str, port: u16, from: &str, to: &str) -> (bool, String
     (true, format!("SMTP send path OK ({from} → {to})"))
 }
 
-/// IMAP functional: LOGIN then SELECT INBOX.
+/// IMAP functional: LOGIN then SELECT INBOX, as the scoring test account.
 fn check_imap_login(host: &str, port: u16, user: &str) -> (bool, String) {
-    let pass_owned = mail_check_pass();
-    let pass: &str = pass_owned;
+    imap_login(host, port, user, mail_check_pass())
+}
+
+/// Log in to IMAP at `host:port` as `user` and select INBOX. The password
+/// travels only over the socket, never on a command line.
+pub fn imap_login(host: &str, port: u16, user: &str, pass: &str) -> (bool, String) {
     let addr = format!("{host}:{port}");
     let Ok(mut s) = (match addr.parse::<SocketAddr>() {
         Ok(sa) => TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT),

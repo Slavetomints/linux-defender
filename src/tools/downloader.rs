@@ -120,13 +120,14 @@ pub fn download(tool: &ToolDef) -> Result<DownloadResult> {
             dest
         }
         InstallMethod::Deb { installed_path } => {
-            let tmp = std::env::temp_dir().join(format!("linux-defender-{}.deb", tool.name));
-            std::fs::write(&tmp, &bytes)?;
+            let package = verified_package_file(&std::env::temp_dir(), tool.name, &bytes, &sha256)?;
             let status = Command::new("dpkg")
-                .args(["-i", &tmp.to_string_lossy()])
+                .arg("-i")
+                .arg(package.path())
                 .status()
                 .map_err(|e| DefenderError::Command(format!("dpkg not found: {e}")))?;
-            let _ = std::fs::remove_file(&tmp);
+            // Dropping the handle removes the file.
+            drop(package);
             if !status.success() {
                 return Err(DefenderError::Command(format!(
                     "dpkg -i exited with status {}",
@@ -188,6 +189,37 @@ pub fn stored_sha256(name: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Write a downloaded package into `dir` for `dpkg -i`, and confirm the file
+/// on disk still hashes to `sha256` (the digest already verified in memory).
+///
+/// The file gets a random name, is created exclusively with mode 0600, and
+/// is removed when the returned handle drops. The old fixed name
+/// (`/tmp/linux-defender-<tool>.deb`) let a local user pre-create the file,
+/// or a symlink, and swap its contents between root's write and dpkg's read.
+fn verified_package_file(
+    dir: &Path,
+    tool: &str,
+    bytes: &[u8],
+    sha256: &str,
+) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("linux-defender-{tool}-"))
+        .suffix(".deb")
+        .tempfile_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let on_disk = hex_sha256(&std::fs::read(file.path())?);
+    if !on_disk.eq_ignore_ascii_case(sha256) {
+        return Err(DefenderError::Command(format!(
+            "{} changed between download and install (sha256 {on_disk}, expected {sha256}); \
+             not installing",
+            file.path().display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Compute a SHA-256 hex digest of `bytes`.
 fn hex_sha256(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -222,6 +254,34 @@ fn fetch_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planted_package_name_is_never_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        // What a local user could pre-create under the old fixed name.
+        let planted = dir.path().join("linux-defender-paranoia.deb");
+        std::fs::write(&planted, b"evil").unwrap();
+
+        let bytes = b"real package bytes";
+        let file =
+            verified_package_file(dir.path(), "paranoia", bytes, &hex_sha256(bytes)).unwrap();
+        assert_ne!(file.path(), planted);
+        assert_eq!(std::fs::read(&planted).unwrap(), b"evil", "left alone");
+        assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
+        let mode = std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let path = file.path().to_path_buf();
+        drop(file);
+        assert!(!path.exists(), "removed after install");
+    }
+
+    #[test]
+    fn a_package_that_does_not_hash_to_the_verified_digest_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wrong = hex_sha256(b"something else");
+        assert!(verified_package_file(dir.path(), "paranoia", b"bytes", &wrong).is_err());
+    }
 
     #[test]
     fn pinned_hash_must_match() {

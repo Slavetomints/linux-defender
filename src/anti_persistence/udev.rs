@@ -44,9 +44,12 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let mut executing = Vec::new();
     for (path, contents) in &files {
         for (line, command) in executing_rules(contents) {
+            // Every program a rule runs is judged, not just the first.
             let mut reasons = suspicious_matches(&command);
-            if references_untrusted_dir(&command) {
+            if crate::core::scan::references_volatile_dir(&command) {
                 reasons.push("runs from a world-writable directory");
+            } else if references_untrusted_dir(&command) {
+                reasons.push("runs from a home directory");
             }
             executing.push(Rule {
                 file: path.clone(),
@@ -118,34 +121,81 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// Rules that execute something, as (full line, extracted command).
+/// Rules that execute something, as (full line, extracted command). A rule
+/// with several `RUN` keys yields one entry per command.
 fn executing_rules(contents: &str) -> Vec<(String, String)> {
     contents
         .lines()
         .filter_map(effective_line)
-        .filter_map(|line| extract_command(line).map(|cmd| (line.to_string(), cmd)))
+        .flat_map(|line| {
+            extract_commands(line)
+                .into_iter()
+                .map(move |cmd| (line.to_string(), cmd))
+        })
         .collect()
 }
 
-/// The command a rule runs, from `RUN+=`, `RUN=`, `PROGRAM=`, or
-/// `IMPORT{program}=`. Returns `None` for rules that only match or relabel.
+/// The command a rule runs, if any (first one). Kept for callers and tests;
+/// see [`extract_commands`].
+#[cfg(test)]
 fn extract_command(line: &str) -> Option<String> {
-    const KEYS: &[&str] = &["RUN+=", "RUN=", "PROGRAM=", "IMPORT{program}="];
+    extract_commands(line).into_iter().next()
+}
 
-    for key in KEYS {
-        if let Some(rest) = line.split(key).nth(1) {
-            let rest = rest.trim_start();
-            let quote = rest.chars().next()?;
-            if quote != '"' && quote != '\'' {
-                continue;
-            }
-            if let Some(end) = rest[1..].find(quote) {
-                return Some(rest[1..1 + end].to_string());
-            }
+/// Every command a rule runs, from `RUN`, `RUN{program}`, `RUN{builtin}`,
+/// `PROGRAM` or `IMPORT{program}` keys with `=`, `+=` or `:=`, spaces allowed
+/// around the operator.
+fn extract_commands(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in split_rule_keys(line) {
+        let part = part.trim();
+        let Some(op_at) = part.find('=') else {
+            continue;
+        };
+        let key = part[..op_at].trim_end_matches(['+', ':', '-', '!']).trim();
+        let key_name = key.split('{').next().unwrap_or(key);
+        let attr = key.split_once('{').map(|(_, a)| a.trim_end_matches('}'));
+        let runs = match key_name {
+            "RUN" => attr != Some("builtin"),
+            "PROGRAM" => true,
+            "IMPORT" => attr == Some("program"),
+            _ => false,
+        };
+        // `==` / `!=` are match keys, never assignments that run anything.
+        let is_match = part[op_at..].starts_with("==") || part[..op_at].ends_with('!');
+        if !runs || is_match {
+            continue;
+        }
+        let value = part[op_at + 1..].trim();
+        let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        if let Some(end) = value[1..].find(quote) {
+            out.push(value[1..1 + end].to_string());
         }
     }
+    out
+}
 
-    None
+/// Split a rule on the commas that separate keys, ignoring commas inside
+/// quoted values.
+fn split_rule_keys(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, ',') => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&line[start..]);
+    parts
 }
 
 #[cfg(test)]
@@ -203,5 +253,17 @@ mod tests {
     #[test]
     fn comments_are_ignored() {
         assert!(executing_rules("# RUN+=\"/tmp/evil\"\n").is_empty());
+    }
+
+    #[test]
+    fn every_run_key_is_seen_including_program_form_and_spaces() {
+        let rule = r#"ACTION=="add", RUN+="/bin/true", RUN{program} += "/tmp/.x/payload""#;
+        let cmds = extract_commands(rule);
+        assert_eq!(
+            cmds,
+            vec!["/bin/true".to_string(), "/tmp/.x/payload".to_string()]
+        );
+        assert!(extract_commands(r#"RUN{builtin}+="kmod load x""#).is_empty());
+        assert!(extract_commands(r#"PROGRAM=="/x""#).is_empty());
     }
 }

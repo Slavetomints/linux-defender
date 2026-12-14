@@ -35,7 +35,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     // Load the known-good UIDs and names from /etc/passwd once.
     let known_uids = load_known_uids();
-    let known_names: HashSet<String> = HashSet::new(); // is_known_user falls back to /etc/passwd when empty
+    let known_names: HashSet<String> = std::fs::read_to_string("/etc/passwd")
+        .map(|c| {
+            parse_passwd_entries(&c)
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut queue: Vec<PathBuf> = Vec::new();
@@ -49,6 +56,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
             .flatten()
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_file())
+            // sudo skips dotted and backup names in sudoers.d; so do we, or a
+            // README.txt or editor backup gets reported as live config.
+            .filter(|e| sudo_reads_includedir_entry(&e.file_name().to_string_lossy()))
             .map(|e| e.path())
             .collect();
         entries.sort();
@@ -66,8 +76,22 @@ pub fn run(ctx: &DefenderContext) -> Result {
             continue; // Already processed.
         }
 
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            ctx.log_msg(&format!("[!] Cannot read {} — skipping", path.display()));
+        let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(&path)) else {
+            // An unreadable sudoers file is not a clean one: sudo may parse it.
+            total_findings += 1;
+            ctx.emit(
+                Finding::new(
+                    Severity::Medium,
+                    "sudoers",
+                    format!("Cannot read {} — not checked", path.display()),
+                    "Not a regular readable file. sudo reads it as root anyway.",
+                )
+                .with_path(path.clone())
+                .with_verdict(
+                    Verdict::Investigate,
+                    "Inspect it with `ls -la` and `visudo -c`.",
+                ),
+            );
             continue;
         };
 
@@ -204,6 +228,19 @@ fn inspect(
 
         // Only check lines that look like rules (contain a `=`).
         if !line.contains('=') {
+            continue;
+        }
+        // Alias definitions are not rules; their names are not users.
+        if [
+            "User_Alias",
+            "Runas_Alias",
+            "Host_Alias",
+            "Cmnd_Alias",
+            "Cmd_Alias",
+        ]
+        .iter()
+        .any(|a| strip_prefix_ci(line, a).is_some_and(|r| r.starts_with(char::is_whitespace)))
+        {
             continue;
         }
 
@@ -347,7 +384,11 @@ fn inspect(
         }
 
         // (ALL) ALL for a service account (UID < 1000, not root)
-        if line_lc.contains("(all)") && line_lc.contains("all") {
+        if runas_is_all(line)
+            && extract_commands(line)
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("ALL"))
+        {
             let subject = subject_of_rule(line);
             if is_service_account(&subject, known_uids) {
                 ctx.log_evidence_line(&path_str, line);
@@ -387,6 +428,8 @@ fn inspect(
             && !subject.starts_with('%')    // group
             && !subject.starts_with('#')    // UID literal
             && !subject.starts_with('$')    // non-unix
+            && !subject.starts_with('+')    // netgroup
+            && !is_alias_name(&subject)
             && !is_known_user(&subject, known_names)
         {
             ctx.log_evidence_line(&path_str, line);
@@ -638,26 +681,86 @@ fn subject_of_rule(line: &str) -> String {
     line.split_whitespace().next().unwrap_or("").to_string()
 }
 
+/// Tags that may precede a command in a rule (`NOPASSWD: SETENV: ALL`).
+const RULE_TAGS: &[&str] = &[
+    "NOPASSWD:",
+    "PASSWD:",
+    "SETENV:",
+    "NOSETENV:",
+    "EXEC:",
+    "NOEXEC:",
+    "LOG_INPUT:",
+    "NOLOG_INPUT:",
+    "LOG_OUTPUT:",
+    "NOLOG_OUTPUT:",
+    "MAIL:",
+    "NOMAIL:",
+    "FOLLOW:",
+    "NOFOLLOW:",
+    "INTERCEPT:",
+    "NOINTERCEPT:",
+];
+
+/// The right-hand side of the first `host = ...` in a rule, and the run-as
+/// spec if one is given.
+fn rule_rhs(line: &str) -> (Option<&str>, &str) {
+    let Some((_, rhs)) = line.split_once('=') else {
+        return (None, "");
+    };
+    let rhs = rhs.trim_start();
+    if let Some(rest) = rhs.strip_prefix('(')
+        && let Some((runas, after)) = rest.split_once(')')
+    {
+        return (Some(runas), after.trim_start());
+    }
+    (None, rhs)
+}
+
+/// True when the run-as spec lets the rule run commands as any user
+/// (`(ALL)`, `(ALL:ALL)`, `(root)` targets root too; no spec means root).
+fn runas_is_all(line: &str) -> bool {
+    match rule_rhs(line).0 {
+        None => true,
+        Some(r) => r
+            .split([':', ','])
+            .map(str::trim)
+            .any(|u| u.eq_ignore_ascii_case("ALL") || u == "root"),
+    }
+}
+
 /// Extract the command portion(s) from a sudoers rule line.
 ///
-/// After the `(run-as)` token, commands appear after the last `)`.
-/// We do a best-effort extraction of everything after the last `)`.
+/// Handles rules with and without a run-as spec (`alice ALL=NOPASSWD: ALL`
+/// has none) and any number of stacked tags.
 fn extract_commands(line: &str) -> Vec<String> {
-    // Find the run-as spec: `(ALL:ALL)` or `(root)` etc.
-    if let Some(close) = line.rfind(')') {
-        let after = line[close + 1..].trim();
-        // Strip NOPASSWD: tag if present.
-        let cmds_str = after
-            .trim_start_matches("NOPASSWD:")
-            .trim_start_matches("PASSWD:")
-            .trim();
-        return cmds_str
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-    }
-    Vec::new()
+    let (_, rhs) = rule_rhs(line);
+    rhs.split(',')
+        .map(|c| {
+            let mut c = c.trim();
+            // A later command may carry its own run-as spec and tags.
+            if let Some(rest) = c.strip_prefix('(')
+                && let Some((_, after)) = rest.split_once(')')
+            {
+                c = after.trim_start();
+            }
+            while let Some(tag) = RULE_TAGS
+                .iter()
+                .find(|t| c.get(..t.len()).is_some_and(|h| h.eq_ignore_ascii_case(t)))
+            {
+                c = c[tag.len()..].trim_start();
+            }
+            c.to_string()
+        })
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// An all-caps name (`ADMINS`, `WEB_OPS`) is a sudoers alias, not a user.
+fn is_alias_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 // ── /etc/passwd helpers ───────────────────────────────────────────────────────
@@ -707,16 +810,20 @@ fn parse_passwd_uids(contents: &str) -> Vec<PasswdEntry> {
 
 /// True if `name` appears in the provided known-names set.
 fn is_known_user(name: &str, known_names: &HashSet<String>) -> bool {
-    if known_names.is_empty() {
-        // Fallback for non-test paths where names weren't pre-loaded.
-        let Ok(contents) = std::fs::read_to_string("/etc/passwd") else {
-            return true;
-        };
-        return contents
-            .lines()
-            .any(|l| l.split(':').next().map(|n| n == name).unwrap_or(false));
+    if known_names.contains(name) {
+        return true;
     }
-    known_names.contains(name)
+    // AD/LDAP users (the mail box is domain-joined) are not in /etc/passwd
+    // but resolve through NSS. AD names with a domain part always come from
+    // there.
+    if name.contains('\\') || name.contains('@') {
+        return true;
+    }
+    std::process::Command::new("getent")
+        .args(["passwd", name])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// True if the subject is a service account (UID < SERVICE_UID_THRESHOLD, not root).
@@ -967,5 +1074,45 @@ mod tests {
             Some(" env_reset")
         );
         assert_eq!(strip_prefix_ci("user ALL", "defaults"), None);
+    }
+
+    #[test]
+    fn nopasswd_all_without_runas_or_with_stacked_tags_is_caught() {
+        let passwd = "alice:x:1000:1000::/home/alice:/bin/bash\n";
+        for rule in [
+            "alice ALL=NOPASSWD: ALL",
+            "alice ALL=(ALL) NOPASSWD: SETENV: ALL",
+            "alice ALL=(ALL:ALL) NOPASSWD:ALL",
+        ] {
+            let f = inspect_with_passwd(rule, passwd);
+            assert!(
+                f.iter()
+                    .any(|x| x.severity == Severity::Critical && x.summary.contains("NOPASSWD")),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn aliases_are_not_ghost_users() {
+        let passwd = "root:x:0:0::/root:/bin/bash\n";
+        let f = inspect_with_passwd(
+            "User_Alias ADMINS = alice, bob\nADMINS ALL=(ALL) ALL\n",
+            passwd,
+        );
+        assert!(
+            !f.iter().any(|x| x.summary.contains("ghost")),
+            "{:?}",
+            f.iter().map(|x| &x.summary).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn restricted_service_rule_is_not_unrestricted() {
+        let passwd = "www-data:x:33:33::/var/www:/usr/sbin/nologin\n";
+        let rule = "www-data ALL=(root) /usr/bin/systemctl reload nginx";
+        assert!(extract_commands(rule) == vec!["/usr/bin/systemctl reload nginx".to_string()]);
+        let f = inspect_with_passwd(rule, passwd);
+        assert!(!f.iter().any(|x| x.summary.contains("unrestricted")));
     }
 }

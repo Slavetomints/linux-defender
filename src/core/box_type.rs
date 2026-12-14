@@ -30,7 +30,7 @@ impl BoxType {
         match self {
             Self::Web => "Rocky Ecom — HTTP :80  HTTPS :443  SSH :22",
             Self::Mail => {
-                "Ubuntu Email — SMTP :25/:587  IMAP :143/:993  POP3 :110/:995  Webmail :80  SSH :22"
+                "Ubuntu Email — SMTP :25  IMAP :143/:993  Webmail :80  SSH :22 (POP3/submission only if enabled)"
             }
             Self::Splunk => "Debian Splunk — Web :8000  Mgmt :8089  SSH :22",
             Self::General => "SSH :22 + general system services",
@@ -58,10 +58,6 @@ impl BoxType {
                 ServiceConfig {
                     name: "Postfix SMTP",
                     port: 25,
-                },
-                ServiceConfig {
-                    name: "Postfix Subm",
-                    port: 587,
                 },
                 ServiceConfig {
                     name: "Dovecot IMAP",
@@ -108,6 +104,16 @@ impl BoxType {
         Self::General,
         Self::Router,
     ];
+
+    /// [`Self::checks`], adjusted to what this box actually runs. For a
+    /// mail box: POP3 only when Dovecot serves it, and webmail checked where
+    /// the live Roundcube install is served.
+    pub fn live_checks(self) -> Vec<ServiceCheck> {
+        match self {
+            Self::Mail => crate::score_check::live_mail_checks(),
+            other => other.checks().to_vec(),
+        }
+    }
 
     /// Rich service check definitions for this box type.
     pub fn checks(self) -> &'static [ServiceCheck] {

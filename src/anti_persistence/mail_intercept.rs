@@ -12,7 +12,6 @@
 //! Detection is behavioral: we do not match on specific file names. Any hidden
 //! script in `/usr/local/lib/` wired into Postfix is suspicious.
 
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -24,7 +23,8 @@ const POSTFIX_MAIN: &str = "/etc/postfix/main.cf";
 const POSTFIX_MASTER: &str = "/etc/postfix/master.cf";
 
 /// Directories where attackers drop filter scripts and mail archive stores.
-const INTERCEPT_SCAN_DIRS: &[&str] = &["/usr/local/lib", "/usr/lib", "/var/lib", "/opt"];
+/// `/usr/lib` and `/usr/lib64` are swept by the PAM check already.
+const INTERCEPT_SCAN_DIRS: &[&str] = &["/usr/local/lib", "/var/lib", "/opt"];
 
 /// Detect and remediate the postfix mail intercept attack.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -32,6 +32,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     check_hidden_intercept_files(ctx);
     check_postfix_content_filter(ctx);
+    check_postfix_copy_params(ctx);
     check_postfix_master(ctx);
     check_postfix_immutable(ctx);
 
@@ -39,66 +40,15 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
-/// Scan for hidden files and directories that could be filter scripts or mail archives.
-///
-/// Any dot-file or dot-directory in a system lib directory has no legitimate
-/// purpose. We remove them and flag them regardless of their name.
+/// Scan for hidden files and directories that could be filter scripts or mail
+/// archives. Package-owned entries are skipped; see [`super::hidden_sweep`].
 fn check_hidden_intercept_files(ctx: &DefenderContext) {
-    for dir in INTERCEPT_SCAN_DIRS {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !name.starts_with('.') {
-                continue;
-            }
-
-            ctx.log_evidence_file(&path);
-            try_clear_immutable(&path);
-
-            let msg_count = if path.is_dir() {
-                fs::read_dir(&path)
-                    .map(|d| d.filter_map(|e| e.ok()).count())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let removed = ctx.remove_path_logged(&path);
-
-            let detail = if path.is_dir() || msg_count > 0 {
-                format!(
-                    "path: {}\nitems: {}\nremoved: {}",
-                    path.display(),
-                    msg_count,
-                    removed
-                )
-            } else {
-                format!("path: {}\nremoved: {}", path.display(), removed)
-            };
-
-            ctx.emit(
-                Finding::new(
-                    Severity::Critical,
-                    "mail_intercept",
-                    format!(
-                        "Hidden {} in {} {} — suspected mail intercept artifact",
-                        if path.is_dir() { "directory" } else { "file" },
-                        dir,
-                        if removed { "REMOVED" } else { "FOUND" },
-                    ),
-                    detail,
-                )
-                .with_path(path.clone())
-                .with_context("removed", removed.to_string())
-                .with_action(Action::Manual(format!("rm -rf {}", path.display()))),
-            );
-        }
-    }
+    super::hidden_sweep::sweep(
+        ctx,
+        "mail_intercept",
+        INTERCEPT_SCAN_DIRS,
+        "suspected mail intercept artifact",
+    );
 }
 
 /// Flag any non-empty `content_filter` wired into main.cf.
@@ -113,10 +63,16 @@ fn check_postfix_content_filter(ctx: &DefenderContext) {
 
     let value = if value.is_empty() {
         // Fallback: grep main.cf
-        fs::read_to_string(POSTFIX_MAIN)
+        crate::core::scan::read_text_lossy(Path::new(POSTFIX_MAIN))
             .unwrap_or_default()
             .lines()
-            .find(|l| l.trim_start().starts_with("content_filter"))
+            // Postfix uses the last assignment in main.cf.
+            .rev()
+            .find(|l| {
+                l.trim_start()
+                    .strip_prefix("content_filter")
+                    .is_some_and(|r| r.trim_start().starts_with('='))
+            })
             .map(|l| {
                 l.split_once('=')
                     .map(|x| x.1)
@@ -155,6 +111,89 @@ fn check_postfix_content_filter(ctx: &DefenderContext) {
     );
 }
 
+/// Value of a main.cf parameter: `postconf -h` when available (it resolves
+/// defaults and the last assignment), else the last `name = value` line.
+fn postconf_value(name: &str) -> String {
+    if let Ok(o) = Command::new("postconf").args(["-h", name]).output()
+        && o.status.success()
+    {
+        return String::from_utf8_lossy(&o.stdout).trim().to_string();
+    }
+    crate::core::scan::read_text_lossy(Path::new(POSTFIX_MAIN))
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == name && !l.trim_start().starts_with('#')).then(|| v.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Parameters that copy or hand every message to someone else.
+const COPY_PARAMS: &[(&str, Severity, &str)] = &[
+    (
+        "always_bcc",
+        Severity::Critical,
+        "a blind copy of every message goes to this address",
+    ),
+    (
+        "sender_bcc_maps",
+        Severity::High,
+        "blind copies per sender address",
+    ),
+    (
+        "recipient_bcc_maps",
+        Severity::High,
+        "blind copies per recipient address",
+    ),
+    (
+        "smtpd_milters",
+        Severity::Medium,
+        "every incoming message passes through this milter",
+    ),
+    (
+        "non_smtpd_milters",
+        Severity::Medium,
+        "locally submitted mail passes through this milter",
+    ),
+];
+
+/// Report main.cf parameters that copy mail or route it through a filter.
+/// Milters are often legitimate (OpenDKIM, OpenDMARC), so they are review
+/// items; a BCC to an outside address is not.
+fn check_postfix_copy_params(ctx: &DefenderContext) {
+    if !Path::new(POSTFIX_MAIN).exists() {
+        return;
+    }
+    for (name, severity, why) in COPY_PARAMS {
+        let value = postconf_value(name);
+        if value.is_empty() {
+            continue;
+        }
+        ctx.log_evidence_line(POSTFIX_MAIN, &format!("{name} = {value}"));
+        ctx.emit(
+            Finding::new(
+                *severity,
+                "mail_intercept",
+                format!("postfix {name} is set: '{value}'"),
+                format!("{name} = {value}\n\n{why}."),
+            )
+            .with_path(Path::new(POSTFIX_MAIN).to_path_buf())
+            .with_verdict(
+                crate::core::Verdict::Investigate,
+                format!(
+                    "Confirm '{value}' is yours. If not: `postconf -e '{name}='` and \
+                     `postfix reload`."
+                ),
+            )
+            .with_action(Action::Manual(format!(
+                "postconf -e '{name}=' && postfix reload"
+            ))),
+        );
+    }
+}
+
 /// Suspicious path prefixes in a postfix pipe transport argv.
 const SUSPICIOUS_PIPE_PREFIXES: &[&str] = &[
     "/tmp/",
@@ -169,7 +208,7 @@ const SUSPICIOUS_PIPE_PREFIXES: &[&str] = &[
 /// Flag suspicious pipe transports in master.cf.
 fn check_postfix_master(ctx: &DefenderContext) {
     let path = Path::new(POSTFIX_MASTER);
-    let Ok(contents) = fs::read_to_string(path) else {
+    let Some(contents) = crate::core::scan::read_text_lossy(std::path::Path::new(path)) else {
         return;
     };
 
@@ -192,6 +231,17 @@ fn check_postfix_master(ctx: &DefenderContext) {
                 .nth(7)
                 .map(|t| t == "pipe")
                 .unwrap_or(false);
+        }
+        // A per-service override routes mail through a filter just like
+        // main.cf content_filter, and `postconf -h` never shows it.
+        if !trimmed.starts_with('#')
+            && let Some(v) = trimmed
+                .strip_prefix("-o")
+                .map(str::trim)
+                .and_then(|r| r.strip_prefix("content_filter="))
+            && !v.trim().is_empty()
+        {
+            suspicious_lines.push(line.to_string());
         }
         if in_pipe_service && trimmed.contains("argv=") {
             let after_argv = trimmed.split("argv=").nth(1).unwrap_or("");
@@ -272,19 +322,34 @@ fn check_postfix_immutable(ctx: &DefenderContext) {
         }
 
         try_clear_immutable(path);
+        let still = Command::new("lsattr")
+            .arg(config)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|f| f.contains('i'))
+            })
+            .unwrap_or(true);
 
         ctx.emit(
             Finding::new(
                 Severity::High,
                 "mail_intercept",
                 format!(
-                    "postfix config {} is immutable (+i) — blocks mail intercept repair",
-                    config
+                    "postfix config {} was immutable (+i) — {}",
+                    config,
+                    if still {
+                        "flag NOT cleared"
+                    } else {
+                        "flag cleared"
+                    }
                 ),
                 format!(
-                    "file: {}\n\nThe immutable flag prevents editing the postfix configuration \
-                     to remove the content_filter. Cleared with chattr -i.",
-                    config
+                    "file: {}\nflag_cleared: {}\n\nThe immutable flag prevents editing the \
+                     postfix configuration to remove the content_filter.",
+                    config, !still
                 ),
             )
             .with_path(path.to_path_buf())

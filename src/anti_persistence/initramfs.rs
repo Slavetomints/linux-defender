@@ -38,8 +38,16 @@ pub fn run(ctx: &DefenderContext) -> Result {
 /// Report custom hook scripts baked into the next image build.
 fn check_hooks(ctx: &DefenderContext) {
     let mut scripts: Vec<(PathBuf, String)> = Vec::new();
+    let verifier = crate::core::pkg::PkgVerifier::new();
     for dir in HOOK_DIRS {
-        scripts.extend(read_text_files(Path::new(dir)));
+        // Distro hooks (/usr/share/initramfs-tools, packaged dracut config)
+        // are not "custom": only report files no package owns, or ones that
+        // changed since install.
+        scripts.extend(
+            read_text_files(Path::new(dir))
+                .into_iter()
+                .filter(|(p, _)| !verifier.is_pristine(p)),
+        );
     }
 
     ctx.debug(&format!("Read {} initramfs script(s)", scripts.len()));
@@ -92,9 +100,16 @@ fn check_hooks(ctx: &DefenderContext) {
     }
 }
 
-/// An initramfs newer than its kernel suggests a rebuild after install, which
-/// is normal after an update but worth confirming during an incident.
+/// Report initramfs images rebuilt since the competition started (or in the
+/// last 12 hours when no start time is known).
+///
+/// The old test compared each image with the newest kernel file, but an
+/// initramfs is always built after its kernel is installed, so it fired on
+/// every box on every scan.
 fn check_image_age(ctx: &DefenderContext) {
+    let cutoff = ctx
+        .competition_start
+        .unwrap_or_else(|| SystemTime::now() - std::time::Duration::from_secs(12 * 3600));
     let boot = Path::new(BOOT_DIR);
     if !boot.is_dir() {
         if !ctx.in_tui() {
@@ -111,7 +126,6 @@ fn check_image_age(ctx: &DefenderContext) {
     };
 
     let mut images: Vec<(PathBuf, SystemTime)> = Vec::new();
-    let mut newest_kernel: Option<SystemTime> = None;
 
     for entry in entries.filter_map(|e| e.ok()) {
         let path = entry.path();
@@ -124,8 +138,6 @@ fn check_image_age(ctx: &DefenderContext) {
 
         if is_initramfs(name) {
             images.push((path, modified));
-        } else if name.starts_with("vmlinuz") {
-            newest_kernel = Some(newest_kernel.map_or(modified, |k: SystemTime| k.max(modified)));
         }
     }
 
@@ -142,22 +154,15 @@ fn check_image_age(ctx: &DefenderContext) {
         return;
     }
 
-    let Some(kernel_time) = newest_kernel else {
-        if !ctx.in_tui() {
-            println!("[!] No kernel image found to compare against");
-        }
-        return;
-    };
-
     let newer: Vec<&PathBuf> = images
         .iter()
-        .filter(|(_, t)| *t > kernel_time)
+        .filter(|(_, t)| *t > cutoff)
         .map(|(p, _)| p)
         .collect();
 
     if newer.is_empty() {
         if !ctx.in_tui() {
-            println!("[✓] No initramfs image is newer than its kernel");
+            println!("[✓] No initramfs image was rebuilt recently");
         }
     } else if ctx.in_tui() {
         for path in newer {
@@ -165,17 +170,17 @@ fn check_image_age(ctx: &DefenderContext) {
                 Finding::new(
                     Severity::Medium,
                     "initramfs",
-                    format!("initramfs image newer than kernel: {}", path.display()),
-                    "Expected after a kernel or driver update; suspicious otherwise.".to_string(),
+                    format!("initramfs image rebuilt recently: {}", path.display()),
+                    "Expected after a kernel or driver update you ran; otherwise someone \
+                     rebuilt the boot image during the competition. Check its contents with \
+                     lsinitramfs / lsinitrd."
+                        .to_string(),
                 )
                 .with_path(path.clone()),
             );
         }
     } else {
-        println!(
-            "[+] {} initramfs image(s) newer than the kernel:",
-            newer.len()
-        );
+        println!("[+] {} initramfs image(s) rebuilt recently:", newer.len());
         for path in newer {
             println!("    - {}", path.display());
         }

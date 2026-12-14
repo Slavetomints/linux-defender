@@ -11,8 +11,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::core::scan::{
-    effective_line, has_strong_reason, invokes_netcat, read_text_file, references_untrusted_dir,
-    references_volatile_dir, suspicious_matches,
+    effective_line, executes_from_volatile_dir, executes_hidden_path, has_strong_reason,
+    invokes_netcat, mentions_volatile_dir, read_text_file, references_untrusted_dir,
+    suspicious_matches,
 };
 use crate::core::{
     DefenderContext, DefenderError, Finding, Result, Severity, Verdict, require_root,
@@ -441,16 +442,26 @@ fn scan_periodic_dir(ctx: &DefenderContext, dir: &Path) {
 /// with a few cron-specific additions like `nohup` and `chmod +x` that are less
 /// relevant in other contexts.
 fn matched_patterns(line: &str) -> Vec<String> {
+    thread_local! {
+        static USERS: std::collections::HashSet<String> = crate::core::collect_users()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    }
+    USERS.with(|users| matched_patterns_with(line, &|name: &str| users.contains(name)))
+}
+
+/// [`matched_patterns`] with an explicit account-name predicate (for tests).
+fn matched_patterns_with(line: &str, is_user: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut reasons: Vec<String> = suspicious_matches(line)
         .into_iter()
         .map(str::to_string)
         .collect();
 
-    if references_volatile_dir(line) {
-        let r = "execution from world-writable directory";
-        if !reasons.iter().any(|s| s == r) {
-            reasons.push(r.to_string());
-        }
+    if executes_from_volatile_dir(line, is_user) {
+        reasons.push("execution from world-writable directory".to_string());
+    } else if mentions_volatile_dir(line) {
+        reasons.push("references untrusted directory (argument)".to_string());
     } else if references_untrusted_dir(line) {
         reasons.push("execution from a home directory".to_string());
     }
@@ -470,11 +481,8 @@ fn matched_patterns(line: &str) -> Vec<String> {
         }
     }
 
-    if has_hidden_path_component(line) {
-        let r = "execution from hidden path (dot-file component in command)".to_string();
-        if !reasons.contains(&r) {
-            reasons.push(r);
-        }
+    if executes_hidden_path(line, is_user) {
+        reasons.push("execution from hidden path (dot-file component in command)".to_string());
     }
 
     reasons
@@ -509,24 +517,6 @@ fn report_weak_line(ctx: &DefenderContext, path: &Path, line: &str, reasons: &[S
             ),
         ),
     );
-}
-
-/// True if any whitespace-delimited token in `line` looks like a path with a
-/// dot-prefixed basename, e.g. `/usr/lib/.helper` or `/etc/.something`.
-///
-/// This catches hidden-file execution regardless of which directory it lives in.
-fn has_hidden_path_component(line: &str) -> bool {
-    line.split_whitespace().any(|token| {
-        // Must look like an absolute path (contains '/') and have a hidden basename.
-        if !token.contains('/') {
-            return false;
-        }
-        token
-            .rsplit('/')
-            .next()
-            .map(|basename| basename.starts_with('.') && basename.len() > 1)
-            .unwrap_or(false)
-    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -705,21 +695,17 @@ mod tests {
     }
 
     #[test]
-    fn has_hidden_path_component_matches_dotfile_in_subdir() {
-        assert!(has_hidden_path_component("/usr/local/lib/.hidden_script"));
-        assert!(has_hidden_path_component("/var/lib/.payload"));
-    }
-
-    #[test]
-    fn has_hidden_path_component_ignores_normal_paths() {
-        assert!(!has_hidden_path_component("/usr/bin/python3"));
-        assert!(!has_hidden_path_component("/etc/cron.d/cleanup"));
-        assert!(!has_hidden_path_component("relative_name"));
-    }
-
-    #[test]
-    fn has_hidden_path_component_ignores_dotfiles_as_non_path_tokens() {
-        // A bare dotfile name without a directory separator should not match.
-        assert!(!has_hidden_path_component(".hidden_no_slash"));
+    fn option_values_and_log_redirects_do_not_nuke_cron_d_files() {
+        let user = |s: &str| s == "root";
+        for line in [
+            "0 1 * * * root mysqldump --defaults-file=/root/.my.cnf shop > /var/backups/s.sql",
+            "*/10 * * * * root /usr/local/bin/sync.sh > /tmp/sync.log 2>&1",
+            "0 2 * * * root rsync -e ssh -a /srv nas:/srv",
+        ] {
+            let r = matched_patterns_with(line, &user);
+            assert!(!has_strong_reason(&r), "{line}: {r:?}");
+        }
+        let r = matched_patterns_with("* * * * * root /usr/lib/.helper", &user);
+        assert!(r.iter().any(|s| s.contains("hidden path")));
     }
 }

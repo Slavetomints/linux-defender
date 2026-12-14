@@ -29,7 +29,31 @@ pub const ROOTS_FILE: &str = "H@shes.roots";
 
 /// Back up every known config path in [`super::paths::ALL_PATHS`].
 pub fn run(ctx: &DefenderContext, save_location: &Option<PathBuf>) -> Result {
-    run_with_paths(ctx, save_location, ALL_PATHS)
+    let save_path = resolve_save_path(save_location);
+    run_with_paths(ctx, &Some(save_path.clone()), ALL_PATHS)?;
+    write_net_state(ctx, &save_path);
+    Ok(())
+}
+
+/// Files recording the live addressing next to a full backup, for an
+/// operator comparing against `service-restore --network`.
+pub const NET_STATE_FILES: &[(&str, &[&str])] = &[
+    ("net-addr.txt", &["ip", "-o", "addr", "show"]),
+    ("net-route.txt", &["ip", "route", "show"]),
+];
+
+/// Save `ip addr` and `ip route` output into `save_path`. Best effort.
+fn write_net_state(ctx: &DefenderContext, save_path: &Path) {
+    for (name, cmd) in NET_STATE_FILES {
+        match Command::new(cmd[0]).args(&cmd[1..]).output() {
+            Ok(out) if out.status.success() => {
+                if let Err(e) = fs::write(save_path.join(name), &out.stdout) {
+                    ctx.progress(&format!("[!] Could not write {name}: {e}"));
+                }
+            }
+            _ => ctx.progress(&format!("[!] `{}` failed; {name} not saved", cmd.join(" "))),
+        }
+    }
 }
 
 /// Backup driver, parameterised over the source paths so it can be exercised

@@ -13,6 +13,11 @@ ignore = [
     # dependency pulled in by ratatui; we do not use it directly and it has
     # no known exploitable vulnerability.
     { id = "RUSTSEC-2024-0436", reason = "transitive dep via ratatui; no direct usage" },
+    # chrono is unmaintained (RUSTSEC-2026-0543). No exploitable vulnerability
+    # has been identified — this is a maintenance advisory only. chrono is used
+    # throughout the codebase for timestamps and date parsing; migration to jiff
+    # is tracked but deferred until after MWCCDC 2026.
+    { id = "RUSTSEC-2026-0543", reason = "maintenance advisory only; no known exploit; migration to jiff planned post-MWCCDC-2026" },
 ]
 
 [licenses]

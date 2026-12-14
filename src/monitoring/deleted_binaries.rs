@@ -23,12 +23,41 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let count = found.len();
 
     for d in found {
-        ctx.emit(Finding::new(
-            Severity::High,
-            "deleted_binaries",
-            format!("PID {} running deleted binary: {}", d.pid, d.exe),
-            format!("pid: {}\nexe: {}\ncmdline: {}", d.pid, d.exe, d.cmdline),
-        ));
+        let original = d.exe.trim_end_matches(" (deleted)");
+        // Deleted from /tmp etc. is c2_detection's (Critical) finding.
+        if crate::core::scan::VOLATILE_EXEC_DIRS
+            .iter()
+            .any(|v| original.starts_with(v))
+        {
+            continue;
+        }
+        // A package upgrade replaces the file at the same path while the old
+        // process keeps running: that wants a restart, not an incident.
+        let replaced = std::path::Path::new(original).exists();
+        let (severity, note) = if replaced {
+            (
+                Severity::Info,
+                "a new file exists at the same path (typical after a package upgrade); \
+                 restart the service to run the new binary",
+            )
+        } else {
+            (
+                Severity::High,
+                "nothing exists at that path any more: the binary was dropped, run and deleted",
+            )
+        };
+        ctx.emit(
+            Finding::new(
+                severity,
+                "deleted_binaries",
+                format!("PID {} running deleted binary: {}", d.pid, d.exe),
+                format!(
+                    "pid: {}\nexe: {}\ncmdline: {}\nnote: {}",
+                    d.pid, d.exe, d.cmdline, note
+                ),
+            )
+            .with_context("pid", d.pid.to_string()),
+        );
     }
 
     ctx.log_msg(&format!(

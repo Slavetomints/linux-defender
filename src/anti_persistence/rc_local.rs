@@ -20,8 +20,13 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let is_root = require_root().is_ok();
     let mut found_any = false;
 
+    let mut seen = std::collections::HashSet::new();
     for path in RC_FILES {
         let path = Path::new(path);
+        // /etc/rc.local is often a symlink to /etc/rc.d/rc.local.
+        if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())) {
+            continue;
+        }
         let Some(contents) = read_text_file(path) else {
             continue;
         };
@@ -110,8 +115,22 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
 /// Replace the file with a shebang and a bare `exit 0`, preserving the file so
 /// the boot sequence does not change shape, while removing what it does.
+///
+/// The original is copied into quarantine first (and an immutable flag
+/// cleared), so a wrong call can be put back.
+///
+/// On RHEL and Rocky `/etc/rc.local` is a symlink to `rc.d/rc.local`, so the
+/// flag is cleared on, and the no-op written to, the file it resolves to.
+/// `chattr` on the link never reaches that file.
 fn neutralise(path: &Path) -> Result {
-    std::fs::write(path, "#!/bin/sh\nexit 0\n")?;
+    let real = std::fs::canonicalize(path)?;
+    crate::core::try_clear_immutable(&real);
+    let saved = crate::core::context::quarantine_copy(path)?;
+    println!("[+] Original saved to {}", saved.display());
+    if real != path {
+        println!("[+] {} is a link to {}", path.display(), real.display());
+    }
+    std::fs::write(&real, "#!/bin/sh\nexit 0\n")?;
     Ok(())
 }
 

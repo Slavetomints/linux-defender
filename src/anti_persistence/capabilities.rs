@@ -28,7 +28,17 @@ const DANGEROUS: &[(&str, &str)] = &[
     ("cap_chown", "can reassign ownership of any file"),
     ("cap_fowner", "bypasses ownership checks"),
     ("cap_sys_rawio", "raw device access"),
+    ("cap_setfcap", "can grant capabilities to other files"),
+    ("cap_setpcap", "can change process capability sets"),
+    ("cap_net_admin", "can rewrite firewall and routing"),
+    ("cap_bpf", "can load BPF programs (kernel hooks)"),
+    ("cap_sys_chroot", "chroot escape building block"),
+    ("cap_mknod", "can create device nodes"),
 ];
+
+/// A capability set that starts with `=` grants every capability
+/// (`/path =ep` in getcap's output): root in all but UID.
+const ALL_CAPS_REASON: &str = "grants ALL capabilities (equivalent to root)";
 
 /// A file carrying Linux capabilities.
 pub struct CapabilityFile {
@@ -74,7 +84,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     if ctx.in_tui() {
         for file in &found {
-            let severity = if file.reasons.is_empty() {
+            let severity = if file.reasons.contains(&ALL_CAPS_REASON) {
+                Severity::Critical
+            } else if file.reasons.is_empty() {
                 Severity::Info
             } else {
                 Severity::High
@@ -126,11 +138,19 @@ fn parse_getcap(output: &str) -> Vec<CapabilityFile> {
             let (path, capabilities) = split_entry(line)?;
             let lowered = capabilities.to_lowercase();
 
-            let reasons = DANGEROUS
+            let mut reasons: Vec<&'static str> = DANGEROUS
                 .iter()
                 .filter(|(cap, _)| lowered.contains(cap))
                 .map(|(_, why)| *why)
                 .collect();
+            // `=ep` / `all=ep`: every capability. No name appears in the set,
+            // so the list above never matches it.
+            if lowered.starts_with('=')
+                || lowered.starts_with("all=")
+                || lowered.starts_with("all+")
+            {
+                reasons.insert(0, ALL_CAPS_REASON);
+            }
 
             Some(CapabilityFile {
                 path: PathBuf::from(path),
@@ -211,5 +231,12 @@ mod tests {
     fn empty_output_yields_nothing() {
         assert!(parse_getcap("").is_empty());
         assert!(parse_getcap("\n\n").is_empty());
+    }
+
+    #[test]
+    fn full_capability_set_is_flagged() {
+        let found = parse_getcap("/tmp/.x/sh =ep\n/usr/bin/ping cap_net_raw=ep\n");
+        assert!(found[0].reasons.contains(&ALL_CAPS_REASON));
+        assert!(found[1].reasons.is_empty());
     }
 }

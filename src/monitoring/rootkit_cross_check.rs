@@ -31,17 +31,63 @@ fn pids_from_proc() -> HashSet<u32> {
         .collect()
 }
 
-/// Run `ps -eo pid --no-headers` and parse the output into a PID set.
-fn pids_from_ps() -> HashSet<u32> {
-    let Ok(out) = std::process::Command::new("ps")
+/// Run `ps -eo pid --no-headers`. Returns the PIDs it printed and the PID of
+/// the `ps` process itself (which lists itself and is gone by the time we
+/// look at /proc), or `None` when `ps` cannot be run.
+fn pids_from_ps() -> Option<(HashSet<u32>, u32)> {
+    let child = std::process::Command::new("ps")
         .args(["--no-headers", "-eo", "pid"])
-        .output()
-    else {
-        return HashSet::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let own = child.id();
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pids = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect();
+    Some((pids, own))
+}
+
+/// True when `/proc/<pid>` is a live process (thread-group leader), checked
+/// with stat rather than a directory listing.
+fn pid_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Tgid:\t"))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+        .is_some_and(|tgid| tgid == pid)
+}
+
+/// PIDs that answer to a direct stat of `/proc/<pid>` but are missing from
+/// the `/proc` directory listing.
+///
+/// A getdents64-hooking rootkit filters directory listings, so it hides from
+/// our own `read_dir("/proc")` just as it hides from `ps`. It does not
+/// usually filter `stat`/`open` of a known path, so probing every PID number
+/// finds it. Thread IDs are also stat-able without being listed; they are
+/// excluded by requiring `Tgid == pid`.
+fn pids_hidden_from_listing(listed: &HashSet<u32>) -> Vec<u32> {
+    let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(32768);
+    let highest = listed.iter().copied().max().unwrap_or(0);
+    // Most hidden processes sit near the live PID range; probing all 4M
+    // possible PIDs every 30 s would be wasteful.
+    let limit = pid_max.min(highest.saturating_add(65536).max(65536));
+    (1..=limit)
+        .filter(|pid| !listed.contains(pid))
+        .filter(|pid| std::fs::metadata(format!("/proc/{pid}")).is_ok())
+        .filter(|pid| pid_alive(*pid))
+        .filter(|pid| !listed.contains(pid) && !pids_from_proc().contains(pid))
         .collect()
 }
 
@@ -192,19 +238,27 @@ fn numeric_proc_dirs() -> Vec<u32> {
 
 /// Run `ss -ulnp` and return the set of bound UDP local ports.
 fn udp_ports_from_ss() -> HashSet<u16> {
-    let Ok(out) = std::process::Command::new("ss").args(["-ulnp"]).output() else {
+    // -a, not -l: /proc/net/udp also lists connected sockets (QUIC, DHCP
+    // client), which `ss -l` leaves out.
+    let Ok(out) = std::process::Command::new("ss").args(["-uanp"]).output() else {
         return HashSet::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ss_udp_ports(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Bound UDP ports from `ss -ulnp` output. Columns are
+/// `State Recv-Q Send-Q Local:Port Peer:Port Process`, so the local address
+/// is field 3. (Field 4 is the peer, `0.0.0.0:*`, which never parses as a
+/// port: reading it made every UDP port look hidden.)
+fn parse_ss_udp_ports(text: &str) -> HashSet<u16> {
     let mut ports = HashSet::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        // ss UDP lines start with "UNCONN"
-        if !trimmed.starts_with("UNCONN") {
+        if !(trimmed.starts_with("UNCONN") || trimmed.starts_with("ESTAB")) {
             continue;
         }
         let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        if let Some(local) = fields.get(4)
+        if let Some(local) = fields.get(3)
             && let Some(port_str) = local.rsplit(':').next()
             && let Ok(port) = port_str.parse::<u16>()
         {
@@ -233,6 +287,21 @@ fn read_dmesg_tail(n: usize) -> Option<Vec<String>> {
     Some(lines[start..].to_vec())
 }
 
+/// True when every LD_PRELOAD entry is a bare library name that exists in
+/// the directory of the process's own executable, i.e. the application
+/// shipping and preloading its own helper.
+fn preload_is_app_local(value: &str, exe: &str) -> bool {
+    let exe = exe.trim_end_matches(" (deleted)");
+    let Some(dir) = std::path::Path::new(exe).parent() else {
+        return false;
+    };
+    let entries: Vec<&str> = value.split([':', ' ']).filter(|e| !e.is_empty()).collect();
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|e| !e.contains('/') && dir.join(e).is_file())
+}
+
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 /// Run rootkit cross-check: hidden processes and hidden listening ports.
@@ -242,75 +311,131 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let mut findings = 0;
 
     // ── Check 1: Hidden processes ────────────────────────────────────────────
+    // ps runs first, /proc is listed after: a process that exits in between
+    // shows up in ps only, one that starts in between in /proc only. Each
+    // discrepancy is re-checked before it is reported.
+    let ps = pids_from_ps();
     let proc_pids = pids_from_proc();
-    let ps_pids = pids_from_ps();
+    let ps_pids = ps.as_ref().map(|(p, _)| p.clone()).unwrap_or_default();
 
-    // PIDs in /proc but hidden from ps
-    for &pid in proc_pids.difference(&ps_pids) {
-        // PID 1 (init) and PID 2 (kthreadd) are kernel-managed and absent from ps.
-        // Also skip any PID where /proc/<pid>/status is unreadable (kernel threads).
-        if pid <= 2 {
-            continue;
-        }
-        if std::fs::read_to_string(format!("/proc/{}/status", pid)).is_err() {
-            continue;
-        }
-
-        let exe = read_exe(pid);
-        let cmdline = read_cmdline(pid);
-        let name = read_status_field(pid, "Name");
-        let uid = read_status_field(pid, "Uid");
-
+    if ps.is_none() {
         findings += 1;
         ctx.emit(
             Finding::new(
-                Severity::Critical,
+                Severity::Medium,
                 "rootkit_cross_check",
-                format!("PID {} visible in /proc but hidden from ps", pid),
-                format!(
-                    "pid: {}\nname: {}\nexe: {}\ncmdline: {}\nuid: {}",
-                    pid, name, exe, cmdline, uid
-                ),
+                "ps could not be run — process cross-check skipped",
+                "Without ps there is nothing to compare /proc against. A missing or \
+                 broken ps is itself worth a look.",
             )
-            .with_context("pid", pid.to_string())
-            .with_context("name", name.clone())
-            .with_context("exe", exe.clone())
-            .with_context("uid", uid.clone())
             .with_verdict(
                 Verdict::Investigate,
-                format!(
-                    "PID {} is present in /proc (kernel view) but absent from ps \
-                     (userspace view). A rootkit is likely intercepting the getdents64 \
-                     syscall or hijacking /proc to hide this process. \
-                     Investigate exe '{}' immediately — consider taking a memory image \
-                     before killing the process.",
-                    pid, exe
-                ),
+                "Check `ls -l $(command -v ps)` and its package.",
             ),
         );
     }
 
-    // PIDs in ps but absent from /proc (less common, but possible with userspace hooks)
-    for &pid in ps_pids.difference(&proc_pids) {
-        if pid <= 2 {
-            continue;
+    if let Some((_, ps_self)) = &ps {
+        // In /proc but not in ps: still alive, and still missing from a
+        // second ps run.
+        let second = pids_from_ps().map(|(p, _)| p).unwrap_or_default();
+        for &pid in proc_pids.difference(&ps_pids) {
+            if pid <= 2 || !pid_alive(pid) || second.contains(&pid) {
+                continue;
+            }
+
+            let exe = read_exe(pid);
+            let cmdline = read_cmdline(pid);
+            let name = read_status_field(pid, "Name");
+            let uid = read_status_field(pid, "Uid");
+
+            findings += 1;
+            ctx.emit(
+                Finding::new(
+                    Severity::Critical,
+                    "rootkit_cross_check",
+                    format!("PID {} visible in /proc but hidden from ps", pid),
+                    format!(
+                        "pid: {}\nname: {}\nexe: {}\ncmdline: {}\nuid: {}",
+                        pid, name, exe, cmdline, uid
+                    ),
+                )
+                .with_context("pid", pid.to_string())
+                .with_context("name", name.clone())
+                .with_context("exe", exe.clone())
+                .with_context("uid", uid.clone())
+                .with_verdict(
+                    Verdict::Investigate,
+                    format!(
+                        "PID {} is present in /proc but absent from two ps runs. ps or the \
+                         library it uses is likely hooked. Investigate exe '{}' — take a \
+                         memory image before killing the process.",
+                        pid, exe
+                    ),
+                ),
+            );
+        }
+
+        // In ps but not in /proc: ignore ps itself and anything that has
+        // simply exited since.
+        for &pid in ps_pids.difference(&proc_pids) {
+            if pid <= 2 || pid == *ps_self || !pid_alive(pid) {
+                continue;
+            }
+            findings += 1;
+            ctx.emit(
+                Finding::new(
+                    Severity::Critical,
+                    "rootkit_cross_check",
+                    format!("PID {} alive but missing from the /proc listing", pid),
+                    format!("pid: {}\nname: {}", pid, read_status_field(pid, "Name")),
+                )
+                .with_context("pid", pid.to_string())
+                .with_verdict(
+                    Verdict::Investigate,
+                    format!(
+                        "PID {} answers to stat but is filtered out of directory listings. \
+                         That is what a getdents64 hook does.",
+                        pid
+                    ),
+                ),
+            );
+        }
+    }
+
+    // Brute force: catches a process hidden from every directory listing
+    // (including ours), which comparing two listings can never see.
+    for pid in pids_hidden_from_listing(&proc_pids) {
+        if ps_pids.contains(&pid) {
+            continue; // already handled above
         }
         findings += 1;
+        let name = read_status_field(pid, "Name");
+        let exe = read_exe(pid);
         ctx.emit(
             Finding::new(
                 Severity::Critical,
                 "rootkit_cross_check",
-                format!("PID {} visible in ps but not in /proc", pid),
-                format!("pid: {}", pid),
+                format!(
+                    "PID {} ({}) is running but hidden from every /proc listing",
+                    pid, name
+                ),
+                format!(
+                    "pid: {}\nname: {}\nexe: {}\ncmdline: {}",
+                    pid,
+                    name,
+                    exe,
+                    read_cmdline(pid)
+                ),
             )
             .with_context("pid", pid.to_string())
+            .with_context("exe", exe.clone())
             .with_verdict(
                 Verdict::Investigate,
                 format!(
-                    "PID {} appears in ps output but has no entry under /proc. \
-                     This may indicate a rootkit manipulating the ps utility or its \
-                     library calls while the kernel's /proc is unmodified. \
-                     Investigate using independent forensic tools.",
+                    "Found by probing /proc/<pid> directly; readdir never returns it. This is \
+                     the signature of a kernel rootkit hooking getdents64. Image memory, then \
+                     check `cat /proc/{}/maps` and the loaded modules.",
                     pid
                 ),
             ),
@@ -336,9 +461,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let ss_ports = ports_from_ss();
 
     let port_findings_start = findings;
+    // No ss/netstat output at all means the tools are missing or broken,
+    // not that every port is hidden.
+    let ss_usable = !(ss_ports.is_empty() && !proc_ports.is_empty());
+    if !ss_usable {
+        findings += 1;
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "rootkit_cross_check",
+                "ss/netstat returned no listening ports — port cross-check skipped",
+                "/proc/net lists listeners but ss and netstat printed none. Either the tools \
+                 are missing or they have been tampered with.",
+            )
+            .with_verdict(
+                Verdict::Investigate,
+                "Check the ss/netstat binaries and packages.",
+            ),
+        );
+    }
 
     // Ports in /proc/net but hidden from ss/netstat
-    for &port in proc_ports.difference(&ss_ports) {
+    for &port in proc_ports
+        .difference(&ss_ports)
+        .filter(|_| ss_usable)
+        .copied()
+        .collect::<Vec<_>>()
+        .iter()
+    {
         findings += 1;
         ctx.emit(
             Finding::new(
@@ -368,7 +518,13 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     // Ports reported by ss/netstat but absent from /proc/net (userspace injection)
-    for &port in ss_ports.difference(&proc_ports) {
+    for &port in ss_ports
+        .difference(&proc_ports)
+        .filter(|_| ss_usable)
+        .copied()
+        .collect::<Vec<_>>()
+        .iter()
+    {
         findings += 1;
         ctx.emit(
             Finding::new(
@@ -428,6 +584,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 || val.contains("libtsan.so")
                 || val.contains("libubsan.so")
             {
+                continue;
+            }
+            // Applications preload their own helper from their install dir
+            // (Firefox sets LD_PRELOAD=libmozsandbox.so for its children).
+            if preload_is_app_local(val, &read_exe(pid)) {
                 continue;
             }
             let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
@@ -492,7 +653,17 @@ pub fn run(ctx: &DefenderContext) -> Result {
             if path.starts_with("/dev/") || path.starts_with("/memfd:") {
                 continue;
             }
-            if !path.contains(".so") {
+            // Shared objects only (`libx.so`, `libx.so.6`), not the loader
+            // cache `/etc/ld.so.cache`, which ldconfig replaces on every
+            // package install.
+            let base = path.rsplit('/').next().unwrap_or(path);
+            if !(base.ends_with(".so") || base.contains(".so.")) || base == "ld.so.cache" {
+                continue;
+            }
+            // A package upgrade replaces the file at the same path; the old
+            // copy stays mapped until restart. Only a library whose path is
+            // now empty is unexplained.
+            if std::path::Path::new(path).exists() {
                 continue;
             }
             if !reported.insert(path.to_string()) {
@@ -553,7 +724,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
     let udp_ss_ports = udp_ports_from_ss();
-    for &port in udp_proc_ports.difference(&udp_ss_ports) {
+    let udp_usable = !(udp_ss_ports.is_empty() && !udp_proc_ports.is_empty());
+    for &port in udp_proc_ports
+        .difference(&udp_ss_ports)
+        .filter(|_| udp_usable)
+        .copied()
+        .collect::<Vec<_>>()
+        .iter()
+    {
         findings += 1;
         ctx.emit(
             Finding::new(
@@ -665,7 +843,34 @@ pub fn run(ctx: &DefenderContext) -> Result {
                     .output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                if modinfo.is_empty() || modinfo == "(builtin)" {
+                if modinfo == "(builtin)" {
+                    continue;
+                }
+                // modinfo resolves names through modules.dep. A module loaded
+                // with `insmod /tmp/x.ko` is not in it, so modinfo prints
+                // nothing: that is the rootkit case, not one to skip.
+                if modinfo.is_empty() {
+                    findings += 1;
+                    ctx.emit(
+                        Finding::new(
+                            Severity::Critical,
+                            "rootkit_cross_check",
+                            format!(
+                                "Loaded kernel module '{}' is unknown to modinfo (no file in /lib/modules/{})",
+                                mod_name, kernel_ver
+                            ),
+                            format!("module: {}\nmodinfo filename: <none>", mod_name),
+                        )
+                        .with_verdict(
+                            Verdict::Investigate,
+                            format!(
+                                "'{}' was loaded from a file outside the module tree (insmod of \
+                                 an arbitrary .ko). Check /sys/module/{}/ and dmesg; unload with \
+                                 rmmod or reboot.",
+                                mod_name, mod_name
+                            ),
+                        ),
+                    );
                     continue;
                 }
                 if !modinfo.starts_with(&modules_dir) {
@@ -877,6 +1082,18 @@ tcp6       0      0 :::80          :::*             LISTEN
     }
 
     #[test]
+    fn ss_udp_local_address_is_field_three() {
+        let ss = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n\
+UNCONN 0      0            0.0.0.0:37020      0.0.0.0:*    users:((\"firefox\",pid=1,fd=50))\n\
+UNCONN 0      0        224.0.0.251:5353       0.0.0.0:*\n\
+UNCONN 0      0               [::]:123           [::]:*\n";
+        let ports = parse_ss_udp_ports(ss);
+        assert!(ports.contains(&37020));
+        assert!(ports.contains(&5353));
+        assert!(ports.contains(&123));
+    }
+
+    #[test]
     fn ss_output_with_ipv6_port() {
         let sample = "LISTEN 0 128 [::]:443 [::]:*\n";
         let ports = parse_ss_ports(sample);
@@ -899,5 +1116,16 @@ tcp6       0      0 :::80          :::*             LISTEN
     fn parse_hex_port_max() {
         // 0xFFFF = 65535
         assert_eq!(parse_hex_port("00000000:FFFF"), Some(65535));
+    }
+
+    #[test]
+    fn app_local_preload_requires_bare_names_next_to_the_exe() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("libsandbox.so"), "").unwrap();
+        let exe = dir.path().join("app");
+        let exe = exe.to_str().unwrap();
+        assert!(preload_is_app_local("libsandbox.so", exe));
+        assert!(!preload_is_app_local("/tmp/libsandbox.so", exe));
+        assert!(!preload_is_app_local("libevil.so", exe));
     }
 }

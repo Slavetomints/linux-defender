@@ -11,6 +11,14 @@ use crate::core::{DefenderContext, Result};
 
 /// Paths that make up a typical e-commerce installation.
 pub const ECOMM_PATHS: &[&str] = &[
+    // nopCommerce (the Ecom box): App_Data holds the connection string,
+    // DataProtectionKeys and plugins.json; the code comes back from the
+    // pinned release.
+    "/var/www/nopCommerce/App_Data",
+    "/var/www/nopCommerce/wwwroot/images",
+    "/etc/systemd/system/nopCommerce.service",
+    "/etc/nginx/conf.d/nopcommerce.conf",
+    "/etc/pki/nginx",
     "/var/www/html/opencart",
     "/var/www/opencart",
     "/var/www/html/prestashop",

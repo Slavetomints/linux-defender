@@ -57,6 +57,35 @@ pub const ROUTER_PROGRESS_DONE_OK: &str = "__ROUTER_DONE_OK__";
 /// Progress channel sentinel indicating a router operation completed with an error.
 pub const ROUTER_PROGRESS_DONE_ERROR: &str = "__ROUTER_DONE_ERROR__";
 
+/// Progress channel sentinel sent the moment VyOS starts its commit-confirm
+/// rollback timer, so the TUI countdown starts then and not when the script
+/// exits (which can be much later).
+pub const ROUTER_PROGRESS_COMMIT_STARTED: &str = "__ROUTER_COMMIT_STARTED__";
+
+/// The script line that marks the start of the commit-confirm timer.
+pub fn is_commit_confirm_line(line: &str) -> bool {
+    line.contains("applied with commit-confirm")
+}
+
+/// A fresh, private (0700) directory for the script when /etc is not
+/// usable. A fixed `/tmp/defender/vyos` let any local user pre-create it or
+/// plant a symlink and have root run their file.
+fn private_work_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!(
+        "linux-defender-vyos-{}-{}",
+        nix::unistd::getuid(),
+        std::process::id()
+    ));
+    // create (not create_all): fails if anything already sits there.
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
 /// Format a remaining duration in seconds as an `mm:ss` countdown string.
 ///
 /// # Examples
@@ -162,31 +191,29 @@ pub fn run_script(
     script_args: &[&str],
     env_vars: &[(&str, &str)],
 ) -> Result {
-    let target_dir = if nix::unistd::geteuid().is_root() {
-        let dir = PathBuf::from("/etc/linux-defender/vyos");
-        if fs::create_dir_all(&dir).is_ok() {
-            dir
-        } else {
-            PathBuf::from("/tmp/defender/vyos")
-        }
+    let etc_dir = PathBuf::from("/etc/linux-defender/vyos");
+    let target_dir = if nix::unistd::geteuid().is_root() && fs::create_dir_all(&etc_dir).is_ok() {
+        let _ = fs::set_permissions(&etc_dir, fs::Permissions::from_mode(0o700));
+        etc_dir
     } else {
-        PathBuf::from("/tmp/defender/vyos")
+        private_work_dir().map_err(DefenderError::Io)?
     };
-    if let Err(e) = fs::create_dir_all(&target_dir) {
-        return Err(DefenderError::Io(e));
-    }
 
     let script_path = target_dir.join("VyOS_LockdownAndFirewall.sh");
-    if let Err(e) = fs::write(&script_path, VYOS_SCRIPT) {
-        return Err(DefenderError::Io(e));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Replace, never follow: remove whatever is there, then create.
+        let _ = fs::remove_file(&script_path);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&script_path)
+            .map_err(DefenderError::Io)?;
+        f.write_all(VYOS_SCRIPT.as_bytes())
+            .map_err(DefenderError::Io)?;
     }
-
-    let mut perms = match fs::metadata(&script_path) {
-        Ok(m) => m.permissions(),
-        Err(e) => return Err(DefenderError::Io(e)),
-    };
-    perms.set_mode(0o700);
-    let _ = fs::set_permissions(&script_path, perms);
 
     let sanitized_args: Vec<String> = {
         let mut out = Vec::new();
@@ -216,10 +243,7 @@ pub fn run_script(
         "bash"
     };
 
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(target_dir.join("last_execution.log"))
+    let log_file = crate::core::open_private_append(&target_dir.join("last_execution.log"))
         .ok()
         .map(|f| Arc::new(Mutex::new(f)));
 
@@ -273,6 +297,9 @@ pub fn run_script(
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(std::result::Result::ok) {
+            if is_commit_confirm_line(&line) {
+                ctx.progress(ROUTER_PROGRESS_COMMIT_STARTED);
+            }
             ctx.progress(&line);
             if let Some(ref f) = log_file
                 && let Ok(mut file) = f.lock()

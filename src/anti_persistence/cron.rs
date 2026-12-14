@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::core::scan::{
-    has_strong_reason, invokes_netcat, references_untrusted_dir, references_volatile_dir,
-    suspicious_matches,
+    executes_from_volatile_dir, executes_hidden_path, has_strong_reason, invokes_netcat,
+    mentions_volatile_dir, references_untrusted_dir, suspicious_matches,
 };
 use crate::core::{
     DefenderContext, DefenderError, Finding, Result, Severity, Verdict, collect_users,
@@ -57,7 +57,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     ctx.log_msg("[+] Checking crontabs...");
 
-    for user in collect_users()? {
+    for user in crontab_users()? {
         ctx.debug(&format!("Checking crontab for {}", user));
 
         let lines = get_crontab_lines(&user)?;
@@ -100,7 +100,28 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 ctx.log_evidence_line(&format!("crontab:{}", user), job);
             }
 
-            // Phase 2: clear any immutable flag, then rewrite crontab with only the benign jobs
+            // Phase 2: save the original, clear any immutable flag, then
+            // rewrite the crontab with only the benign jobs. The copy keeps
+            // the "move, never delete" promise: a wrong call is one
+            // `crontab -u <user> <copy>` away from undone.
+            match crate::core::context::quarantine_copy(&crontab_path) {
+                Ok(saved) => {
+                    let msg = format!("  original crontab saved to {}", saved.display());
+                    ctx.log_msg(&msg);
+                    let _ = ctx.log(&msg);
+                }
+                Err(e) => {
+                    // No spool file (or unreadable): keep a text copy instead.
+                    let backup = crate::core::log_path(&format!("crontab-{user}.bak"));
+                    let text = render_crontab(&lines);
+                    let saved = std::fs::write(&backup, &text).is_ok();
+                    ctx.log_msg(&format!(
+                        "  could not copy spool file ({e}); text backup {}: {}",
+                        if saved { "written to" } else { "FAILED for" },
+                        backup.display()
+                    ));
+                }
+            }
             try_clear_immutable(&crontab_path);
             // Keep every original line (comments, MAILTO=, PATH=) except the
             // jobs being removed.
@@ -130,14 +151,14 @@ pub fn run(ctx: &DefenderContext) -> Result {
                         Severity::High,
                         "cron",
                         format!(
-                            "Cron backdoor REMOVED for {}: {} ({})",
+                            "Cron backdoor {} for {}: {}",
+                            if rewrite_ok && !still_present {
+                                "REMOVED"
+                            } else {
+                                "FOUND (removal failed)"
+                            },
                             user,
                             crate::core::truncate_chars(job, 60),
-                            if rewrite_ok && !still_present {
-                                "removed"
-                            } else {
-                                "NOT removed"
-                            },
                         ),
                         format!(
                             "user: {}\njob: {}\npatterns: {}\nremoved: {}",
@@ -153,13 +174,27 @@ pub fn run(ctx: &DefenderContext) -> Result {
                     .with_context("removed", (rewrite_ok && !still_present).to_string())
                     .with_context("crontab mtime", mtime_label.clone())
                     .with_verdict(
-                        Verdict::Remove,
-                        format!(
-                            "Suspicious cron job for {} matched patterns [{}]. \
-                             Crontab was rewritten to remove it. Evidence and proof logged.",
-                            user,
-                            patterns.join(", ")
-                        ),
+                        if rewrite_ok && !still_present {
+                            Verdict::Remove
+                        } else {
+                            Verdict::Investigate
+                        },
+                        if rewrite_ok && !still_present {
+                            format!(
+                                "Suspicious cron job for {} matched patterns [{}]. The crontab \
+                                 was rewritten without it (original saved). Evidence and proof logged.",
+                                user,
+                                patterns.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "Suspicious cron job for {} matched patterns [{}] but could not be \
+                                 removed. Remove it with `crontab -e -u {}`.",
+                                user,
+                                patterns.join(", "),
+                                user
+                            )
+                        },
                     ),
                 );
             }
@@ -211,6 +246,27 @@ pub fn run(ctx: &DefenderContext) -> Result {
     Ok(())
 }
 
+/// Every account with a crontab: everyone in /etc/passwd plus every file in
+/// the cron spool. AD/LDAP users on a domain-joined box are not in
+/// /etc/passwd but their crontabs run all the same.
+fn crontab_users() -> Result<Vec<String>> {
+    let mut users = collect_users()?;
+    for dir in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.path().is_file() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') && !users.contains(&name) {
+                    users.push(name);
+                }
+            }
+        }
+    }
+    Ok(users)
+}
+
 /// Return the names of all suspicious patterns that match `job`.
 fn matched_patterns(job: &str) -> Vec<String> {
     let lower = job.to_lowercase();
@@ -219,11 +275,17 @@ fn matched_patterns(job: &str) -> Vec<String> {
         .into_iter()
         .map(|s| s.to_string())
         .collect();
-    // Also flag execution from untrusted directories
-    if references_volatile_dir(job) {
+    // User crontabs carry no user field, so no token is an account name.
+    let no_user = |_: &str| false;
+    if executes_from_volatile_dir(job, &no_user) {
         reasons.insert("execution from untrusted directory".to_string());
+    } else if mentions_volatile_dir(job) {
+        reasons.insert("references untrusted directory (argument)".to_string());
     } else if references_untrusted_dir(job) {
         reasons.insert("execution from a home directory".to_string());
+    }
+    if executes_hidden_path(job, &no_user) {
+        reasons.insert("execution from hidden path (dot-file component in command)".to_string());
     }
     if invokes_netcat(job) {
         reasons.insert("netcat invocation".to_string());
@@ -369,6 +431,22 @@ mod tests {
             assert!(
                 has_strong_reason(&matched_patterns(job)),
                 "{job} should be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn log_redirect_into_tmp_is_not_a_removal_candidate() {
+        for job in [
+            "0 2 * * * /usr/local/bin/backup.sh > /tmp/backup.log 2>&1",
+            "0 3 * * * rsync -e ssh -a /srv backup:/srv",
+            "0 4 * * * ssh -i /root/.ssh/backup_key backup@nas true",
+            "0 5 * * * sha256sum /etc/passwd | sha256sum -c /root/sums",
+        ] {
+            assert!(
+                !has_strong_reason(&matched_patterns(job)),
+                "{job} must not be auto-removed: {:?}",
+                matched_patterns(job)
             );
         }
     }

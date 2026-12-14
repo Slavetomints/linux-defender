@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod cron;
 pub mod cron_system;
 pub mod grub;
+pub mod hidden_sweep;
 pub mod immutable;
 pub mod initramfs;
 pub mod kernel_modules;
@@ -71,7 +72,7 @@ pub struct CliArgs {
     /// Check XDG autostart entries
     #[arg(long)]
     pub xdg_autostart: bool,
-    /// Find SUID/SGID binaries outside the distro baseline
+    /// List SUID/SGID binaries, rated by package ownership and location
     #[arg(long)]
     pub suid: bool,
     /// Check process capabilities for unexpected grants
@@ -181,7 +182,8 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         match module_fn(ctx) {
             Ok(()) => {
                 ctx.log_msg(&format!("[+] {} module complete", name));
-                ctx.log(&format!("[ok] {}", name))?;
+                // A report-file write error must not stop the remaining checks.
+                let _ = ctx.log(&format!("[ok] {}", name));
             }
             Err(e) => {
                 ctx.emit(crate::core::Finding::new(
@@ -190,7 +192,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
                     format!("{} module failed: {}", name, e),
                     "",
                 ));
-                ctx.log(&format!("[fail] {}: {}", name, e))?;
+                let _ = ctx.log(&format!("[fail] {}: {}", name, e));
             }
         }
     }

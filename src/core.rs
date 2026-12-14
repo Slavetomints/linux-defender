@@ -9,9 +9,15 @@ pub mod context;
 pub mod error;
 /// Structured finding emitted by every check module.
 pub mod finding;
+/// Subnets and interface addresses read from the live box.
+pub mod netconfig;
 /// Package-manager ownership and checksum helpers.
 pub mod pkg;
+/// Shared `/proc/net` socket table parser with connection direction.
+pub mod procnet;
 pub mod scan;
+/// The team pack's network, overridable per box.
+pub mod topology;
 pub mod utils;
 
 pub use actions::execute as execute_action;
@@ -20,6 +26,7 @@ pub use context::{DefenderContext, LOG_DIR, log_path, open_private_append, redac
 pub use error::{DefenderError, Result};
 pub use finding::{Action, Finding, Severity, Verdict};
 pub use utils::{
-    UserAccount, collect_accounts, collect_users, prompt_string, prompt_string_default, prompt_yes,
-    require_root, strip_ansi, truncate_chars, try_clear_immutable,
+    UserAccount, collect_accounts, collect_users, program_name_matches, prompt_string,
+    prompt_string_default, prompt_yes, require_root, strip_ansi, truncate_chars,
+    try_clear_immutable,
 };

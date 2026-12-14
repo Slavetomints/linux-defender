@@ -30,7 +30,23 @@ use crate::core::{DefenderContext, Finding, Result, Severity, Verdict};
 /// Process names whose anonymous `rwx` pages are expected (JIT engines).
 /// Matching is case-insensitive substring containment.
 const JIT_PROCESS_NAMES: &[&str] = &[
-    "java", "node", "python", "ruby", "perl", "php", "firefox", "chrome", "chromium", "electron",
+    "java",
+    "node",
+    "python",
+    "ruby",
+    "perl",
+    "php",
+    "firefox",
+    "chrome",
+    "chromium",
+    "electron",
+    "dotnet",
+    "mono",
+    "qemu",
+    "luajit",
+    "gjs",
+    "Web Content",
+    "Isolated Web",
 ];
 
 /// Return true if `name` matches a known JIT-using process that legitimately has rwxp mappings.
@@ -178,14 +194,18 @@ pub fn run(ctx: &DefenderContext) -> Result {
             name.clone()
         };
 
-        // Skip processes we cannot meaningfully investigate (kernel threads etc.)
-        // read_exe returns empty for kernel threads; is_system_exe returns true → skip
-        if is_system_exe(&exe) {
+        // Kernel threads have no exe; nothing to investigate.
+        if exe.is_empty() {
             continue;
         }
 
-        let severity = if is_jit_process(&name) {
+        // System daemons are judged too: shellcode injected into sshd or
+        // nginx (the usual targets) lives in a /usr binary. Only known JIT
+        // runtimes are downgraded.
+        let severity = if is_jit_process(&name) || is_jit_process(&exe) {
             Severity::Info
+        } else if is_system_exe(&exe) {
+            Severity::Critical
         } else {
             Severity::High
         };

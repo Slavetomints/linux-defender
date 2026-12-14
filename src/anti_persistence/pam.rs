@@ -8,9 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::scan::{effective_line, read_text_files, references_untrusted_dir};
-use crate::core::{
-    Action, DefenderContext, Finding, Result, Severity, Verdict, try_clear_immutable,
-};
+use crate::core::{Action, DefenderContext, Finding, Result, Severity};
 
 /// Directory holding one PAM stack per service.
 const PAM_DIR: &str = "/etc/pam.d";
@@ -116,16 +114,19 @@ fn inspect(contents: &str) -> Vec<(String, &'static str)> {
 
     for line in contents.lines().filter_map(effective_line) {
         let lowered = line.to_lowercase();
+        // A leading `-` only means "don't log if the module is missing".
+        let typ = lowered.trim_start_matches('-');
 
         // pam_permit.so always succeeds. That only bypasses authentication
         // when the control flag lets it short-circuit the stack: `sufficient`
-        // ends the stack successfully, whereas `optional` has its result
-        // discarded and `required` still runs everything after it. Stock
-        // stacks on several distributions carry `optional pam_permit.so`, so
-        // flagging on the module name alone is pure noise.
+        // or a bracketed `success=done` ends the stack successfully, whereas
+        // `optional` has its result discarded and `required` still runs
+        // everything after it. Stock stacks on several distributions carry
+        // `optional pam_permit.so`, so flagging on the name alone is noise.
         if lowered.contains("pam_permit.so")
-            && lowered.starts_with("auth")
-            && control_flag(line).is_some_and(|c| c == "sufficient")
+            && typ.starts_with("auth")
+            && (control_flag(line).is_some_and(|c| c == "sufficient")
+                || bracket_ends_stack_on_success(line))
         {
             findings.push((
                 line.to_string(),
@@ -142,8 +143,12 @@ fn inspect(contents: &str) -> Vec<(String, &'static str)> {
         }
 
         // A module loaded from outside the system library directories.
+        // `..` components are resolved first so `/lib/../tmp/x.so` does not
+        // pass as a /lib module.
         if let Some(module) = module_path(line)
-            && !TRUSTED_MODULE_DIRS.iter().any(|d| module.starts_with(d))
+            && !TRUSTED_MODULE_DIRS
+                .iter()
+                .any(|d| normalize_path(module).starts_with(d))
         {
             findings.push((
                 line.to_string(),
@@ -161,56 +166,15 @@ fn inspect(contents: &str) -> Vec<(String, &'static str)> {
 
 /// Scan for hidden pam_exec helper binaries in system lib directories.
 ///
-/// Any dot-file or dot-directory in `/usr/lib` or `/usr/lib64` has no legitimate
-/// purpose. We flag and remove them regardless of their specific name.
+/// Unowned dot-entries are quarantined; package-owned ones (`/usr/lib/.build-id`,
+/// FIPS `.hmac` files) are left alone. See [`super::hidden_sweep`].
 fn sweep_hidden_pam_binaries(ctx: &DefenderContext) {
-    for dir in PAM_HELPER_SCAN_DIRS {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !name.starts_with('.') {
-                continue;
-            }
-            ctx.log_evidence_file(&path);
-            try_clear_immutable(&path);
-            let removed = ctx.remove_path_logged(&path);
-            ctx.emit(
-                Finding::new(
-                    Severity::Critical,
-                    "pam",
-                    format!(
-                        "Hidden file in {} {} — suspected pam_exec backdoor helper",
-                        dir,
-                        if removed { "REMOVED" } else { "FOUND" },
-                    ),
-                    format!(
-                        "path: {}\nremoved: {}\n\nHidden files in system lib directories \
-                         are dropped by attackers as pam_exec.so helper binaries that log \
-                         credentials or grant backdoor access on every authentication attempt.",
-                        path.display(),
-                        removed,
-                    ),
-                )
-                .with_path(path.clone())
-                .with_context("removed", removed.to_string())
-                .with_verdict(
-                    Verdict::Remove,
-                    format!(
-                        "Remove the hidden binary with `rm -f {}` and audit \
-                         /etc/pam.d/ for any corresponding pam_exec.so line.",
-                        path.display()
-                    ),
-                )
-                .with_action(Action::Manual(format!("rm -f {}", path.display()))),
-            );
-        }
-    }
+    super::hidden_sweep::sweep(
+        ctx,
+        "pam",
+        PAM_HELPER_SCAN_DIRS,
+        "suspected pam_exec backdoor helper",
+    );
 }
 
 /// An absolute module path if the directive names one. Bare module names like
@@ -218,6 +182,35 @@ fn sweep_hidden_pam_binaries(ctx: &DefenderContext) {
 fn module_path(line: &str) -> Option<&str> {
     line.split_whitespace()
         .find(|token| token.starts_with('/') && token.contains(".so"))
+}
+
+/// Resolve `.` and `..` in an absolute path without touching the disk.
+fn normalize_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// True for a bracketed control (`[success=done default=ignore]`) whose
+/// success action ends the stack (`done`), the bracket form of `sufficient`.
+fn bracket_ends_stack_on_success(line: &str) -> bool {
+    let Some(start) = line.find('[') else {
+        return false;
+    };
+    let Some(end) = line[start..].find(']') else {
+        return false;
+    };
+    line[start + 1..start + end]
+        .split_whitespace()
+        .any(|kv| kv.eq_ignore_ascii_case("success=done"))
 }
 
 /// The control flag of a PAM directive: the second field, lowercased.
@@ -324,5 +317,13 @@ auth       required                    pam_env.so
     #[test]
     fn comments_are_ignored() {
         assert!(inspect("# auth required /tmp/evil.so\n").is_empty());
+    }
+
+    #[test]
+    fn dash_prefix_bracket_done_and_dotdot_paths_do_not_evade() {
+        assert!(!inspect("-auth sufficient pam_permit.so\n").is_empty());
+        assert!(!inspect("auth [success=done default=ignore] pam_permit.so\n").is_empty());
+        assert!(!inspect("auth required /lib/../tmp/.x/pam_evil.so\n").is_empty());
+        assert_eq!(normalize_path("/lib/../tmp/x.so"), "/tmp/x.so");
     }
 }

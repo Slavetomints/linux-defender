@@ -28,7 +28,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     for lp in &ports {
         ctx.emit(Finding::new(
-            Severity::Info,
+            if lp.pid == 0 {
+                Severity::High
+            } else {
+                Severity::Info
+            },
             "port_map",
             format!(":{} — {} (PID {})", lp.port, lp.exe, lp.pid),
             format!(
@@ -65,16 +69,24 @@ pub fn collect_listening_ports() -> Vec<ListeningPort> {
     // (inode -> pid) from /proc/*/fd
     let inode_pid = build_inode_pid_map(&inode_port);
 
+    // A listener nobody owns (pid 0) is kept, not dropped: no visible owner
+    // is what a hidden backdoor process looks like (or a kernel listener
+    // such as nfsd).
     inode_port
         .iter()
-        .filter_map(|(inode, &port)| {
-            let pid = *inode_pid.get(inode)?;
-            Some(ListeningPort {
+        .map(|(inode, &port)| match inode_pid.get(inode) {
+            Some(&pid) => ListeningPort {
                 port,
                 pid,
                 exe: read_exe(pid),
                 cmdline: read_cmdline(pid),
-            })
+            },
+            None => ListeningPort {
+                port,
+                pid: 0,
+                exe: "<no owning process found>".into(),
+                cmdline: String::new(),
+            },
         })
         .collect()
 }

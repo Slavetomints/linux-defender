@@ -67,6 +67,88 @@ const KNOWN_TOOL_NAMES: &[&str] = &[
     "rathole",
 ];
 
+/// The known tool `fname` is, if any: the part of the name before the first
+/// `-`, `_` or `.` must equal a tool name (`pspy64-linux`, `chisel_1.9.1`,
+/// `nc.traditional`). A substring test made `nc` match `sync`,
+/// `libncurses.list` and `launcher-script.sh`.
+fn known_tool_match(fname: &str) -> Option<&'static str> {
+    let lower = fname.to_lowercase();
+    let head = lower.split(['-', '_', '.']).next().unwrap_or(&lower);
+    KNOWN_TOOL_NAMES.iter().copied().find(|t| *t == head)
+}
+
+/// First bytes of a file (enough for magic numbers and a shebang).
+fn read_head(path: &std::path::Path, n: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    crate::core::scan::open_nonblocking(path)
+        .ok()
+        .filter(|(_, m)| m.is_file())
+        .map(|(f, _)| f)?
+        .take(n)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+/// Package/runtime stores full of legitimately unpackaged binaries
+/// (flatpak, snap, container layers). Not a place to judge files one by one.
+fn is_content_store(path: &std::path::Path) -> bool {
+    [
+        "/var/lib/flatpak",
+        "/var/lib/snapd",
+        "/var/lib/docker",
+        "/var/lib/containers",
+        "/var/lib/containerd",
+    ]
+    .iter()
+    .any(|d| path.starts_with(d))
+}
+
+/// The first `depth` components of `path` (`/var/lib/foo/x/y` → `/var/lib/foo`).
+fn group_dir(path: &std::path::Path, depth: usize) -> std::path::PathBuf {
+    path.components().take(depth + 1).collect()
+}
+
+/// One finding per directory: count plus the first few paths. Returns the
+/// number of findings emitted.
+fn emit_grouped(
+    ctx: &DefenderContext,
+    grouped: &std::collections::BTreeMap<std::path::PathBuf, Vec<std::path::PathBuf>>,
+    what: &str,
+    advice: &str,
+) -> u32 {
+    let mut n = 0;
+    for (dir, paths) in grouped {
+        n += 1;
+        let sample: Vec<String> = paths
+            .iter()
+            .take(15)
+            .map(|p| p.display().to_string())
+            .collect();
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "attacker_tools",
+                format!("{} {} under {}", paths.len(), what, dir.display()),
+                format!(
+                    "{}{}",
+                    sample.join("\n"),
+                    if paths.len() > sample.len() {
+                        format!("\n... and {} more", paths.len() - sample.len())
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+            .with_path(dir.clone())
+            .with_context("count", paths.len().to_string())
+            .with_verdict(Verdict::Investigate, advice.to_string()),
+        );
+    }
+    n
+}
+
 /// Directories scanned for known tool names.
 const TOOL_SCAN_DIRS: &[&str] = &[
     "/tmp", "/dev/shm", "/var/tmp", "/run/shm", "/opt", "/var/lib",
@@ -107,6 +189,8 @@ pub fn run(ctx: &DefenderContext) -> Result {
 fn scan_known_tools(ctx: &DefenderContext) {
     ctx.log_msg("[+] Scanning temp dirs for staged attacker tools...");
     let mut count = 0u32;
+    let mut grouped: std::collections::BTreeMap<std::path::PathBuf, Vec<std::path::PathBuf>> =
+        Default::default();
     // Used to tell vendor binaries (e.g. Splunk under /opt) from dropped tooling.
     let pm = detect_package_manager();
 
@@ -126,7 +210,13 @@ fn scan_known_tools(ctx: &DefenderContext) {
     }
 
     for dir in &dirs {
-        for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        for entry in WalkDir::new(dir)
+            .follow_links(false)
+            .into_iter()
+            // Never descend into flatpak/snap/container stores.
+            .filter_entry(|e| !is_content_store(e.path()))
+            .flatten()
+        {
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -136,8 +226,14 @@ fn scan_known_tools(ctx: &DefenderContext) {
                 .map(|n| n.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
 
-            let matched = KNOWN_TOOL_NAMES.iter().find(|&&t| fname.contains(t));
-            if let Some(&tool) = matched {
+            // A name match only counts for something that can run: an ELF
+            // or an executable file. A `nmap.txt` note is not a tool.
+            let Ok(meta) = path.metadata() else { continue };
+            let executable = meta.permissions().mode() & 0o111 != 0;
+            let head = read_head(path, 512).unwrap_or_default();
+            let runnable = executable || head.starts_with(b"\x7fELF");
+            let matched = known_tool_match(&fname).filter(|_| runnable);
+            if let Some(tool) = matched {
                 ctx.log_msg(&format!(
                     "[!] Known attacker tool found: {}",
                     path.display()
@@ -175,14 +271,10 @@ fn scan_known_tools(ctx: &DefenderContext) {
                 // check the filename and content for suspicious patterns.
                 // Skip compiled binaries (ELF magic 0x7f 'E' 'L' 'F') -- their string
                 // tables would produce false positives from embedded library names.
-                let Ok(meta) = path.metadata() else { continue };
-                if meta.permissions().mode() & 0o111 == 0 {
+                if !executable {
                     continue;
                 }
-                let raw = match std::fs::read(path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
+                let raw = head;
                 if raw.starts_with(b"\x7fELF") {
                     // A compiled executable in a staging dir is a TTP on its own: no
                     // legit reason for an ELF to sit in a world-writable/volatile dir,
@@ -192,6 +284,22 @@ fn scan_known_tools(ctx: &DefenderContext) {
                     //  - semi-persistent (/opt, /var/lib, ~/.cache): only if unpackaged
                     let path_str = path.to_string_lossy().to_string();
                     let volatile = is_volatile_path(path);
+                    if !volatile && is_content_store(path) {
+                        continue;
+                    }
+                    if !volatile {
+                        // Outside /tmp an unpackaged binary is often a vendor
+                        // app (/opt/splunk, ~/.cache tools). Grouped per
+                        // directory below so 5000 flatpak files do not bury
+                        // the one implant.
+                        if pm == PkgManager::Unknown || !is_package_owned(&path_str, pm) {
+                            grouped
+                                .entry(group_dir(path, 3))
+                                .or_default()
+                                .push(path.to_path_buf());
+                        }
+                        continue;
+                    }
                     let packaged =
                         !volatile && pm != PkgManager::Unknown && is_package_owned(&path_str, pm);
                     if packaged {
@@ -273,6 +381,14 @@ fn scan_known_tools(ctx: &DefenderContext) {
         }
     }
 
+    count += emit_grouped(
+        ctx,
+        &grouped,
+        "unpackaged executable(s)",
+        "Unpackaged ELF executables outside the package-managed tree. Usually a vendor \
+         app; occasionally renamed tooling. Check the newest ones (ls -lt) and anything \
+         you do not recognise.",
+    );
     ctx.log_msg(&format!("[✓] Known-tool scan: {} hit(s)", count));
 }
 
@@ -282,6 +398,8 @@ fn scan_known_tools(ctx: &DefenderContext) {
 fn scan_hidden_home_executables(ctx: &DefenderContext) {
     ctx.log_msg("[+] Scanning hidden home directories for executables...");
     let mut count = 0u32;
+    let mut hidden: std::collections::BTreeMap<std::path::PathBuf, Vec<std::path::PathBuf>> =
+        Default::default();
 
     let home_dirs: Vec<String> = parse_home_dirs_from_passwd();
 
@@ -302,44 +420,25 @@ fn scan_hidden_home_executables(ctx: &DefenderContext) {
                     continue;
                 }
                 let Ok(meta) = path.metadata() else { continue };
-                let mode = meta.permissions().mode();
-                if mode & 0o111 == 0 {
+                if meta.permissions().mode() & 0o111 == 0 {
                     continue;
-                } // not executable
-
-                count += 1;
-                ctx.emit(
-                    Finding::new(
-                        Severity::High,
-                        "attacker_tools",
-                        format!("Executable in hidden home dir: {}", path.display()),
-                        format!(
-                            "path: {}\nmode: {:o}\nhome: {}\nsubdir: {}",
-                            path.display(),
-                            mode,
-                            home,
-                            subdir
-                        ),
-                    )
-                    .with_path(path.to_path_buf())
-                    .with_context("path", path.display().to_string())
-                    .with_context("mode", format!("{:o}", mode))
-                    .with_context("home", home.clone())
-                    .with_context("subdir", subdir.to_string())
-                    .with_verdict(
-                        Verdict::Investigate,
-                        format!(
-                            "Executable found in hidden home directory {}. \
-                             Legitimate tools installed by package managers use \
-                             well-known names; novel binaries here are suspicious. \
-                             Verify the binary's origin and remove if unrecognised.",
-                            path.display()
-                        ),
-                    ),
-                );
+                }
+                // Group by home/subdir/<next dir> (one finding per tool dir).
+                let depth = std::path::Path::new(home).components().count() + 1;
+                hidden
+                    .entry(group_dir(path, depth))
+                    .or_default()
+                    .push(path.to_path_buf());
             }
         }
     }
+    count += emit_grouped(
+        ctx,
+        &hidden,
+        "executable(s) in a hidden home directory",
+        "Tools installed per user (pip --user, npm, language servers) live here, and so do \
+         dropped implants. Check anything recent or unfamiliar.",
+    );
 
     ctx.log_msg(&format!("[✓] Hidden home exec scan: {} hit(s)", count));
 }
@@ -445,28 +544,36 @@ fn classify_double_ext(fname: &str) -> Option<&'static str> {
     None
 }
 
-// ─── Check 4: processes running from deleted/anonymous exe ───────────────────
-
-/// Check `/proc/*/exe` for processes running from deleted on-disk files or memfd.
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn tool_name_exact_match() {
-        let fname = "nmap";
-        let matched = KNOWN_TOOL_NAMES.iter().find(|&&t| fname.contains(t));
-        assert!(matched.is_some());
-        assert_eq!(*matched.unwrap(), "nmap");
+        assert_eq!(known_tool_match("nmap"), Some("nmap"));
+        assert_eq!(known_tool_match("chisel_1.9.1_linux_amd64"), Some("chisel"));
+        assert_eq!(known_tool_match("nc.traditional"), Some("nc"));
+    }
+
+    #[test]
+    fn substrings_of_ordinary_names_do_not_match() {
+        for n in [
+            "sync",
+            "libncurses.list",
+            "launcher-script.sh",
+            "function.php",
+            "frpc_notes",
+        ] {
+            assert_ne!(known_tool_match(n), Some("nc"), "{n}");
+        }
+        assert_eq!(known_tool_match("sync"), None);
+        assert_eq!(known_tool_match("libncurses.list"), None);
     }
 
     #[test]
     fn tool_name_case_insensitive_partial() {
         // e.g. "PSPY64-linux" should match "pspy64"
-        let fname = "pspy64-linux".to_string();
-        let lower = fname.to_lowercase();
-        let matched = KNOWN_TOOL_NAMES.iter().find(|&&t| lower.contains(t));
-        assert!(matched.is_some());
+        assert_eq!(known_tool_match("PSPY64-linux"), Some("pspy64"));
     }
 
     #[test]
@@ -485,9 +592,7 @@ mod tests {
     #[test]
     fn tool_name_no_false_positive() {
         // "script.sh" should not match any tool name
-        let fname = "script.sh";
-        let matched = KNOWN_TOOL_NAMES.iter().find(|&&t| fname.contains(t));
-        assert!(matched.is_none());
+        assert!(known_tool_match("script.sh").is_none());
     }
 
     #[test]

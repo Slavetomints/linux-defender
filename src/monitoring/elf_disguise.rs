@@ -86,48 +86,10 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
     let mut findings = 0u32;
 
-    // ── Check 1: ELF in temp/memory dirs ────────────────────────────────────
-    for root in TEMP_DIRS {
-        let root_path = Path::new(root);
-        if !root_path.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(root_path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            let path = entry.path();
-            if is_elf(path) {
-                findings += 1;
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                ctx.emit(
-                    Finding::new(
-                        Severity::Critical,
-                        "elf_disguise",
-                        format!("ELF binary in temp dir: {}", path.display()),
-                        format!(
-                            "path: {}\nreason: ELF executable staged in volatile directory",
-                            path.display()
-                        ),
-                    )
-                    .with_path(path.to_path_buf())
-                    .with_context("path", path.display().to_string())
-                    .with_context("check", "elf-in-temp")
-                    .with_verdict(
-                        Verdict::Remove,
-                        format!(
-                            "{} is an ELF executable in {}. Legitimate processes do not store \
-                             executables here. This is a staged payload, implant, or tool \
-                             dropped by the red team. Delete it immediately.",
-                            name, root
-                        ),
-                    ),
-                );
-            }
-        }
-    }
+    // ELF binaries staged in /tmp, /dev/shm, ... are attacker_tools' finding
+    // (with package and name context); not repeated here.
+    // One finding per file across the checks below.
+    let mut already_seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
     // ── Check 2: Hidden ELF (dotfile) ────────────────────────────────────────
     for root in GENERAL_ROOTS {
@@ -145,8 +107,9 @@ pub fn run(ctx: &DefenderContext) -> Result {
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
 
             if fname.starts_with('.') && is_elf(path) {
-                // Skip if already caught by check 1
-                if TEMP_DIRS.iter().any(|t| path.starts_with(t)) {
+                if TEMP_DIRS.iter().any(|t| path.starts_with(t))
+                    || !already_seen.insert(path.to_path_buf())
+                {
                     continue;
                 }
                 findings += 1;
@@ -194,7 +157,11 @@ pub fn run(ctx: &DefenderContext) -> Result {
                 Some(e) => e,
                 None => continue,
             };
-            if TEXT_EXTENSIONS.iter().any(|&e| e == file_ext) && is_elf(path) {
+            if TEXT_EXTENSIONS.iter().any(|&e| e == file_ext)
+                && is_elf(path)
+                && !TEMP_DIRS.iter().any(|t| path.starts_with(t))
+                && already_seen.insert(path.to_path_buf())
+            {
                 findings += 1;
                 ctx.emit(
                     Finding::new(
@@ -271,7 +238,6 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     // ── Check 5: ELF in web root ──────────────────────────────────────────────
-    let already_seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for root in WEB_ROOTS {
         let root_path = Path::new(root);
         if !root_path.exists() {
@@ -284,10 +250,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
             .filter(|e| e.file_type().is_file())
         {
             let path = entry.path();
-            if already_seen.contains(path) {
-                continue;
-            }
-            if is_elf(path) {
+            if is_elf(path) && already_seen.insert(path.to_path_buf()) {
                 findings += 1;
                 ctx.emit(
                     Finding::new(

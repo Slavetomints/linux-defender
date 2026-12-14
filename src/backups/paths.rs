@@ -73,6 +73,15 @@ pub const ALL_PATHS: &[&str] = &[
     "/etc/init.d/splunk",
     "/etc/sysconfig/splunk",
     "/opt/splunk/etc/splunk-launch.conf",
+    // Roundcube 1.6 tarball install's config (DSN, des_key).
+    "/opt/roundcube/config",
+    // Network addressing, for `service-restore --network`. Keep in step
+    // with `core::netconfig::ALL_NET_CONFIG_PATHS`.
+    "/etc/netplan",
+    "/etc/NetworkManager/system-connections",
+    "/etc/network/interfaces",
+    "/etc/network/interfaces.d",
+    "/etc/sysconfig/network-scripts",
 ];
 
 /// Drop every path that lives underneath another path in the same list.

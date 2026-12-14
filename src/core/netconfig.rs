@@ -175,6 +175,207 @@ pub fn live_addrs() -> Vec<IfaceAddr> {
         .unwrap_or_default()
 }
 
+/// The network management stack that owns the box's addressing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetStack {
+    /// netplan YAML (rendered to systemd-networkd or NetworkManager).
+    Netplan,
+    /// NetworkManager keyfiles, driven through `nmcli`.
+    NetworkManager,
+    /// ifupdown, `/etc/network/interfaces`.
+    Interfaces,
+    /// `/etc/sysconfig/network-scripts/ifcfg-*` (older RHEL).
+    Sysconfig,
+}
+
+impl NetStack {
+    /// Human-readable label.
+    pub fn label(self) -> &'static str {
+        match self {
+            NetStack::NetworkManager => "NetworkManager (nmcli)",
+            NetStack::Netplan => "netplan",
+            NetStack::Interfaces => "/etc/network/interfaces",
+            NetStack::Sysconfig => "/etc/sysconfig/network-scripts",
+        }
+    }
+
+    /// The files and directories that hold this stack's configuration.
+    pub fn config_paths(self) -> &'static [&'static str] {
+        match self {
+            NetStack::Netplan => &["/etc/netplan"],
+            NetStack::NetworkManager => &["/etc/NetworkManager/system-connections"],
+            NetStack::Interfaces => &["/etc/network/interfaces", "/etc/network/interfaces.d"],
+            NetStack::Sysconfig => &["/etc/sysconfig/network-scripts"],
+        }
+    }
+}
+
+/// Every path any [`NetStack`] keeps its configuration in.
+pub const ALL_NET_CONFIG_PATHS: &[&str] = &[
+    "/etc/netplan",
+    "/etc/NetworkManager/system-connections",
+    "/etc/network/interfaces",
+    "/etc/network/interfaces.d",
+    "/etc/sysconfig/network-scripts",
+];
+
+/// Choose the stack from what is on the box: netplan files win (they are
+/// the source of truth even when NetworkManager renders them), then a
+/// running NetworkManager, then ifupdown, then sysconfig.
+pub fn pick_net_stack(netplan_files: bool, nm_active: bool, has_interfaces: bool) -> NetStack {
+    if netplan_files {
+        NetStack::Netplan
+    } else if nm_active {
+        NetStack::NetworkManager
+    } else if has_interfaces {
+        NetStack::Interfaces
+    } else {
+        NetStack::Sysconfig
+    }
+}
+
+/// Probe the host for the stack that owns its addressing.
+pub fn detect_net_stack() -> NetStack {
+    let netplan_files = std::fs::read_dir("/etc/netplan")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()).any(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x == "yaml" || x == "yml")
+            })
+        })
+        .unwrap_or(false)
+        && std::path::Path::new("/usr/sbin/netplan").exists();
+    let nm_active = std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "NetworkManager"])
+        .status()
+        .is_ok_and(|s| s.success());
+    pick_net_stack(
+        netplan_files,
+        nm_active,
+        std::path::Path::new("/etc/network/interfaces").exists(),
+    )
+}
+
+/// Non-loopback interface names from `/sys/class/net`, sorted; `eth0` if
+/// none can be read.
+pub fn detect_interfaces() -> Vec<String> {
+    let mut ifaces: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "lo")
+                .collect()
+        })
+        .unwrap_or_default();
+    ifaces.sort();
+    if ifaces.is_empty() {
+        ifaces.push("eth0".into());
+    }
+    ifaces
+}
+
+/// Name of the connection bound to `device` in `nmcli -t -f NAME,DEVICE
+/// connection show` output. Colons inside names are escaped as `\:` by nmcli.
+pub fn connection_for_device(nmcli_output: &str, device: &str) -> Option<String> {
+    nmcli_output.lines().find_map(|line| {
+        // Split on the last unescaped ':'.
+        let bytes = line.as_bytes();
+        let split = (0..bytes.len())
+            .rev()
+            .find(|&i| bytes[i] == b':' && (i == 0 || bytes[i - 1] != b'\\'))?;
+        let (name, dev) = (&line[..split], &line[split + 1..]);
+        (dev == device && !name.is_empty()).then(|| name.replace("\\:", ":"))
+    })
+}
+
+/// Replace any existing `iface <iface> <family> ...` stanza in an
+/// `/etc/network/interfaces` file with `stanza`, so re-running does not
+/// pile up duplicate (conflicting) definitions. `family` is `inet` or
+/// `inet6`; the other family's stanza is left alone.
+pub fn replace_iface_stanza(existing: &str, iface: &str, family: &str, stanza: &str) -> String {
+    let starts_stanza = |l: &str| {
+        let t = l.trim_start();
+        [
+            "iface ",
+            "auto ",
+            "allow-",
+            "mapping ",
+            "source ",
+            "source-directory ",
+        ]
+        .iter()
+        .any(|k| t.starts_with(k))
+    };
+    let is_ours = |l: &str| {
+        let mut toks = l.split_whitespace();
+        toks.next() == Some("iface") && toks.next() == Some(iface) && toks.next() == Some(family)
+    };
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in existing.lines() {
+        if starts_stanza(line) {
+            skipping = is_ours(line);
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out.push_str(stanza);
+    out
+}
+
+/// The interface the IPv4 default route leaves through, from `ip -4 route
+/// show default` output.
+pub fn default_route_iface(ip_route: &str) -> Option<String> {
+    ip_route.lines().find_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.first() != Some(&"default") {
+            return None;
+        }
+        w.windows(2)
+            .find(|p| p[0] == "dev")
+            .map(|p| p[1].to_string())
+    })
+}
+
+/// The IPv4 default gateway, from `ip -4 route show default` output.
+pub fn default_gateway(ip_route: &str) -> Option<std::net::Ipv4Addr> {
+    ip_route.lines().find_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.first() != Some(&"default") {
+            return None;
+        }
+        w.windows(2)
+            .find(|p| p[0] == "via")
+            .and_then(|p| p[1].parse().ok())
+    })
+}
+
+/// Search domains from `resolv.conf` text (the last `search` line wins, as
+/// in the resolver).
+pub fn resolv_search(text: &str) -> Vec<String> {
+    text.lines()
+        .rev()
+        .filter_map(|l| l.trim().strip_prefix("search"))
+        .find(|rest| rest.starts_with(char::is_whitespace))
+        .map(|rest| rest.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `name` is a plausible interface name (safe to put in a shell
+/// script and a file name): 1-15 characters of `[A-Za-z0-9_.:@-]`.
+pub fn valid_iface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:@-".contains(c))
+}
+
 /// `/proc/net/route` from the Ecom box: one /24 on ens18, a default route
 /// via the router, a reject route and a gatewayless default.
 #[cfg(test)]
@@ -221,6 +422,29 @@ mod tests {
         assert!(lan.contains("172.20.240.120".parse().unwrap()));
         assert!(!lan.contains("172.20.241.1".parse().unwrap()));
         assert!(!lan.contains("fd00::1".parse().unwrap()), "other family");
+    }
+
+    #[test]
+    fn the_stack_is_netplan_when_its_files_exist() {
+        assert_eq!(pick_net_stack(true, true, true), NetStack::Netplan);
+        assert_eq!(pick_net_stack(false, true, true), NetStack::NetworkManager);
+        assert_eq!(pick_net_stack(false, false, true), NetStack::Interfaces);
+        assert_eq!(pick_net_stack(false, false, false), NetStack::Sysconfig);
+    }
+
+    #[test]
+    fn routes_and_resolver_settings_are_read() {
+        let r = "default via 172.20.240.254 dev ens33 proto static metric 100\n172.20.240.0/24 dev ens33 proto kernel scope link src 172.20.240.10\n";
+        assert_eq!(default_route_iface(r).as_deref(), Some("ens33"));
+        assert_eq!(default_gateway(r), Some("172.20.240.254".parse().unwrap()));
+        assert_eq!(default_route_iface("172.20.240.0/24 dev ens33\n"), None);
+        assert_eq!(
+            resolv_search("nameserver 127.0.0.53\nsearch underpressure.local lab\nsearchx y\n"),
+            vec!["underpressure.local", "lab"]
+        );
+        assert!(valid_iface_name("ens33"));
+        assert!(!valid_iface_name("ens33; rm -rf /"));
+        assert!(!valid_iface_name(""));
     }
 
     #[test]

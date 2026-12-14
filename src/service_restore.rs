@@ -22,6 +22,7 @@ use crate::core::{DefenderContext, Result};
 
 pub mod distro;
 pub mod dovecot;
+pub mod network;
 pub mod opencart;
 pub mod postfix;
 pub mod prestashop;
@@ -94,6 +95,52 @@ pub struct CliArgs {
     /// Override the PrestaShop download URL (defaults to pinned release)
     #[arg(long)]
     pub prestashop_url: Option<String>,
+
+    /// Restore IP addressing from the oldest backup, or the team topology
+    /// when no backup holds the network config. A revert is armed first.
+    #[arg(long)]
+    pub network: bool,
+
+    /// Interface for --network (default: the one on the LAN)
+    #[arg(long)]
+    pub network_iface: Option<String>,
+
+    /// Seconds before an unconfirmed --network change reverts itself
+    #[arg(long, default_value_t = 120)]
+    pub network_timeout: u64,
+
+    /// Force where --network takes the desired state from
+    #[arg(long, value_enum)]
+    pub network_from: Option<network::Source>,
+
+    /// Keep the backup's DNS servers even when the topology names others
+    #[arg(long)]
+    pub network_keep_backup_dns: bool,
+}
+
+impl Default for CliArgs {
+    /// Nothing selected, with the same defaults as the command line.
+    fn default() -> Self {
+        Self {
+            ssh: false,
+            postfix: false,
+            dovecot: false,
+            splunk: false,
+            splunk_url: None,
+            opencart: false,
+            opencart_path: PathBuf::from("/var/www/html"),
+            opencart_url: None,
+            roundcube: false,
+            prestashop: false,
+            prestashop_path: PathBuf::from("/var/www/html"),
+            prestashop_url: None,
+            network: false,
+            network_iface: None,
+            network_timeout: 120,
+            network_from: None,
+            network_keep_backup_dns: false,
+        }
+    }
 }
 
 /// Run each requested service restore in flag order.
@@ -105,6 +152,18 @@ pub fn run(
     args: &CliArgs,
     creds: Option<&RestoreCredentials>,
 ) -> Result<()> {
+    if args.network {
+        ctx.progress("[+] Restoring IP addressing");
+        network::run(
+            ctx,
+            &network::Options {
+                iface: args.network_iface.clone(),
+                timeout_secs: args.network_timeout,
+                from: args.network_from,
+                keep_backup_dns: args.network_keep_backup_dns,
+            },
+        )?;
+    }
     if args.ssh {
         ctx.progress("[+] Restoring SSH");
         ssh::run(ctx)?;

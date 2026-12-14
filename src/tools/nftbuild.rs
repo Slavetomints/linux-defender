@@ -330,19 +330,119 @@ pub fn live_dependencies() -> Carryover {
     carry_over(live, &on_link_subnets(), listed)
 }
 
+/// Where the dependency rules go: the base chains hooked on output and
+/// input in nftbuild's ruleset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterHooks {
+    /// Table family (`inet`, `ip` or `ip6`).
+    pub family: String,
+    /// Table name.
+    pub table: String,
+    /// Chain hooked on output.
+    pub output: String,
+    /// Chain hooked on input.
+    pub input: String,
+}
+
+impl Default for FilterHooks {
+    /// nftbuild's usual layout: `table inet filter` with chains `input`
+    /// and `output`.
+    fn default() -> Self {
+        Self {
+            family: "inet".into(),
+            table: "filter".into(),
+            output: "output".into(),
+            input: "input".into(),
+        }
+    }
+}
+
+impl FilterHooks {
+    /// Whether rules matching `addr` can live in this table: an `ip` table
+    /// cannot hold an `ip6` match, nor the reverse.
+    fn carries(&self, addr: IpAddr) -> bool {
+        match self.family.as_str() {
+            "ip" => addr.is_ipv4(),
+            "ip6" => addr.is_ipv6(),
+            _ => true,
+        }
+    }
+}
+
+/// Find the filter chains hooked on output and input in `config` (nft
+/// syntax). Chains are found by their `type filter hook <hook>` line, not
+/// their name, and the table holding the output hook wins. Falls back to
+/// [`FilterHooks::default`] when nothing matches.
+pub fn filter_hooks(config: &str) -> FilterHooks {
+    // (family, table, chain, hook) for every filter base chain.
+    let mut found: Vec<(String, String, String, String)> = Vec::new();
+    let mut table: Option<(String, String)> = None;
+    let mut chain: Option<String> = None;
+    for line in config.lines() {
+        let words: Vec<&str> = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        match words.as_slice() {
+            ["table", family, name, ..] if *name != "{" => {
+                table = Some((family.to_string(), name.trim_end_matches('{').to_string()));
+                chain = None;
+            }
+            ["table", name, ..] => {
+                // A table with no family is `ip`.
+                table = Some(("ip".into(), name.trim_end_matches('{').to_string()));
+                chain = None;
+            }
+            ["chain", name, ..] => chain = Some(name.trim_end_matches('{').to_string()),
+            _ => {}
+        }
+        // The hook may share the line with `chain <name> {`.
+        let hook = words
+            .windows(4)
+            .find(|w| w[0] == "type" && w[1] == "filter" && w[2] == "hook")
+            .map(|w| w[3].trim_end_matches(';').to_string());
+        if let (Some(hook), Some((family, name)), Some(c)) = (hook, &table, &chain) {
+            found.push((family.clone(), name.clone(), c.clone(), hook));
+        }
+    }
+    let Some((family, table, output, _)) = found.iter().find(|f| f.3 == "output").cloned() else {
+        return FilterHooks::default();
+    };
+    let input = found
+        .iter()
+        .find(|f| f.0 == family && f.1 == table && f.3 == "input")
+        .map(|f| f.2.clone())
+        .unwrap_or_else(|| "input".into());
+    FilterHooks {
+        family,
+        table,
+        output,
+        input,
+    }
+}
+
 /// nft statements that keep `deps` reachable and stop their traffic from
-/// landing the peer in nftbuild's dynamic blacklist. They are `insert`ed, so
-/// they sit ahead of the catch-all drops.
-pub fn dependency_rules(deps: &[Dependency]) -> String {
+/// landing the peer in nftbuild's dynamic blacklist. They are `insert`ed
+/// into the chains in `hooks`, so they sit ahead of the catch-all drops. A
+/// peer whose address family the table cannot hold is skipped.
+pub fn dependency_rules(deps: &[Dependency], hooks: &FilterHooks) -> String {
+    let FilterHooks {
+        family: tf,
+        table,
+        output,
+        input,
+    } = hooks;
     let mut out = String::new();
     out.push('\n');
     out.push_str(DEPS_MARKER);
     out.push('\n');
     let mut peers: Vec<String> = Vec::new();
-    for d in deps {
+    for d in deps.iter().filter(|d| hooks.carries(d.addr)) {
         let family = if d.addr.is_ipv4() { "ip" } else { "ip6" };
         out.push_str(&format!(
-            "insert rule inet filter output {family} daddr {} tcp dport {} ct state new accept comment \"linux-defender dependency\"\n",
+            "insert rule {tf} {table} {output} {family} daddr {} tcp dport {} ct state new accept comment \"linux-defender dependency\"\n",
             d.addr, d.port
         ));
         let p = format!("{family} saddr {}", d.addr);
@@ -354,13 +454,41 @@ pub fn dependency_rules(deps: &[Dependency]) -> String {
     // trips the UDP scan rule): drop that chatter quietly instead.
     for p in &peers {
         out.push_str(&format!(
-            "insert rule inet filter input {p} udp dport {{ 137, 138 }} drop comment \"linux-defender: no blacklist for dependency\"\n"
+            "insert rule {tf} {table} {input} {p} udp dport {{ 137, 138 }} drop comment \"linux-defender: no blacklist for dependency\"\n"
         ));
         out.push_str(&format!(
-            "insert rule inet filter input {p} ct state established,related accept comment \"linux-defender dependency\"\n"
+            "insert rule {tf} {table} {input} {p} ct state established,related accept comment \"linux-defender dependency\"\n"
         ));
     }
     out
+}
+
+/// Dry-run `config` with `nft -c -f` from a private temp file next to
+/// [`NFT_CONFIG_PATH`], so a config the kernel would reject is never
+/// persisted (the nftables service would then load nothing at boot).
+fn check_config(config: &str) -> Result<()> {
+    use std::io::Write;
+    let dir = Path::new(NFT_CONFIG_PATH)
+        .parent()
+        .unwrap_or_else(|| Path::new("/etc"));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".linux-defender-nft.")
+        .tempfile_in(dir)?;
+    tmp.write_all(config.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    let check = Command::new("nft")
+        .arg("-c")
+        .arg("-f")
+        .arg(tmp.path())
+        .output()?;
+    if check.status.success() {
+        Ok(())
+    } else {
+        Err(DefenderError::Command(format!(
+            "nftbuild's config with the dependency rules does not pass nft -c ({})",
+            String::from_utf8_lossy(&check.stderr).trim()
+        )))
+    }
 }
 
 /// Remove a previously appended dependency block from `config`.
@@ -609,8 +737,9 @@ fn apply(box_type: BoxType, opts: &RunOptions, deps: &[Dependency]) -> Result<St
     let result = run(box_type, opts)?;
     let mut config = strip_dependency_block(&result.config);
     if !deps.is_empty() {
-        config.push_str(&dependency_rules(deps));
-        std::fs::write(NFT_CONFIG_PATH, &config)?;
+        config.push_str(&dependency_rules(deps, &filter_hooks(&config)));
+        check_config(&config)?;
+        crate::core::context::write_replacing(Path::new(NFT_CONFIG_PATH), &config)?;
         let load = Command::new("nft").args(["-f", NFT_CONFIG_PATH]).output()?;
         if !load.status.success() {
             return Err(DefenderError::Command(format!(
@@ -790,7 +919,11 @@ ff000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000
 
     #[test]
     fn dependency_rules_keep_db_and_ad_open_and_off_the_blacklist() {
-        let rules = dependency_rules(&[dep("172.20.240.120", 1433), dep("172.20.240.100", 88)]);
+        let rules = dependency_rules(
+            &[dep("172.20.240.120", 1433), dep("172.20.240.100", 88)],
+            &FilterHooks::default(),
+        );
+        assert!(rules.contains("insert rule inet filter output ip daddr 172.20.240.120"));
         assert!(rules.contains("ip daddr 172.20.240.120 tcp dport 1433"));
         assert!(rules.contains("ip daddr 172.20.240.100 tcp dport 88"));
         assert!(rules.contains("ip saddr 172.20.240.100 udp dport { 137, 138 } drop"));
@@ -800,6 +933,58 @@ ff000000000000000000000000000000 08 00000000000000000000000000000000 00 00000000
             parse_dependencies_file("# db\n172.20.240.120:1433\n[fd00::1]:88 # ad\n\nbad\n"),
             vec![dep("172.20.240.120", 1433), dep("fd00::1", 88)]
         );
+    }
+
+    #[test]
+    fn dependency_rules_go_where_nftbuild_hooked_its_chains() {
+        let cfg = "\
+flush ruleset
+table ip nat {
+    chain postrouting { type nat hook postrouting priority 100; }
+}
+table inet fw { # nftbuild
+    chain IN {
+        type filter hook input priority 0; policy drop;
+    }
+    chain OUT {
+        type filter hook output priority 0; policy drop;
+    }
+}
+";
+        let hooks = filter_hooks(cfg);
+        assert_eq!(
+            hooks,
+            FilterHooks {
+                family: "inet".into(),
+                table: "fw".into(),
+                output: "OUT".into(),
+                input: "IN".into(),
+            }
+        );
+        let rules = dependency_rules(&[dep("172.20.240.120", 1433)], &hooks);
+        assert!(rules.contains("insert rule inet fw OUT ip daddr 172.20.240.120"));
+        assert!(rules.contains("insert rule inet fw IN ip saddr 172.20.240.120"));
+
+        assert_eq!(filter_hooks("flush ruleset\n"), FilterHooks::default());
+        let one_line = filter_hooks(
+            "table inet f {\n chain o { type filter hook output priority 0; }\n}\ntable fam {\n}\n",
+        );
+        assert_eq!(
+            (one_line.table.as_str(), one_line.output.as_str()),
+            ("f", "o")
+        );
+
+        // An ip-family table cannot hold ip6 matches: skip those peers.
+        let v4_only = filter_hooks(
+            "table ip filter {\n chain output {\n  type filter hook output priority 0;\n }\n}\n",
+        );
+        assert_eq!(v4_only.family, "ip");
+        let rules = dependency_rules(
+            &[dep("fd00::100", 389), dep("172.20.240.100", 389)],
+            &v4_only,
+        );
+        assert!(!rules.contains("fd00::100"));
+        assert!(rules.contains("insert rule ip filter output ip daddr 172.20.240.100"));
     }
 
     #[test]

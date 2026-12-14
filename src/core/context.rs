@@ -153,9 +153,25 @@ fn move_into_quarantine(path: &Path, dest: PathBuf) -> std::io::Result<PathBuf> 
 
 /// Copy `path` into the quarantine, leaving the original in place. Used
 /// before a file is edited in place.
+///
+/// An edit changes the file a symlink points at (RHEL's `/etc/rc.local` ->
+/// `rc.d/rc.local`, a dotfile linked into a dotfiles repo), so that file's
+/// content is what is saved: `cp -a` of the link alone would keep nothing.
+/// For a symlink, `<copy>.symlink-target` records where it pointed.
 pub fn quarantine_copy(path: &Path) -> std::io::Result<PathBuf> {
     let dest = quarantine_dest(path)?;
-    cp_preserving(path, &dest)?;
+    let real = std::fs::canonicalize(path)?;
+    cp_preserving(&real, &dest)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::fs::write(
+            dest.with_file_name(format!("{name}.symlink-target")),
+            format!("{} -> {}\n", path.display(), real.display()),
+        )?;
+    }
     Ok(dest)
 }
 
@@ -229,9 +245,13 @@ pub fn redact_shadow_line(line: &str) -> String {
 }
 
 /// Remove every line of `original` equal to `needle` (both trimmed). When a
-/// removed line opens a `{` block (a shell function header), the block's
-/// lines up to the matching `}` go with it. Returns the new text and how many
-/// lines were removed, or why nothing could be removed.
+/// removed line is a shell function header, the function's body goes with
+/// it: a `{ ... }` or `( ... )` body opened on the header line, or one that
+/// starts on the next non-blank, non-comment line (`sudo()` then `{`).
+/// Leaving that body behind would turn it into a brace group or subshell
+/// that runs at every shell start. When the body's end cannot be found
+/// reliably, nothing is removed. Returns the new text and how many lines
+/// were removed, or why nothing could be removed.
 pub fn remove_matching_lines(
     original: &str,
     needle: &str,
@@ -249,15 +269,7 @@ pub fn remove_matching_lines(
             i += 1;
             continue;
         }
-        let mut depth = brace_delta(lines[i]);
-        let mut end = i;
-        while depth > 0 {
-            end += 1;
-            if end >= lines.len() {
-                return Err("matched a block that never closes");
-            }
-            depth += brace_delta(lines[end]);
-        }
+        let end = block_end(&lines, i)?;
         for k in &mut keep[i..=end] {
             *k = false;
         }
@@ -276,12 +288,102 @@ pub fn remove_matching_lines(
     Ok((out, removed))
 }
 
+/// Index of the last line removed together with `lines[start]`: the end of
+/// the function body that line opens or introduces, or `start` itself.
+fn block_end(lines: &[&str], start: usize) -> std::result::Result<usize, &'static str> {
+    let header = lines[start];
+    if brace_delta(header) > 0 {
+        return matching_close(lines, start, brace_delta);
+    }
+    if paren_delta(header) > 0 {
+        return paren_body_end(lines, start);
+    }
+    if !is_bare_function_header(header) {
+        return Ok(start);
+    }
+    // `name()` or `function name` with the body on a later line.
+    let Some(body) = (start + 1..lines.len()).find(|&j| {
+        let t = lines[j].trim();
+        !t.is_empty() && !t.starts_with('#')
+    }) else {
+        return Err("function header with no body");
+    };
+    let opener = lines[body].trim_start();
+    if opener.starts_with('{') {
+        matching_close(lines, body, brace_delta)
+    } else if opener.starts_with('(') {
+        paren_body_end(lines, body)
+    } else {
+        Err("function header not followed by a body")
+    }
+}
+
+/// The line where the delimiters `delta` counts, opened at `lines[open]`,
+/// are closed again.
+fn matching_close(
+    lines: &[&str],
+    open: usize,
+    delta: fn(&str) -> i64,
+) -> std::result::Result<usize, &'static str> {
+    let mut depth = delta(lines[open]);
+    let mut end = open;
+    while depth > 0 {
+        end += 1;
+        if end >= lines.len() {
+            return Err("matched a block that never closes");
+        }
+        depth += delta(lines[end]);
+    }
+    Ok(end)
+}
+
+/// End of a `( ... )` function body opened at `lines[open]`. A `case`
+/// pattern such as `-s)` closes a paren that was never opened, so counting
+/// can end early; a body whose last line does not start with `)` is
+/// refused rather than cut in half.
+fn paren_body_end(lines: &[&str], open: usize) -> std::result::Result<usize, &'static str> {
+    let end = matching_close(lines, open, paren_delta)?;
+    if end != open && !lines[end].trim_start().starts_with(')') {
+        return Err("could not find the end of the function body");
+    }
+    Ok(end)
+}
+
+/// A shell function header with no body on the line: `name()`, `name ()`,
+/// `function name`, `function name()`.
+fn is_bare_function_header(line: &str) -> bool {
+    let t = line.trim();
+    let (rest, keyword) = match t.strip_prefix("function") {
+        Some(r) if r.starts_with(char::is_whitespace) => (r.trim_start(), true),
+        _ => (t, false),
+    };
+    let name_end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    let after: String = rest[name_end..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    name_end > 0 && (after == "()" || (keyword && after.is_empty()))
+}
+
 /// Opening minus closing braces on a shell line.
 ///
 /// Braces inside single or double quotes do not count, and a `#` only starts
 /// a comment at the beginning of a word, so `${#arr[@]}`, `$#` and
 /// `echo "}"` leave the count alone.
 fn brace_delta(line: &str) -> i64 {
+    delimiter_delta(line, '{', '}')
+}
+
+/// Opening minus closing parentheses on a shell line, with the same quote
+/// and comment rules as [`brace_delta`].
+fn paren_delta(line: &str) -> i64 {
+    delimiter_delta(line, '(', ')')
+}
+
+/// Count of `open` minus `close` outside quotes and comments.
+fn delimiter_delta(line: &str, open: char, close: char) -> i64 {
     let mut delta = 0i64;
     let mut prev: Option<char> = None;
     let mut in_single = false;
@@ -298,8 +400,8 @@ fn brace_delta(line: &str) -> i64 {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '#' if !in_single && !in_double && prev.is_none_or(char::is_whitespace) => break,
-            '{' if !in_single && !in_double => delta += 1,
-            '}' if !in_single && !in_double => delta -= 1,
+            c if c == open && !in_single && !in_double => delta += 1,
+            c if c == close && !in_single && !in_double => delta -= 1,
             _ => {}
         }
         prev = Some(c);
@@ -310,29 +412,30 @@ fn brace_delta(line: &str) -> i64 {
 /// Replace `path` with `contents` atomically (temp file in the same directory,
 /// then rename), keeping the original mode and owner. A crash mid-write never
 /// leaves a truncated `.bashrc` or crontab behind.
-fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
+///
+/// The temp file has a random name and is created exclusively, so a file or
+/// symlink planted at a predictable name cannot block the edit, and it is
+/// removed on every failure. A symlink is resolved first: renaming over it
+/// would replace the link with a regular file and leave the file it pointed
+/// at, the one everything else reads, unchanged.
+pub(crate) fn write_replacing(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{file_name}.linux-defender.tmp"));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(meta.mode() & 0o7777)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let real = std::fs::canonicalize(path)?;
+    let meta = std::fs::metadata(&real)?;
+    let dir = real
+        .parent()
+        .ok_or_else(|| std::io::Error::other("file has no parent directory"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".linux-defender.")
+        .tempfile_in(dir)?;
+    tmp.write_all(contents.as_ref())?;
+    tmp.as_file().sync_all()?;
+    // chown before chmod: chown clears set-id bits.
+    let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    tmp.persist(&real).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// `Some(true)` if `bash -n` accepts `text`, `Some(false)` if it rejects it,
@@ -780,6 +883,18 @@ impl DefenderContext {
             return false;
         }
 
+        // A symlinked rc file is itself worth knowing about: say which file
+        // was really edited.
+        if let Ok(target) = std::fs::read_link(path) {
+            let msg = format!(
+                "  {} is a symlink to {}; editing that file",
+                path.display(),
+                target.display()
+            );
+            self.log_msg(&msg);
+            let _ = self.log(&msg);
+        }
+
         match write_replacing(path, &new_content) {
             Ok(()) => {
                 let msg = format!("  removed {} line(s)", removed_count);
@@ -1082,6 +1197,128 @@ mod tests {
         assert!(remove_matching_lines("export A=curl-helper\n", "curl").is_err());
         assert!(remove_matching_lines("a\nb\n", "").is_err());
         assert!(remove_matching_lines("f() {\n  x\n", "f() {").is_err());
+    }
+
+    #[test]
+    fn a_function_body_on_the_next_line_goes_with_its_header() {
+        let keep = "alias ll='ls -l'\n";
+        for (rc, header) in [
+            // Brace on its own line.
+            (
+                "sudo()\n{\n  /tmp/.x/k \"$@\"\n  command sudo \"$@\"\n}\n",
+                "sudo()",
+            ),
+            ("function sudo\n{\n  /tmp/.x/k\n}\n", "function sudo"),
+            // Blank and comment lines may sit between header and body.
+            (
+                "function sudo ()\n\n# wrapper\n{\n  /tmp/.x/k\n}\n",
+                "function sudo ()",
+            ),
+            // Subshell bodies, opened on the header line or the next one.
+            ("sudo() (\n  /tmp/.x/k\n)\n", "sudo() ("),
+            ("sudo()\n(\n  /tmp/.x/k\n)\n", "sudo()"),
+        ] {
+            let text = format!("{rc}{keep}");
+            let (out, _) = remove_matching_lines(&text, header).unwrap();
+            assert_eq!(out, keep, "{header}");
+        }
+    }
+
+    #[test]
+    fn a_function_body_that_cannot_be_bounded_is_not_cut_in_half() {
+        // `-s)` closes a paren nobody opened: counting would stop inside.
+        let rc = "sudo()\n(\n  case $1 in\n    -s) /tmp/x ;;\n  esac\n)\n";
+        assert!(remove_matching_lines(rc, "sudo()").is_err());
+        assert!(remove_matching_lines("sudo()\n", "sudo()").is_err());
+        assert!(remove_matching_lines("sudo()\necho hi\n", "sudo()").is_err());
+        // An ordinary line that merely matches is still removed alone.
+        let (out, n) = remove_matching_lines("alias sudo='x'\nok\n", "alias sudo='x'").unwrap();
+        assert_eq!((out.as_str(), n), ("ok\n", 1));
+    }
+
+    #[test]
+    fn bare_function_headers_are_recognised() {
+        for h in [
+            "sudo()",
+            "sudo ()",
+            "sudo ( )",
+            "function sudo",
+            "function sudo()",
+        ] {
+            assert!(is_bare_function_header(h), "{h}");
+        }
+        for h in ["sudo", "function", "sudo() {", "echo hi", "f() { x; }"] {
+            assert!(!is_bare_function_header(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_planted_temp_name_cannot_block_an_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let rc = dir.path().join(".bashrc");
+        std::fs::write(&rc, "old\n").unwrap();
+        std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // The name the old code always used.
+        std::fs::write(dir.path().join("..bashrc.linux-defender.tmp"), "planted").unwrap();
+        write_replacing(&rc, "new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), "new\n");
+        let mode = std::fs::metadata(&rc).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        // Nothing of ours is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".linux-defender.")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn a_symlinked_file_is_edited_through_the_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("dotfiles-bashrc");
+        let link = dir.path().join(".bashrc");
+        std::fs::write(&real, "old\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_replacing(&link, "new\n").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link stays a link"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn quarantine_copy_of_a_symlink_keeps_the_content_it_points_at() {
+        test_quarantine();
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("rc.d-rc.local");
+        let link = dir.path().join("rc.local");
+        std::fs::write(&real, "/tmp/.x/beacon &\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copy = quarantine_copy(&link).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&copy)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            "/tmp/.x/beacon &\n"
+        );
+        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+        let note =
+            std::fs::read_to_string(copy.with_file_name(format!("{name}.symlink-target"))).unwrap();
+        assert!(note.contains("rc.d-rc.local"));
     }
 
     #[test]

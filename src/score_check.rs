@@ -824,10 +824,14 @@ fn check_smtp_send(host: &str, port: u16, from: &str, to: &str) -> (bool, String
     (true, format!("SMTP send path OK ({from} → {to})"))
 }
 
-/// IMAP functional: LOGIN then SELECT INBOX.
+/// IMAP functional: LOGIN then SELECT INBOX, as the scoring test account.
 fn check_imap_login(host: &str, port: u16, user: &str) -> (bool, String) {
-    let pass_owned = mail_check_pass();
-    let pass: &str = pass_owned;
+    imap_login(host, port, user, mail_check_pass())
+}
+
+/// Log in to IMAP at `host:port` as `user` and select INBOX. The password
+/// travels only over the socket, never on a command line.
+pub fn imap_login(host: &str, port: u16, user: &str, pass: &str) -> (bool, String) {
     let addr = format!("{host}:{port}");
     let Ok(mut s) = (match addr.parse::<SocketAddr>() {
         Ok(sa) => TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT),
@@ -1068,6 +1072,45 @@ fn write_secret_file(path: &Path, contents: &str) -> std::io::Result<()> {
 fn restrict_secret_file(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// [`MAIL_CHECKS`] for a box where Dovecot does (`pop3 = Some(true)`) or
+/// does not serve POP3 (`None`: unknown, keep the check), with webmail at
+/// `/` when Roundcube is a vhost's DocumentRoot instead of the package's
+/// `/roundcube/` alias.
+pub fn mail_checks_for(pop3: Option<bool>, webmail_at_root: bool) -> Vec<ServiceCheck> {
+    MAIL_CHECKS
+        .iter()
+        .filter(|c| !(c.port == 110 && pop3 == Some(false)))
+        .cloned()
+        .map(|mut c| {
+            if webmail_at_root && let CheckKind::Http { path, .. } = &mut c.kind {
+                *path = "/";
+            }
+            c
+        })
+        .collect()
+}
+
+/// Whether Dovecot's `protocols` setting (`doveconf -h protocols`) includes
+/// POP3.
+pub fn dovecot_serves_pop3(protocols: &str) -> bool {
+    protocols
+        .split_whitespace()
+        .any(|p| p.trim_matches('"') == "pop3")
+}
+
+/// Mail checks for this box, from Dovecot's live protocols and where Apache
+/// serves Roundcube.
+pub fn live_mail_checks() -> Vec<ServiceCheck> {
+    let pop3 = std::process::Command::new("doveconf")
+        .args(["-h", "protocols"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| dovecot_serves_pop3(&String::from_utf8_lossy(&o.stdout)));
+    let at_root = crate::service_restore::roundcube::find_live_install().is_some_and(|i| i.at_root);
+    mail_checks_for(pop3, at_root)
 }
 
 /// Scored services for a mail box.
@@ -1313,6 +1356,28 @@ mod tests {
             }
         }
         assert_eq!(h.results.len(), HISTORY_LEN);
+    }
+
+    #[test]
+    fn mail_checks_follow_what_the_box_serves() {
+        // The webmail box: imap and lmtp only, Roundcube at a vhost's root.
+        assert!(!dovecot_serves_pop3(" imap lmtp"));
+        assert!(dovecot_serves_pop3("imap pop3 lmtp"));
+        let checks = mail_checks_for(Some(false), true);
+        assert!(!checks.iter().any(|c| c.port == 110));
+        let web = checks.iter().find(|c| c.port == 80).unwrap();
+        assert!(matches!(web.kind, CheckKind::Http { path: "/", .. }));
+        // Unknown protocols keep POP3; the package keeps its alias.
+        let checks = mail_checks_for(None, false);
+        assert!(checks.iter().any(|c| c.port == 110));
+        let web = checks.iter().find(|c| c.port == 80).unwrap();
+        assert!(matches!(
+            web.kind,
+            CheckKind::Http {
+                path: "/roundcube/",
+                ..
+            }
+        ));
     }
 
     #[test]

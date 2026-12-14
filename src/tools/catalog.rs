@@ -90,7 +90,20 @@ pub const WIZARD_SLIVER_HUNT: WizardDef = WizardDef {
     description: "Hunt (and optionally kill) Sliver C2 implants via YARA + heuristics",
 };
 
-/// Every TUI wizard available in the Tools tab.
+/// Mail AD integration (SSSD) check and repair wizard.
+pub const WIZARD_SSSD_MAIL: WizardDef = WizardDef {
+    name: "sssd_mail",
+    description: "Check the mail box's AD integration and repair what drifted (SSSD, PAM, Dovecot, Postfix)",
+};
+
+/// nopCommerce check, repair and reinstall wizard.
+pub const WIZARD_NOPCOMMERCE: WizardDef = WizardDef {
+    name: "nopcommerce",
+    description: "Check, repair or reinstall nopCommerce on Ecom, including its MSSQL login",
+};
+
+/// Every TUI wizard available in the Tools tab. The order is the index
+/// `ActiveWizard::new` matches on.
 pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_FAIL2BAN,
     &WIZARD_FIREWALL,
@@ -98,4 +111,6 @@ pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_SPLUNK,
     &WIZARD_PARANOIA,
     &WIZARD_SLIVER_HUNT,
+    &WIZARD_SSSD_MAIL,
+    &WIZARD_NOPCOMMERCE,
 ];

@@ -560,7 +560,7 @@ const BACKUP_DIR_ENV: &str = "LINUX_DEFENDER_BACKUP_DIR";
 /// Oldest first is deliberate. The baseline taken at the start of the
 /// competition predates the attacker's changes; the newest directory may be a
 /// partial backup (`--users`) or one taken after the config was poisoned.
-fn backup_dirs() -> Vec<PathBuf> {
+pub(crate) fn backup_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(custom) = std::env::var(BACKUP_DIR_ENV) {
         let custom = PathBuf::from(custom);
@@ -592,7 +592,7 @@ fn backup_dirs() -> Vec<PathBuf> {
 /// First directory in `dirs` holding a backup entry for `config_path`,
 /// together with the entry's path. Accepts both the plain entry name and the
 /// trailing-slash variant (`/etc/x/` was saved as `_etc_x_.bak`).
-fn find_backup_entry(dirs: &[PathBuf], config_path: &str) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn find_backup_entry(dirs: &[PathBuf], config_path: &str) -> Option<(PathBuf, PathBuf)> {
     let trimmed = config_path.trim_end_matches('/');
     let names = [
         bak_entry_name(trimmed),

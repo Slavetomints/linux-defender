@@ -118,11 +118,19 @@ pub fn run(ctx: &DefenderContext) -> Result {
 ///
 /// The original is copied into quarantine first (and an immutable flag
 /// cleared), so a wrong call can be put back.
+///
+/// On RHEL and Rocky `/etc/rc.local` is a symlink to `rc.d/rc.local`, so the
+/// flag is cleared on, and the no-op written to, the file it resolves to.
+/// `chattr` on the link never reaches that file.
 fn neutralise(path: &Path) -> Result {
-    crate::core::try_clear_immutable(path);
+    let real = std::fs::canonicalize(path)?;
+    crate::core::try_clear_immutable(&real);
     let saved = crate::core::context::quarantine_copy(path)?;
     println!("[+] Original saved to {}", saved.display());
-    std::fs::write(path, "#!/bin/sh\nexit 0\n")?;
+    if real != path {
+        println!("[+] {} is a link to {}", path.display(), real.display());
+    }
+    std::fs::write(&real, "#!/bin/sh\nexit 0\n")?;
     Ok(())
 }
 

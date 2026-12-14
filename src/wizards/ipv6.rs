@@ -12,31 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::WizardAction;
-
-/// Detected network management stack on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NetStack {
-    /// Uses `nmcli` (NetworkManager).
-    NetworkManager,
-    /// Uses `netplan apply`.
-    Netplan,
-    /// Uses `/etc/network/interfaces` (ifupdown).
-    Interfaces,
-    /// Uses `/etc/sysconfig/network-scripts/` (RHEL/CentOS).
-    Sysconfig,
-}
-
-impl NetStack {
-    /// Human-readable label for the detected stack.
-    fn label(self) -> &'static str {
-        match self {
-            NetStack::NetworkManager => "NetworkManager (nmcli)",
-            NetStack::Netplan => "netplan",
-            NetStack::Interfaces => "/etc/network/interfaces",
-            NetStack::Sysconfig => "/etc/sysconfig/network-scripts",
-        }
-    }
-}
+use crate::core::netconfig::{
+    NetStack, connection_for_device, detect_interfaces, detect_net_stack, replace_iface_stanza,
+};
 
 /// A form field in the IPv6 configuration wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,59 +429,6 @@ impl Ipv6Wizard {
 
 // ── Stack-specific helpers ────────────────────────────────────────────────────
 
-/// Name of the connection bound to `device` in `nmcli -t -f NAME,DEVICE
-/// connection show` output. Colons inside names are escaped as `\:` by nmcli.
-fn connection_for_device(nmcli_output: &str, device: &str) -> Option<String> {
-    nmcli_output.lines().find_map(|line| {
-        // Split on the last unescaped ':'.
-        let bytes = line.as_bytes();
-        let split = (0..bytes.len())
-            .rev()
-            .find(|&i| bytes[i] == b':' && (i == 0 || bytes[i - 1] != b'\\'))?;
-        let (name, dev) = (&line[..split], &line[split + 1..]);
-        (dev == device && !name.is_empty()).then(|| name.replace("\\:", ":"))
-    })
-}
-
-/// Replace any existing `iface <iface> inet6 ...` stanza in an
-/// `/etc/network/interfaces` file with `stanza`, so re-running the wizard does
-/// not pile up duplicate (conflicting) definitions.
-fn replace_inet6_stanza(existing: &str, iface: &str, stanza: &str) -> String {
-    let starts_stanza = |l: &str| {
-        let t = l.trim_start();
-        [
-            "iface ",
-            "auto ",
-            "allow-",
-            "mapping ",
-            "source ",
-            "source-directory ",
-        ]
-        .iter()
-        .any(|k| t.starts_with(k))
-    };
-    let is_ours = |l: &str| {
-        let mut toks = l.split_whitespace();
-        toks.next() == Some("iface") && toks.next() == Some(iface) && toks.next() == Some("inet6")
-    };
-    let mut out = String::new();
-    let mut skipping = false;
-    for line in existing.lines() {
-        if starts_stanza(line) {
-            skipping = is_ours(line);
-        }
-        if !skipping {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    out.push_str(stanza);
-    out
-}
-
 /// Drop existing IPv6 keys from an ifcfg file before new ones are appended.
 fn strip_ifcfg_ipv6(existing: &str) -> String {
     existing
@@ -626,7 +551,7 @@ fn apply_interfaces(
     }
     match std::fs::write(
         "/etc/network/interfaces",
-        replace_inet6_stanza(&existing, iface, &stanza),
+        replace_iface_stanza(&existing, iface, "inet6", &stanza),
     ) {
         Ok(_) => log.lock().unwrap().push("  ✓ Written".into()),
         Err(e) => {
@@ -697,38 +622,6 @@ fn apply_sysconfig(
     );
 }
 
-// ── Detection helpers ─────────────────────────────────────────────────────────
-
-/// Return a list of non-loopback network interface names from `/proc/net/dev`.
-fn detect_interfaces() -> Vec<String> {
-    let mut ifaces: Vec<String> = std::fs::read_dir("/sys/class/net")
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != "lo")
-                .collect()
-        })
-        .unwrap_or_default();
-    ifaces.sort();
-    if ifaces.is_empty() {
-        ifaces.push("eth0".into());
-    }
-    ifaces
-}
-
-/// Probe the host and return the active network management stack.
-fn detect_net_stack() -> NetStack {
-    if super::cmd_succeeds("which nmcli") {
-        NetStack::NetworkManager
-    } else if super::cmd_succeeds("which netplan") {
-        NetStack::Netplan
-    } else if std::path::Path::new("/etc/network/interfaces").exists() {
-        NetStack::Interfaces
-    } else {
-        NetStack::Sysconfig
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,8 +645,8 @@ mod tests {
     fn rerunning_replaces_the_inet6_stanza_instead_of_duplicating_it() {
         let base = "auto eth0\niface eth0 inet dhcp\n";
         let stanza = "\niface eth0 inet6 static\n    address 2001:db8::5\n    netmask 64\n";
-        let once = replace_inet6_stanza(base, "eth0", stanza);
-        let twice = replace_inet6_stanza(&once, "eth0", stanza);
+        let once = replace_iface_stanza(base, "eth0", "inet6", stanza);
+        let twice = replace_iface_stanza(&once, "eth0", "inet6", stanza);
         assert_eq!(once, twice);
         assert_eq!(twice.matches("inet6 static").count(), 1);
         assert!(twice.contains("iface eth0 inet dhcp"));

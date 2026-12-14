@@ -91,6 +91,7 @@ const BACKUP_STEPS: &[(&str, &str)] = &[
 
 /// Service restore operations: (id, display label).
 const RESTORE_SERVICES: &[(&str, &str)] = &[
+    ("network", "IP addressing (auto-reverts)"),
     ("ssh", "OpenSSH server"),
     ("postfix", "Postfix (SMTP)"),
     ("dovecot", "Dovecot (IMAP/POP3)"),
@@ -98,6 +99,7 @@ const RESTORE_SERVICES: &[(&str, &str)] = &[
     ("splunk", "Splunk"),
     ("opencart", "OpenCart"),
     ("prestashop", "PrestaShop"),
+    ("nopcommerce", "nopCommerce (check + repair)"),
 ];
 
 /// Registry of all scan modules: (id, display label, is_anti_persistence, auto-scan interval).
@@ -749,38 +751,15 @@ pub(crate) struct RouterConfigDialog {
     focused: usize,
 }
 
-/// Auto-detect CCDC team number from WAN interface IP `172.31.{20+T}.2/29`.
-fn detect_vyos_team_number() -> Option<u8> {
-    use std::process::Command;
-    let out = Command::new("ip")
-        .args(["-4", "addr", "show"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for word in text.split_whitespace() {
-        if let Some(ip) = word.split('/').next() {
-            let parts: Vec<&str> = ip.split('.').collect();
-            if parts.len() == 4
-                && parts[0] == "172"
-                && parts[1] == "31"
-                && let Ok(octet) = parts[2].parse::<u8>()
-                && (21..=40).contains(&octet)
-            {
-                return Some(octet - 20);
-            }
-        }
-    }
-    None
-}
-
 impl RouterConfigDialog {
     /// Create a new modal configuration dialog for the given step with sensible defaults.
     fn new(step: RouterDialogStep) -> Self {
         let fields = match step {
             RouterDialogStep::Harden => {
-                let team_str = detect_vyos_team_number()
-                    .map(|t| t.to_string())
-                    .unwrap_or_default();
+                let team_str =
+                    crate::core::topology::team_from_addrs(&crate::core::netconfig::live_addrs())
+                        .map(|t| t.to_string())
+                        .unwrap_or_default();
                 [
                     team_str,
                     String::new(),
@@ -1024,6 +1003,9 @@ pub struct App {
     pub(crate) router_config_dialog: Option<RouterConfigDialog>,
     /// Active pending commit-confirm state on the router, if any.
     pub(crate) router_pending_confirm: Option<RouterPendingConfirm>,
+    /// When the armed network revert fires, while a `--network` restore
+    /// waits for keep or revert.
+    pub(crate) net_revert_deadline: Option<Instant>,
     /// Step ID of the currently active router background run.
     pub(crate) router_active_step: Option<&'static str>,
     /// CliArgs of the currently active router background run.
@@ -1055,7 +1037,7 @@ impl App {
         if box_type == BoxType::Mail {
             crate::score_check::ensure_mail_test_account();
         }
-        let services = build_histories(box_type.checks());
+        let services = build_histories(&box_type.live_checks());
         let (scan_progress_tx, scan_progress_rx) = mpsc::channel();
         let (auto_scan_done_tx, auto_scan_done_rx) = mpsc::channel::<&'static str>();
         let (hardening_finding_tx, hardening_finding_rx) = mpsc::channel::<Finding>();
@@ -1152,6 +1134,7 @@ impl App {
             router_progress_rx,
             router_config_dialog: None,
             router_pending_confirm: None,
+            net_revert_deadline: None,
             router_active_step: None,
             router_active_args: None,
             router_started_at: None,
@@ -1276,9 +1259,25 @@ impl App {
         while let Ok(p) = self.restore_progress_rx.try_recv() {
             if p.is_empty() {
                 self.restore_running = false;
+            } else if let Some(secs) = p
+                .strip_prefix(crate::service_restore::network::ARMED_SENTINEL)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                self.net_revert_deadline = Some(Instant::now() + Duration::from_secs(secs));
+                self.restore_log.push(format!(
+                    "Network change applied. [k] keeps it, [r] reverts now; it reverts on its own in {secs}s."
+                ));
             } else {
                 self.restore_log.push(strip_ansi(&p));
             }
+        }
+        if self
+            .net_revert_deadline
+            .is_some_and(|d| Instant::now() >= d)
+        {
+            self.net_revert_deadline = None;
+            self.restore_log
+                .push("✗ Not kept in time: systemd reverted the network change.".to_string());
         }
         // Drain router progress: sentinels = done, non-empty = log line.
         while let Ok(p) = self.router_progress_rx.try_recv() {
@@ -1649,21 +1648,10 @@ impl App {
             let _ = progress_tx.send(format!("Restoring: {}…", label));
             let report = crate::core::log_path("restore.log");
             let ctx = DefenderContext::new(report, false).with_progress(progress_tx.clone());
-            let mut args = crate::service_restore::CliArgs {
-                ssh: false,
-                postfix: false,
-                dovecot: false,
-                roundcube: false,
-                splunk: false,
-                splunk_url: None,
-                opencart: false,
-                opencart_path: PathBuf::from("/var/www/html"),
-                opencart_url: None,
-                prestashop: false,
-                prestashop_path: PathBuf::from("/var/www/html"),
-                prestashop_url: None,
-            };
+            let mut args = crate::service_restore::CliArgs::default();
             match service_id {
+                "network" => args.network = true,
+                "nopcommerce" => args.nopcommerce = true,
                 "ssh" => args.ssh = true,
                 "postfix" => args.postfix = true,
                 "dovecot" => args.dovecot = true,
@@ -2271,6 +2259,28 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                 continue;
             }
 
+            if app.net_revert_deadline.is_some() {
+                let outcome = match key.code {
+                    KeyCode::Char('k') | KeyCode::Char('K') => {
+                        Some(crate::service_restore::network::keep_change())
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        Some(crate::service_restore::network::revert_now())
+                    }
+                    _ => None,
+                };
+                if let Some(outcome) = outcome {
+                    app.net_revert_deadline = None;
+                    app.restore_log.push(match outcome {
+                        Ok(msg) => msg,
+                        Err(e) => format!("✗ {e}"),
+                    });
+                }
+                // Every other key is ignored while the choice is pending, so a
+                // stray keypress cannot leave the tab and lose the prompt.
+                continue;
+            }
+
             if let Some(ref mut pending) = app.router_pending_confirm
                 && pending.modal_open
             {
@@ -2703,27 +2713,29 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                         box_type, &opts, &checks,
                                     )
                                     .map(|o| {
-                                        let summary = if o.rolled_back {
-                                            format!(
-                                                "nftbuild ROLLED BACK: {} went down after apply; previous ruleset restored",
-                                                o.regressions.join(", ")
-                                            )
-                                        } else if !o.regressions.is_empty() {
-                                            format!(
-                                                "nftbuild applied but {} went down and rollback FAILED — check nft by hand",
-                                                o.regressions.join(", ")
-                                            )
-                                        } else {
-                                            let kept: Vec<String> = o
-                                                .dependencies
-                                                .iter()
-                                                .map(|d| format!("{}:{}", d.addr, d.port))
-                                                .collect();
-                                            format!(
-                                                "nftbuild applied; kept open: {}; all scored checks still up (list idle peers in {})",
-                                                if kept.is_empty() { "none".to_string() } else { kept.join(", ") },
+                                        let peers = |deps: &[crate::tools::nftbuild::Dependency]| {
+                                            if deps.is_empty() {
+                                                "none".to_string()
+                                            } else {
+                                                deps.iter()
+                                                    .map(|d| format!("{}:{}", d.addr, d.port))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            }
+                                        };
+                                        let summary = match &o.rollback {
+                                            Some(rb) => format!(
+                                                "nftbuild ROLLED BACK: {} went down after apply; {}",
+                                                o.regressions.join(", "),
+                                                rb.summary()
+                                            ),
+                                            None => format!(
+                                                "nftbuild applied; kept open: {}; not carried over (off-LAN or not a \
+                                                 dependency port): {}; all scored checks still up (add peers to {})",
+                                                peers(&o.dependencies),
+                                                peers(&o.not_carried),
                                                 crate::tools::nftbuild::DEPENDENCIES_FILE
-                                            )
+                                            ),
                                         };
                                         (o.config, summary)
                                     })
@@ -2915,6 +2927,10 @@ fn render(f: &mut ratatui::Frame, app: &mut App) {
         && pending.modal_open
     {
         render_router_confirm_modal(f, size, pending);
+    }
+
+    if let Some(deadline) = app.net_revert_deadline {
+        render_net_revert_modal(f, size, deadline);
     }
 
     // User input modal renders on top of everything.
@@ -4421,6 +4437,49 @@ fn render_router_config_dialog(f: &mut ratatui::Frame, area: Rect, dlg: &RouterC
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
         rows[n + 1],
     );
+}
+
+/// The keep/revert prompt after a `--network` restore, with the time left
+/// before systemd reverts it.
+fn render_net_revert_modal(f: &mut ratatui::Frame, area: Rect, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+    let inner = crate::wizards::modal_popup(
+        f,
+        area,
+        60,
+        30,
+        &format!(" Network restore: reverts in {left}s "),
+    );
+    let lines = vec![
+        Line::from(Span::styled(
+            "The new IP addressing is live but not kept yet.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("Check the verify lines in the Service Restore log first."),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "[k] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("keep it    "),
+            Span::styled(
+                "[r] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("revert now"),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Doing nothing reverts it: the timer runs in systemd, not here.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Render the commit-confirm pending modal dialog.

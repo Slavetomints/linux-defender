@@ -33,7 +33,7 @@ enum Step {
     ModeSelect,
     /// Step 3: review the command before executing.
     Summary,
-    /// Step 4: running sliver-hunt and streaming output.
+    /// Step 4: running sliver-hunt, its output streamed live.
     Executing,
 }
 
@@ -51,8 +51,10 @@ pub struct SliverHuntWizard {
     include_suspect: bool,
     /// `--no-block`: skip iptables rules blocking C2 peer IPs.
     no_block: bool,
-    /// Shared log lines streamed from the background execution thread.
+    /// Log lines, appended by the output reader threads as the child runs.
     exec_log: Option<Arc<Mutex<Vec<String>>>>,
+    /// The running child; dropping the wizard stops it.
+    child: Option<super::ChildGuard>,
     /// Set to `true` by the background thread when execution finishes.
     exec_done: Arc<Mutex<bool>>,
     /// Scroll offset for the execution log.
@@ -70,6 +72,7 @@ impl SliverHuntWizard {
             include_suspect: false,
             no_block: false,
             exec_log: None,
+            child: None,
             exec_done: Arc::new(Mutex::new(false)),
             log_scroll: 0,
         }
@@ -395,54 +398,25 @@ impl SliverHuntWizard {
         args
     }
 
-    /// Spawn a background thread that runs sliver-hunt and streams its output to `exec_log`.
+    /// Start sliver-hunt, streaming its output into `exec_log` as it runs. The
+    /// child is held in `child`, so closing the wizard stops it.
     fn start_execution(&mut self) {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let done = Arc::clone(&self.exec_done);
-        let lc = Arc::clone(&log);
         let cmd = self.build_command();
-
-        std::thread::spawn(move || {
-            macro_rules! push {
-                ($s:expr) => {
-                    lc.lock().unwrap().push($s.to_string())
-                };
+        log.lock()
+            .unwrap()
+            .push(format!("→ Running: {}", cmd.join(" ")));
+        match super::spawn_to_log(&cmd, &log, &self.exec_done) {
+            Ok(guard) => self.child = Some(guard),
+            Err(e) => {
+                let mut l = log.lock().unwrap();
+                l.push(format!("  ERROR: {e}"));
+                l.push(String::new());
+                l.push("══ Done — press any key to close ══".into());
+                drop(l);
+                *self.exec_done.lock().unwrap() = true;
             }
-
-            push!(format!("→ Running: {}", cmd.join(" ")));
-
-            let result = std::process::Command::new(&cmd[0])
-                .args(&cmd[1..])
-                .stdin(std::process::Stdio::null())
-                .output();
-
-            match result {
-                Ok(out) => {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        if !line.trim().is_empty() {
-                            lc.lock().unwrap().push(format!("  {}", line));
-                        }
-                    }
-                    for line in String::from_utf8_lossy(&out.stderr).lines() {
-                        if !line.trim().is_empty() {
-                            lc.lock().unwrap().push(format!("  [err] {}", line));
-                        }
-                    }
-                    let sym = if out.status.success() { "✓" } else { "✗" };
-                    push!(format!(
-                        "  {} exit {}",
-                        sym,
-                        out.status.code().unwrap_or(-1)
-                    ));
-                }
-                Err(e) => push!(format!("  ERROR: {}", e)),
-            }
-
-            push!("");
-            push!("══ Done — press any key to close ══");
-            *done.lock().unwrap() = true;
-        });
-
+        }
         self.exec_log = Some(log);
     }
 }

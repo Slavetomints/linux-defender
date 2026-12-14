@@ -331,13 +331,12 @@ fn form_fields<'a>(
 /// before systemd reverts it.
 fn render_net_revert_modal(f: &mut ratatui::Frame, area: Rect, deadline: Instant) {
     let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-    let inner = crate::wizards::modal_popup(
-        f,
-        area,
-        60,
-        30,
-        &format!(" Network restore: reverts in {left}s "),
-    );
+    let block = Block::default()
+        .title(format!(" Network restore: reverts in {left}s "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    // Seven rows of content + borders; wide enough for the longest line.
+    let inner = popup(f, area, (area.width * 3 / 5).max(66), 9, block);
     let lines = vec![
         Line::from(Span::styled(
             "The new IP addressing is live but not kept yet.",

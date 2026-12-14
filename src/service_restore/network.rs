@@ -147,13 +147,13 @@ pub fn run(ctx: &DefenderContext, opts: &Options) -> Result<()> {
         ))?;
         let msg = if keep { keep_change()? } else { revert_now()? };
         ctx.progress(&msg);
-    } else if ctx.in_tui() {
-        ctx.progress(&format!("{ARMED_SENTINEL} {timeout}"));
     } else {
+        // A TUI restore worker: it watches for the sentinel and shows the
+        // keep/revert prompt.
         ctx.progress(&format!(
-            "[!] Not interactive: to keep the change run `systemctl stop {REVERT_UNIT}.timer` within {timeout}s, \
-             otherwise it reverts on its own"
+            "[!] To keep it from a shell instead: systemctl stop {REVERT_UNIT}.timer"
         ));
+        ctx.progress(&format!("{ARMED_SENTINEL} {timeout}"));
     }
     Ok(())
 }

@@ -667,7 +667,7 @@ mod poll_tests {
     }
 
     #[test]
-    fn unparseable_login_time_is_flagged_even_for_root() {
+    fn unparsable_login_time_is_flagged_even_for_root() {
         let s = parse_who_line("root pts/0 sometime soon", 0, &["root".into()]).unwrap();
         assert!(s.flagged);
     }

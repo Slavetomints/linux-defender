@@ -381,7 +381,7 @@ fn delimiter_delta(line: &str, open: char, close: char) -> i64 {
 /// removed on every failure. A symlink is resolved first: renaming over it
 /// would replace the link with a regular file and leave the file it pointed
 /// at, the one everything else reads, unchanged.
-fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let real = std::fs::canonicalize(path)?;
     let meta = std::fs::metadata(&real)?;
@@ -391,7 +391,7 @@ fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".linux-defender.")
         .tempfile_in(dir)?;
-    tmp.write_all(contents.as_bytes())?;
+    tmp.write_all(contents.as_ref())?;
     tmp.as_file().sync_all()?;
     // chown before chmod: chown clears set-id bits.
     let _ = std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()));

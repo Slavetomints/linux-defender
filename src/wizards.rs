@@ -137,6 +137,25 @@ pub(crate) fn render_exec_log(
     done: bool,
     scroll: usize,
 ) {
+    render_exec_log_with_help(
+        f,
+        area,
+        log,
+        done,
+        scroll,
+        " ══ Execution complete — press any key to close ══",
+    );
+}
+
+/// [`render_exec_log`] with `done_help` as the key hint once it finishes.
+pub(crate) fn render_exec_log_with_help(
+    f: &mut Frame,
+    area: Rect,
+    log: &Arc<Mutex<Vec<String>>>,
+    done: bool,
+    scroll: usize,
+    done_help: &str,
+) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(2)])
@@ -186,7 +205,7 @@ pub(crate) fn render_exec_log(
     );
 
     let help = if done {
-        " ══ Execution complete — press any key to close ══"
+        done_help
     } else {
         " [↑↓] scroll  [Esc] cancel"
     };

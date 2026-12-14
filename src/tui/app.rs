@@ -2634,27 +2634,29 @@ fn run_inner(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Resul
                                         box_type, &opts, &checks,
                                     )
                                     .map(|o| {
-                                        let summary = if o.rolled_back {
-                                            format!(
-                                                "nftbuild ROLLED BACK: {} went down after apply; previous ruleset restored",
-                                                o.regressions.join(", ")
-                                            )
-                                        } else if !o.regressions.is_empty() {
-                                            format!(
-                                                "nftbuild applied but {} went down and rollback FAILED — check nft by hand",
-                                                o.regressions.join(", ")
-                                            )
-                                        } else {
-                                            let kept: Vec<String> = o
-                                                .dependencies
-                                                .iter()
-                                                .map(|d| format!("{}:{}", d.addr, d.port))
-                                                .collect();
-                                            format!(
-                                                "nftbuild applied; kept open: {}; all scored checks still up (list idle peers in {})",
-                                                if kept.is_empty() { "none".to_string() } else { kept.join(", ") },
+                                        let peers = |deps: &[crate::tools::nftbuild::Dependency]| {
+                                            if deps.is_empty() {
+                                                "none".to_string()
+                                            } else {
+                                                deps.iter()
+                                                    .map(|d| format!("{}:{}", d.addr, d.port))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            }
+                                        };
+                                        let summary = match &o.rollback {
+                                            Some(rb) => format!(
+                                                "nftbuild ROLLED BACK: {} went down after apply; {}",
+                                                o.regressions.join(", "),
+                                                rb.summary()
+                                            ),
+                                            None => format!(
+                                                "nftbuild applied; kept open: {}; not carried over (off-LAN or not a \
+                                                 dependency port): {}; all scored checks still up (add peers to {})",
+                                                peers(&o.dependencies),
+                                                peers(&o.not_carried),
                                                 crate::tools::nftbuild::DEPENDENCIES_FILE
-                                            )
+                                            ),
                                         };
                                         (o.config, summary)
                                     })

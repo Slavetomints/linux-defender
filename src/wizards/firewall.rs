@@ -1,6 +1,8 @@
 /// Firewall assessment and hardening wizard.
 ///
-/// Steps: detect current state → choose profile → confirm → execute nftbuild.
+/// Steps: detect current state → choose profile → confirm → snapshot the
+/// firewall and run nftbuild → keep the new ruleset or revert to the
+/// snapshot.
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::KeyCode;
@@ -11,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use crate::core::BoxType;
+use crate::tools::nftbuild;
 
 use super::WizardAction;
 
@@ -37,13 +40,13 @@ impl Profile {
             Profile::General => "general (workstation)",
         }
     }
-    /// The `--profile` flag value passed to `nftbuild`.
-    fn nftbuild_flag(self) -> &'static str {
+    /// The box type whose nftbuild `-sys` value this profile applies.
+    fn box_type(self) -> BoxType {
         match self {
-            Profile::Web => "webserver",
-            Profile::Mail => "mail",
-            Profile::Splunk => "splunk",
-            Profile::General => "wrkstn",
+            Profile::Web => BoxType::Web,
+            Profile::Mail => BoxType::Mail,
+            Profile::Splunk => BoxType::Splunk,
+            Profile::General => BoxType::General,
         }
     }
     /// Map a `BoxType` to the corresponding firewall profile.
@@ -73,7 +76,8 @@ enum Step {
     Profile,
     /// Confirming the planned changes before execution.
     Confirm,
-    /// Running nftbuild and streaming output.
+    /// Running nftbuild and streaming output; once done, the operator keeps
+    /// the new ruleset or reverts to the snapshot.
     Executing,
 }
 
@@ -93,6 +97,9 @@ pub struct FirewallWizard {
     exec_log: Option<Arc<Mutex<Vec<String>>>>,
     /// Set to `true` by the background thread when execution finishes.
     exec_done: Arc<Mutex<bool>>,
+    /// The firewall as it was before nftbuild ran, once applied and until
+    /// reverted. Present means `[r]` reverts.
+    snapshot: Arc<Mutex<Option<nftbuild::Snapshot>>>,
     /// Scroll offset for the execution log.
     log_scroll: usize,
 }
@@ -111,6 +118,7 @@ impl FirewallWizard {
             ssh_open: false,
             exec_log: None,
             exec_done: Arc::new(Mutex::new(false)),
+            snapshot: Arc::new(Mutex::new(None)),
             log_scroll: 0,
         }
     }
@@ -279,8 +287,18 @@ impl FirewallWizard {
             )),
             Line::from(""),
             Line::from(Span::styled(
+                "  The live ruleset and /etc/nftables.conf are snapshotted first;",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(Span::styled(
+                "  you can revert to them once it has run.",
+                Style::default().fg(Color::Yellow),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
                 format!(
-                    "  Command: nftbuild -sys <profile> -ssh {}",
+                    "  Command: nftbuild -sys {} -ssh {}",
+                    nftbuild::sys_arg(profile.box_type()),
                     if self.ssh_open { "ie" } else { "i" }
                 ),
                 Style::default().fg(Color::DarkGray),
@@ -307,7 +325,12 @@ impl FirewallWizard {
     fn render_executing(&self, f: &mut Frame, area: Rect) {
         if let Some(ref log) = self.exec_log {
             let done = *self.exec_done.lock().unwrap();
-            super::render_exec_log(f, area, log, done, self.log_scroll);
+            let help = if self.snapshot.lock().unwrap().is_some() {
+                " [r] REVERT to the snapshot   any other key keeps the new ruleset and closes"
+            } else {
+                " ══ Finished — press any key to close ══"
+            };
+            super::render_exec_log_with_help(f, area, log, done, self.log_scroll, help);
         }
     }
 
@@ -355,6 +378,11 @@ impl FirewallWizard {
                     KeyCode::Down => {
                         self.log_scroll += 1;
                     }
+                    KeyCode::Char('r') | KeyCode::Char('R')
+                        if done && self.snapshot.lock().unwrap().is_some() =>
+                    {
+                        self.start_revert();
+                    }
                     _ if done => {
                         return WizardAction::Close;
                     }
@@ -365,14 +393,21 @@ impl FirewallWizard {
         WizardAction::Continue
     }
 
-    /// Spawn a background thread that runs nftbuild and streams output.
+    /// Spawn a background thread that snapshots the firewall, runs nftbuild
+    /// with the box's dependencies kept open, and logs the result. A failed
+    /// apply is rolled back on the spot; a successful one leaves the
+    /// snapshot for `[r]`.
     fn start_execution(&mut self) {
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::clone(&self.exec_done);
+        let snapshot = Arc::clone(&self.snapshot);
         let lc = Arc::clone(&log);
 
-        let sys_flag = self.profile.nftbuild_flag().to_string();
-        let ssh = self.ssh_open;
+        let box_type = self.profile.box_type();
+        let opts = nftbuild::RunOptions {
+            allow_outbound_ssh: self.ssh_open,
+            ..Default::default()
+        };
 
         std::thread::spawn(move || {
             macro_rules! push {
@@ -381,25 +416,30 @@ impl FirewallWizard {
                 }};
             }
 
-            push!("→ Checking nftbuild binary…");
-            if !super::cmd_succeeds("which nftbuild") {
-                push!("  ✗ nftbuild not found in PATH");
-                push!("    Download it first in the Tools tab ([d] to download)");
-                push!("");
-                push!("══ Aborted — press any key to close ══");
-                *done.lock().unwrap() = true;
-                return;
-            }
-            push!("  ✓ nftbuild found");
-
-            let ssh_arg = if ssh { "ie" } else { "i" };
+            push!("→ Snapshotting the live ruleset and /etc/nftables.conf…");
             push!(format!(
                 "→ Running: nftbuild -sys {} -ssh {}",
-                sys_flag, ssh_arg
+                nftbuild::sys_arg(box_type),
+                if opts.allow_outbound_ssh { "ie" } else { "i" }
             ));
-
-            let args = vec!["nftbuild", "-sys", sys_flag.as_str(), "-ssh", ssh_arg];
-            super::run_cmd_to_log(&args, &lc);
+            let applied = match nftbuild::apply_reversibly(box_type, &opts) {
+                Ok(applied) => applied,
+                Err(e) => {
+                    push!(format!("  ✗ {e}"));
+                    push!("");
+                    push!("══ Failed — press any key to close ══");
+                    *done.lock().unwrap() = true;
+                    return;
+                }
+            };
+            push!("  ✓ nftbuild applied");
+            push!(format!(
+                "  ✓ snapshot saved; to revert by hand later: {}",
+                applied.snapshot.manual_revert()
+            ));
+            for line in carry_lines(&applied.carry) {
+                push!(line);
+            }
 
             push!("→ Checking nftables service…");
             super::run_cmd_to_log(&["systemctl", "is-active", "nftables"], &lc);
@@ -408,12 +448,75 @@ impl FirewallWizard {
             super::run_cmd_to_log(&["nft", "list", "ruleset"], &lc);
 
             push!("");
-            push!("══ Done — press any key to close ══");
+            push!("══ Applied — [r] reverts to the snapshot, any other key keeps it ══");
+            *snapshot.lock().unwrap() = Some(applied.snapshot);
             *done.lock().unwrap() = true;
         });
 
         self.exec_log = Some(log);
     }
+
+    /// Restore the snapshot (live ruleset and /etc/nftables.conf) in the
+    /// background, logging into the same pane. Only one revert per apply.
+    fn start_revert(&mut self) {
+        let Some(snap) = self.snapshot.lock().unwrap().take() else {
+            return;
+        };
+        let Some(log) = self.exec_log.clone() else {
+            return;
+        };
+        let done = Arc::clone(&self.exec_done);
+        *done.lock().unwrap() = false;
+        std::thread::spawn(move || {
+            log.lock()
+                .unwrap()
+                .push("→ Reverting to the snapshot…".to_string());
+            let rollback = snap.restore();
+            let (mark, end) = if rollback.complete() {
+                ("✓", "══ Reverted — press any key to close ══")
+            } else {
+                (
+                    "✗",
+                    "══ Revert INCOMPLETE — see above, press any key to close ══",
+                )
+            };
+            log.lock()
+                .unwrap()
+                .push(format!("  {mark} {}", rollback.summary()));
+            log.lock()
+                .unwrap()
+                .push("→ Showing active ruleset:".to_string());
+            super::run_cmd_to_log(&["nft", "list", "ruleset"], &log);
+            log.lock().unwrap().push(String::new());
+            log.lock().unwrap().push(end.to_string());
+            *done.lock().unwrap() = true;
+        });
+    }
+}
+
+/// Log lines describing which peers nftbuild was told to keep reachable.
+fn carry_lines(carry: &nftbuild::Carryover) -> Vec<String> {
+    let peers = |deps: &[nftbuild::Dependency]| {
+        if deps.is_empty() {
+            "none".to_string()
+        } else {
+            deps.iter()
+                .map(|d| format!("{}:{}", d.addr, d.port))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    vec![
+        format!("  kept open: {}", peers(&carry.kept)),
+        format!(
+            "  not carried over (off-LAN or not a dependency port): {}",
+            peers(&carry.not_carried)
+        ),
+        format!(
+            "  add anything the box needs to {}",
+            nftbuild::DEPENDENCIES_FILE
+        ),
+    ]
 }
 
 /// Probe the running firewall and return human-readable status lines.

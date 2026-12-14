@@ -1074,6 +1074,45 @@ fn restrict_secret_file(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+/// [`MAIL_CHECKS`] for a box where Dovecot does (`pop3 = Some(true)`) or
+/// does not serve POP3 (`None`: unknown, keep the check), with webmail at
+/// `/` when Roundcube is a vhost's DocumentRoot instead of the package's
+/// `/roundcube/` alias.
+pub fn mail_checks_for(pop3: Option<bool>, webmail_at_root: bool) -> Vec<ServiceCheck> {
+    MAIL_CHECKS
+        .iter()
+        .filter(|c| !(c.port == 110 && pop3 == Some(false)))
+        .cloned()
+        .map(|mut c| {
+            if webmail_at_root && let CheckKind::Http { path, .. } = &mut c.kind {
+                *path = "/";
+            }
+            c
+        })
+        .collect()
+}
+
+/// Whether Dovecot's `protocols` setting (`doveconf -h protocols`) includes
+/// POP3.
+pub fn dovecot_serves_pop3(protocols: &str) -> bool {
+    protocols
+        .split_whitespace()
+        .any(|p| p.trim_matches('"') == "pop3")
+}
+
+/// Mail checks for this box, from Dovecot's live protocols and where Apache
+/// serves Roundcube.
+pub fn live_mail_checks() -> Vec<ServiceCheck> {
+    let pop3 = std::process::Command::new("doveconf")
+        .args(["-h", "protocols"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| dovecot_serves_pop3(&String::from_utf8_lossy(&o.stdout)));
+    let at_root = crate::service_restore::roundcube::find_live_install().is_some_and(|i| i.at_root);
+    mail_checks_for(pop3, at_root)
+}
+
 /// Scored services for a mail box.
 pub const MAIL_CHECKS: &[ServiceCheck] = &[
     ServiceCheck {
@@ -1317,6 +1356,28 @@ mod tests {
             }
         }
         assert_eq!(h.results.len(), HISTORY_LEN);
+    }
+
+    #[test]
+    fn mail_checks_follow_what_the_box_serves() {
+        // The webmail box: imap and lmtp only, Roundcube at a vhost's root.
+        assert!(!dovecot_serves_pop3(" imap lmtp"));
+        assert!(dovecot_serves_pop3("imap pop3 lmtp"));
+        let checks = mail_checks_for(Some(false), true);
+        assert!(!checks.iter().any(|c| c.port == 110));
+        let web = checks.iter().find(|c| c.port == 80).unwrap();
+        assert!(matches!(web.kind, CheckKind::Http { path: "/", .. }));
+        // Unknown protocols keep POP3; the package keeps its alias.
+        let checks = mail_checks_for(None, false);
+        assert!(checks.iter().any(|c| c.port == 110));
+        let web = checks.iter().find(|c| c.port == 80).unwrap();
+        assert!(matches!(
+            web.kind,
+            CheckKind::Http {
+                path: "/roundcube/",
+                ..
+            }
+        ));
     }
 
     #[test]

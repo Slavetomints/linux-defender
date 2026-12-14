@@ -220,6 +220,31 @@ fn verified_package_file(
     Ok(file)
 }
 
+/// Download a release artifact pinned by SHA-256 and return its bytes,
+/// trying each of `urls` in turn. Anything that does not hash to `sha256`
+/// is refused, whatever URL it came from; there is no trust-on-first-use
+/// and no skip switch here, because these artifacts get unpacked over a
+/// scored service.
+pub fn fetch_pinned(urls: &[&str], sha256: &str, max_secs: u32) -> Result<Vec<u8>> {
+    let mut errors = Vec::new();
+    for url in urls {
+        match fetch_bytes_within(url, max_secs) {
+            Ok(bytes) => {
+                let got = hex_sha256(&bytes);
+                if got.eq_ignore_ascii_case(sha256) {
+                    return Ok(bytes);
+                }
+                errors.push(format!("{url}: sha256 {got}, pinned {sha256}"));
+            }
+            Err(e) => errors.push(format!("{url}: {}", e.trim())),
+        }
+    }
+    Err(DefenderError::Command(format!(
+        "no verified download: {}",
+        errors.join("; ")
+    )))
+}
+
 /// Compute a SHA-256 hex digest of `bytes`.
 fn hex_sha256(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -229,8 +254,15 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 /// Fetch the bytes at `url` using `curl`, returning an error string on failure.
 fn fetch_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
+    fetch_bytes_within(url, 30)
+}
+
+/// Download `url` with curl (wget as fallback), allowing `max_secs` for the
+/// whole transfer.
+fn fetch_bytes_within(url: &str, max_secs: u32) -> std::result::Result<Vec<u8>, String> {
+    let max = max_secs.to_string();
     let curl = Command::new("curl")
-        .args(["-fsSL", "--max-time", "30", "-o", "-", url])
+        .args(["-fsSL", "--max-time", &max, "-o", "-", url])
         .output();
 
     if let Ok(out) = curl
@@ -240,7 +272,7 @@ fn fetch_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
     }
 
     let wget = Command::new("wget")
-        .args(["-qO-", "--timeout=30", url])
+        .args(["-qO-", &format!("--timeout={max}"), url])
         .output()
         .map_err(|e| e.to_string())?;
 

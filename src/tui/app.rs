@@ -980,7 +980,7 @@ impl App {
         if box_type == BoxType::Mail {
             crate::score_check::ensure_mail_test_account();
         }
-        let services = build_histories(box_type.checks());
+        let services = build_histories(&box_type.live_checks());
         let (scan_progress_tx, scan_progress_rx) = mpsc::channel();
         let (auto_scan_done_tx, auto_scan_done_rx) = mpsc::channel::<&'static str>();
         let (hardening_finding_tx, hardening_finding_rx) = mpsc::channel::<Finding>();

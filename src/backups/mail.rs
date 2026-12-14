@@ -22,6 +22,16 @@ pub const MAIL_PATHS: &[&str] = &[
     "/etc/postfix",
     "/etc/dovecot",
     "/etc/roundcubemail",
+    "/etc/roundcube",
+    // Roundcube 1.6 tarball install: its config holds the database DSN and
+    // des_key; the code itself comes back from the pinned release.
+    "/opt/roundcube/config",
+    "/etc/apache2/sites-available",
+    "/etc/apache2/sites-enabled",
+    // The `mssql` name Roundcube's DSN uses resolves only through here.
+    "/etc/hosts",
+    // pam_sss / mkhomedir, for the SSSD repair.
+    "/etc/pam.d",
     "/var/www/roundcubemail",
     "/var/www/html/roundcubemail",
     "/var/lib/dovecot",

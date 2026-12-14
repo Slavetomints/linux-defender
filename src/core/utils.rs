@@ -274,43 +274,23 @@ pub fn read_hidden_line(bytes: impl IntoIterator<Item = u8>, erase: u8) -> Hidde
     HiddenLine::Eof
 }
 
-/// Ask for a secret without echoing it. Echo is turned back on even if
-/// reading fails. With no terminal on stdin it reads a line as is (and gets
-/// an empty string at end of input).
+/// Ask for a secret without echoing it.
+///
+/// On a terminal this is [`prompt_hidden`], so ^C restores echo before the
+/// process stops and stray control keys are refused instead of becoming part
+/// of the secret. ^D on an empty line gives an empty string. With no terminal
+/// on stdin (piped or scripted input) it reads one line as is, and gets an
+/// empty string at end of input.
 pub fn prompt_password(question: &str) -> Result<String> {
+    use std::io::IsTerminal;
+
+    if io::stdin().is_terminal() {
+        return Ok(prompt_hidden(&format!("{question}: ")).unwrap_or_default());
+    }
     print!("{question}: ");
     io::stdout().flush()?;
-
-    /// Puts the saved terminal settings back on drop.
-    struct Restore(libc::termios);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: tcsetattr reads a termios we own; fd 0 is stdin.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
-            }
-        }
-    }
-
-    // SAFETY: termios is plain data; tcgetattr fills it or fails.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: as above; fd 0 is stdin.
-    let tty = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } == 0;
-    let _restore = tty.then(|| {
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        // SAFETY: tcsetattr reads a termios we own; fd 0 is stdin.
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet);
-        }
-        Restore(saved)
-    });
-
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
-    if tty {
-        println!();
-    }
     Ok(answer.trim_end_matches(['\r', '\n']).to_string())
 }
 

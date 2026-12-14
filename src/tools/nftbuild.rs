@@ -435,6 +435,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// A snapshot that points nowhere, for exercising callers in tests.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            config_path: PathBuf::from("/nonexistent/nftables.conf"),
+            ruleset_path: PathBuf::from("/nonexistent/nft-rollback.nft"),
+            config: SavedConfig::Absent,
+            config_copy: None,
+        }
+    }
+
     /// The shell commands that put this snapshot back by hand, for after
     /// the TUI is closed.
     pub fn manual_revert(&self) -> String {

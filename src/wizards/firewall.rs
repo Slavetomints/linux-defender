@@ -326,7 +326,7 @@ impl FirewallWizard {
         if let Some(ref log) = self.exec_log {
             let done = *self.exec_done.lock().unwrap();
             let help = if self.snapshot.lock().unwrap().is_some() {
-                " [r] REVERT to the snapshot   any other key keeps the new ruleset and closes"
+                " [k] KEEP the new ruleset   [r] REVERT to the snapshot   (Esc closes and keeps)"
             } else {
                 " ══ Finished — press any key to close ══"
             };
@@ -369,6 +369,9 @@ impl FirewallWizard {
             }
             Step::Executing => {
                 let done = *self.exec_done.lock().unwrap();
+                // Once applied, only an explicit [k] or [r] moves on: a stray
+                // Enter must not throw away the easy revert.
+                let choosing = done && self.snapshot.lock().unwrap().is_some();
                 match key {
                     KeyCode::Up => {
                         if self.log_scroll > 0 {
@@ -378,11 +381,14 @@ impl FirewallWizard {
                     KeyCode::Down => {
                         self.log_scroll += 1;
                     }
-                    KeyCode::Char('r') | KeyCode::Char('R')
-                        if done && self.snapshot.lock().unwrap().is_some() =>
-                    {
+                    KeyCode::Char('r') | KeyCode::Char('R') if choosing => {
                         self.start_revert();
                     }
+                    KeyCode::Char('k') | KeyCode::Char('K') if choosing => {
+                        self.snapshot.lock().unwrap().take();
+                        return WizardAction::Close;
+                    }
+                    _ if choosing => {}
                     _ if done => {
                         return WizardAction::Close;
                     }
@@ -448,7 +454,7 @@ impl FirewallWizard {
             super::run_cmd_to_log(&["nft", "list", "ruleset"], &lc);
 
             push!("");
-            push!("══ Applied — [r] reverts to the snapshot, any other key keeps it ══");
+            push!("══ Applied — [k] keeps the new ruleset, [r] reverts to the snapshot ══");
             *snapshot.lock().unwrap() = Some(applied.snapshot);
             *done.lock().unwrap() = true;
         });
@@ -558,4 +564,42 @@ fn detect_firewall_state() -> Vec<String> {
     }
 
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn applied_wizard() -> FirewallWizard {
+        let mut w = FirewallWizard::new(BoxType::Web);
+        w.step = Step::Executing;
+        w.exec_log = Some(Arc::new(Mutex::new(Vec::new())));
+        *w.exec_done.lock().unwrap() = true;
+        *w.snapshot.lock().unwrap() = Some(nftbuild::Snapshot::for_test());
+        w
+    }
+
+    #[test]
+    fn a_stray_key_after_apply_keeps_the_revert_available() {
+        let mut w = applied_wizard();
+        for key in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Char(' ')] {
+            assert!(matches!(w.handle_key(key), WizardAction::Continue));
+            assert!(w.snapshot.lock().unwrap().is_some(), "{key:?}");
+        }
+        assert!(matches!(
+            w.handle_key(KeyCode::Char('k')),
+            WizardAction::Close
+        ));
+        assert!(
+            w.snapshot.lock().unwrap().is_none(),
+            "kept: nothing to revert"
+        );
+    }
+
+    #[test]
+    fn without_a_pending_snapshot_any_key_closes() {
+        let mut w = applied_wizard();
+        w.snapshot.lock().unwrap().take();
+        assert!(matches!(w.handle_key(KeyCode::Enter), WizardAction::Close));
+    }
 }

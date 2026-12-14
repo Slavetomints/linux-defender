@@ -7,6 +7,8 @@ pub mod fail2ban;
 pub mod firewall;
 /// IPv6 static address configuration wizard.
 pub mod ipv6;
+/// nopCommerce check, repair and reinstall wizard.
+pub mod nopcommerce;
 /// Paranoia hardening tool wizard.
 pub mod paranoia;
 /// Sliver C2 implant hunter wizard.
@@ -51,6 +53,8 @@ pub enum ActiveWizard {
     SliverHunt(sliver_hunt::SliverHuntWizard),
     /// Mail AD integration (SSSD) wizard.
     SssdMail(sssd_mail::SssdMailWizard),
+    /// nopCommerce wizard.
+    NopCommerce(nopcommerce::NopCommerceWizard),
 }
 
 impl ActiveWizard {
@@ -70,6 +74,9 @@ impl ActiveWizard {
                 sliver_hunt::SliverHuntWizard::new(),
             )),
             6 => Some(ActiveWizard::SssdMail(sssd_mail::SssdMailWizard::new())),
+            7 => Some(ActiveWizard::NopCommerce(
+                nopcommerce::NopCommerceWizard::new(),
+            )),
             _ => None,
         }
     }
@@ -84,6 +91,7 @@ impl ActiveWizard {
             ActiveWizard::Paranoia(w) => w.render(f, area),
             ActiveWizard::SliverHunt(w) => w.render(f, area),
             ActiveWizard::SssdMail(w) => w.render(f, area),
+            ActiveWizard::NopCommerce(w) => w.render(f, area),
         }
     }
 
@@ -97,6 +105,7 @@ impl ActiveWizard {
             ActiveWizard::Paranoia(w) => w.handle_key(key),
             ActiveWizard::SliverHunt(w) => w.handle_key(key),
             ActiveWizard::SssdMail(w) => w.handle_key(key),
+            ActiveWizard::NopCommerce(w) => w.handle_key(key),
         }
     }
 }

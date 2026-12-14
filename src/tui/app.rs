@@ -97,6 +97,7 @@ const RESTORE_SERVICES: &[(&str, &str)] = &[
     ("splunk", "Splunk"),
     ("opencart", "OpenCart"),
     ("prestashop", "PrestaShop"),
+    ("nopcommerce", "nopCommerce (check + repair)"),
 ];
 
 /// Registry of all scan modules: (id, display label, is_anti_persistence, auto-scan interval).
@@ -1581,6 +1582,7 @@ impl App {
             let mut args = crate::service_restore::CliArgs::default();
             match service_id {
                 "network" => args.network = true,
+                "nopcommerce" => args.nopcommerce = true,
                 "ssh" => args.ssh = true,
                 "postfix" => args.postfix = true,
                 "dovecot" => args.dovecot = true,

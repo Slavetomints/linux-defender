@@ -96,6 +96,12 @@ pub const WIZARD_SSSD_MAIL: WizardDef = WizardDef {
     description: "Check the mail box's AD integration and repair what drifted (SSSD, PAM, Dovecot, Postfix)",
 };
 
+/// nopCommerce check, repair and reinstall wizard.
+pub const WIZARD_NOPCOMMERCE: WizardDef = WizardDef {
+    name: "nopcommerce",
+    description: "Check, repair or reinstall nopCommerce on Ecom, including its MSSQL login",
+};
+
 /// Every TUI wizard available in the Tools tab. The order is the index
 /// `ActiveWizard::new` matches on.
 pub const ALL_WIZARDS: &[&WizardDef] = &[
@@ -106,4 +112,5 @@ pub const ALL_WIZARDS: &[&WizardDef] = &[
     &WIZARD_PARANOIA,
     &WIZARD_SLIVER_HUNT,
     &WIZARD_SSSD_MAIL,
+    &WIZARD_NOPCOMMERCE,
 ];

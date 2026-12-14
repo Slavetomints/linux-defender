@@ -23,6 +23,7 @@ use crate::core::{DefenderContext, Result};
 pub mod distro;
 pub mod dovecot;
 pub mod network;
+pub mod nopcommerce;
 pub mod opencart;
 pub mod postfix;
 pub mod prestashop;
@@ -136,6 +137,37 @@ pub struct CliArgs {
     /// (password from a hidden prompt or LINUX_DEFENDER_TEST_PASSWORD)
     #[arg(long)]
     pub sssd_test_user: Option<String>,
+
+    /// Check nopCommerce (unit, nginx, TLS, SELinux, firewalld, ownership,
+    /// the MSSQL login) and repair what drifted
+    #[arg(long)]
+    pub nopcommerce: bool,
+
+    /// With --nopcommerce: report only, change nothing
+    #[arg(long)]
+    pub nopcommerce_check: bool,
+
+    /// With --nopcommerce: reinstall the pinned release under the existing
+    /// App_Data and wwwroot/images, then repair
+    #[arg(long)]
+    pub nopcommerce_reinstall: bool,
+
+    /// nopCommerce install root
+    #[arg(long, default_value = nopcommerce::DEFAULT_PATH)]
+    pub nopcommerce_path: PathBuf,
+
+    /// Release to reinstall (pinned: 5.00.1, which Ecom ran; 5.00.0; 5.00.2)
+    #[arg(long, default_value = nopcommerce::DEFAULT_VERSION)]
+    pub nopcommerce_version: String,
+
+    /// Another URL for the release zip (still checked against the pin)
+    #[arg(long)]
+    pub nopcommerce_url: Option<String>,
+
+    /// With --nopcommerce: prompt for new database connection values
+    /// (tested with a real login before they are written)
+    #[arg(long)]
+    pub nopcommerce_set_db: bool,
 }
 
 impl Default for CliArgs {
@@ -163,6 +195,13 @@ impl Default for CliArgs {
             sssd_mail_check: false,
             sssd_admin: None,
             sssd_test_user: None,
+            nopcommerce: false,
+            nopcommerce_check: false,
+            nopcommerce_reinstall: false,
+            nopcommerce_path: PathBuf::from(nopcommerce::DEFAULT_PATH),
+            nopcommerce_version: nopcommerce::DEFAULT_VERSION.to_string(),
+            nopcommerce_url: None,
+            nopcommerce_set_db: false,
         }
     }
 }
@@ -196,6 +235,26 @@ pub fn run(
                 check_only: args.sssd_mail_check,
                 admin: args.sssd_admin.clone(),
                 test_user: args.sssd_test_user.clone(),
+            },
+        )?;
+    }
+    if args.nopcommerce {
+        ctx.progress("[+] nopCommerce");
+        let mode = if args.nopcommerce_check {
+            nopcommerce::Mode::Check
+        } else if args.nopcommerce_reinstall {
+            nopcommerce::Mode::Reinstall
+        } else {
+            nopcommerce::Mode::Repair
+        };
+        nopcommerce::run(
+            ctx,
+            &nopcommerce::Options {
+                mode,
+                path: args.nopcommerce_path.clone(),
+                version: args.nopcommerce_version.clone(),
+                url: args.nopcommerce_url.clone(),
+                set_db: args.nopcommerce_set_db,
             },
         )?;
     }

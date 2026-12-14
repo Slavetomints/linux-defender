@@ -23,6 +23,8 @@ pub mod error_log;
 pub mod fail2ban;
 pub mod git_hooks;
 pub mod hidden_elf;
+pub mod hidden_pids;
+pub mod keyloggers;
 pub mod malicious_binaries;
 pub mod network_watch;
 pub mod outbound_connections;
@@ -111,6 +113,15 @@ pub struct CliArgs {
     #[arg(long)]
     pub rootkit_cross_check: bool,
 
+    /// Find live PIDs (kill 0, then getpgid/getsid) that the /proc listing hides
+    #[arg(long)]
+    pub hidden_pids: bool,
+
+    /// Find ptrace tracers attached to other processes, running keystroke recorders, and
+    /// unexpected readers of /dev/input devices
+    #[arg(long)]
+    pub keyloggers: bool,
+
     /// Verify critical package file checksums and audit PHP extensions for unpackaged .so files
     #[arg(long)]
     pub malicious_binaries: bool,
@@ -189,6 +200,8 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         ("attacker_tools", args.all || args.attacker_tools),
         ("c2_detection", args.all || args.c2_detection),
         ("rootkit_cross_check", args.all || args.rootkit_cross_check),
+        ("hidden_pids", args.all || args.hidden_pids),
+        ("keyloggers", args.all || args.keyloggers),
         ("malicious_binaries", args.all || args.malicious_binaries),
         ("proc_maps", args.all || args.proc_maps),
         ("binary_integrity", args.all || args.binary_integrity),
@@ -244,6 +257,8 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "attacker_tools" => attacker_tools::run(ctx),
         "c2_detection" => c2_detection::run(ctx),
         "rootkit_cross_check" => rootkit_cross_check::run(ctx),
+        "hidden_pids" => hidden_pids::run(ctx),
+        "keyloggers" => keyloggers::run(ctx),
         "malicious_binaries" => malicious_binaries::run(ctx),
         "proc_maps" => proc_maps::run(ctx),
         "binary_integrity" => binary_integrity::run(ctx),

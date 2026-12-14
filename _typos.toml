@@ -9,6 +9,8 @@ ratatui = "ratatui"
 # the attacker banner "c0ded by : shutdown57". These must not be "corrected".
 lolipop = "lolipop"
 ded = "ded"
+# RFC 4648 base64 test vector in anti_persistence/python_startup.rs.
+fo = "fo"
 
 [files]
 # The practice-attack payloads under bin/attack and bin/persist contain deliberate

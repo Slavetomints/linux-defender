@@ -9,11 +9,15 @@ pub mod context;
 pub mod error;
 /// Structured finding emitted by every check module.
 pub mod finding;
+/// Subnets and interface addresses read from the live box.
+pub mod netconfig;
 /// Package-manager ownership and checksum helpers.
 pub mod pkg;
 /// Shared `/proc/net` socket table parser with connection direction.
 pub mod procnet;
 pub mod scan;
+/// The team pack's network, overridable per box.
+pub mod topology;
 pub mod utils;
 
 pub use actions::execute as execute_action;

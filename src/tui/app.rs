@@ -693,38 +693,15 @@ pub(crate) struct RouterConfigDialog {
     focused: usize,
 }
 
-/// Auto-detect CCDC team number from WAN interface IP `172.31.{20+T}.2/29`.
-fn detect_vyos_team_number() -> Option<u8> {
-    use std::process::Command;
-    let out = Command::new("ip")
-        .args(["-4", "addr", "show"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for word in text.split_whitespace() {
-        if let Some(ip) = word.split('/').next() {
-            let parts: Vec<&str> = ip.split('.').collect();
-            if parts.len() == 4
-                && parts[0] == "172"
-                && parts[1] == "31"
-                && let Ok(octet) = parts[2].parse::<u8>()
-                && (21..=40).contains(&octet)
-            {
-                return Some(octet - 20);
-            }
-        }
-    }
-    None
-}
-
 impl RouterConfigDialog {
     /// Create a new modal configuration dialog for the given step with sensible defaults.
     fn new(step: RouterDialogStep) -> Self {
         let fields = match step {
             RouterDialogStep::Harden => {
-                let team_str = detect_vyos_team_number()
-                    .map(|t| t.to_string())
-                    .unwrap_or_default();
+                let team_str =
+                    crate::core::topology::team_from_addrs(&crate::core::netconfig::live_addrs())
+                        .map(|t| t.to_string())
+                        .unwrap_or_default();
                 [
                     team_str,
                     String::new(),

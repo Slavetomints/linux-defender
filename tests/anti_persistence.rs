@@ -18,12 +18,17 @@ use common::{run_cli, running_as_root, stdout};
 /// Read-only checks that finish quickly and never prompt without root, so they
 /// are safe to drive from a test at any privilege level.
 const FAST_CHECKS: &[&str] = &[
+    "--apt-hooks",
     "--grub",
     "--initramfs",
     "--kernel-modules",
     "--ld-preload",
+    "--ld-so-conf",
+    "--login-hooks",
     "--logrotate",
     "--pam",
+    "--pam-modules",
+    "--python-startup",
     "--rc-local",
     "--startup-scripts",
     "--udev",

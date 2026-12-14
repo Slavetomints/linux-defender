@@ -10,7 +10,13 @@
 //! 1. A source entry whose host is not a recognised Debian/Ubuntu mirror
 //!    (points at attacker infrastructure).
 //! 2. A source entry that disables package signature verification
-//!    (`[trusted=yes]` / `allow-insecure=yes`, or deb822 `Trusted: yes`).
+//!    (`[trusted=yes]`, `allow-insecure=yes`, `allow-weak=yes`,
+//!    `allow-downgrade-to-insecure=yes`, or the deb822 fields of those names).
+//!
+//! The option parsing ([`insecure_line_options`], [`insecure_stanza_fields`])
+//! is shared: `--apt-hooks` and `--verify-signed-packages` ask
+//! [`verification_off_entries`] instead of parsing sources themselves, so one
+//! entry is reported once.
 //!
 //! This is read-only: apt sources are not auto-edited, since a wrong edit breaks
 //! package installs mid-competition. Findings carry a manual remediation.
@@ -32,8 +38,24 @@ const TRUSTED_HOST_SUFFIXES: &[&str] = &[
     // local file:/cdrom sources are not remote supply-chain risks
 ];
 
-/// Options that disable package signature verification.
-const INSECURE_OPTIONS: &[&str] = &["trusted=yes", "allow-insecure=yes", "allow-weak=yes"];
+/// One-line source options that disable or weaken signature verification.
+const INSECURE_OPTIONS: &[&str] = &[
+    "trusted=yes",
+    "allow-insecure=yes",
+    "allow-weak=yes",
+    "allow-downgrade-to-insecure=yes",
+];
+/// deb822 fields (lower case) that do the same when `yes`, with how each is
+/// shown.
+const INSECURE_FIELDS: &[(&str, &str)] = &[
+    ("trusted", "Trusted: yes"),
+    ("allow-insecure", "Allow-Insecure: yes"),
+    ("allow-weak", "Allow-Weak: yes"),
+    (
+        "allow-downgrade-to-insecure",
+        "Allow-Downgrade-To-Insecure: yes",
+    ),
+];
 
 /// Audit all apt source definitions for untrusted hosts and disabled verification.
 pub fn run(ctx: &DefenderContext) -> Result {
@@ -45,26 +67,12 @@ pub fn run(ctx: &DefenderContext) -> Result {
     }
 
     ctx.log_msg("[+] Auditing apt sources...");
-    let mut files: Vec<PathBuf> = Vec::new();
-    if Path::new(SOURCES_FILE).exists() {
-        files.push(PathBuf::from(SOURCES_FILE));
-    }
-    if let Ok(entries) = std::fs::read_dir(SOURCES_DIR) {
-        for e in entries.flatten() {
-            let p = e.path();
-            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
-            if ext == "list" || ext == "sources" {
-                files.push(p);
-            }
-        }
-    }
-
     let mut flagged = 0u32;
-    for file in &files {
+    for file in &source_files() {
         let Ok(content) = std::fs::read_to_string(file) else {
             continue;
         };
-        if file.extension().and_then(|x| x.to_str()) == Some("sources") {
+        if is_deb822(file) {
             flagged += audit_deb822(ctx, file, &content);
         } else {
             flagged += audit_one_line(ctx, file, &content);
@@ -76,6 +84,97 @@ pub fn run(ctx: &DefenderContext) -> Result {
         flagged
     ));
     Ok(())
+}
+
+/// `sources.list` and the `.list`/`.sources` files in `sources.list.d`.
+pub fn source_files() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if Path::new(SOURCES_FILE).exists() {
+        files.push(PathBuf::from(SOURCES_FILE));
+    }
+    let mut dropins: Vec<PathBuf> = std::fs::read_dir(SOURCES_DIR)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            ext == "list" || ext == "sources"
+        })
+        .collect();
+    dropins.sort();
+    files.extend(dropins);
+    files
+}
+
+/// Whether a source file is in deb822 format.
+fn is_deb822(file: &Path) -> bool {
+    file.extension().and_then(|x| x.to_str()) == Some("sources")
+}
+
+/// The verification-disabling options of one one-line source entry.
+pub fn insecure_line_options(line: &str) -> Vec<&'static str> {
+    INSECURE_OPTIONS
+        .iter()
+        .copied()
+        .filter(|opt| {
+            line.split(['[', ']', ' '])
+                .any(|tok| tok.eq_ignore_ascii_case(opt))
+        })
+        .collect()
+}
+
+/// The verification-disabling fields of one deb822 stanza.
+pub fn insecure_stanza_fields(stanza: &str) -> Vec<&'static str> {
+    stanza
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_ascii_lowercase();
+            let (_, shown) = INSECURE_FIELDS.iter().find(|(f, _)| *f == key)?;
+            v.trim().eq_ignore_ascii_case("yes").then_some(*shown)
+        })
+        .collect()
+}
+
+/// Whether a trimmed one-line source line is an active entry.
+fn is_entry(line: &str) -> bool {
+    line.starts_with("deb ") || line.starts_with("deb-src ") || line.starts_with("deb[")
+}
+
+/// Every source entry that turns signature verification off, as (file,
+/// what), whatever its host or scheme: a local `file:` source with
+/// `trusted=yes` still installs unsigned packages.
+pub fn verification_off_entries() -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for file in source_files() {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        found.extend(
+            verification_off_in(&content, is_deb822(&file))
+                .into_iter()
+                .map(|what| (file.clone(), what)),
+        );
+    }
+    found
+}
+
+/// The verification-disabling entries in one source file's text.
+pub fn verification_off_in(content: &str, deb822: bool) -> Vec<String> {
+    if deb822 {
+        return content
+            .split("\n\n")
+            .flat_map(insecure_stanza_fields)
+            .map(str::to_string)
+            .collect();
+    }
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_entry(l) && !insecure_line_options(l).is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Host suffixes for official RHEL-family and common vendor repositories.
@@ -236,19 +335,12 @@ fn audit_one_line(ctx: &DefenderContext, file: &Path, content: &str) -> u32 {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if !(line.starts_with("deb ") || line.starts_with("deb-src ") || line.starts_with("deb[")) {
+        if !is_entry(line) {
             continue;
         }
 
         // Options live in a single [ ... ] group right after the type.
-        let insecure: Vec<&str> = INSECURE_OPTIONS
-            .iter()
-            .copied()
-            .filter(|opt| {
-                line.split(['[', ']', ' '])
-                    .any(|tok| tok.eq_ignore_ascii_case(opt))
-            })
-            .collect();
+        let insecure = insecure_line_options(line);
 
         // The URI is the first whitespace token starting with a scheme.
         let uri = line.split_whitespace().find(|t| t.contains("://"));
@@ -270,17 +362,13 @@ fn audit_deb822(ctx: &DefenderContext, file: &Path, content: &str) -> u32 {
             continue;
         }
         let mut uris: Vec<String> = Vec::new();
-        let mut insecure: Vec<&str> = Vec::new();
         for line in stanza.lines() {
             let lower = line.to_ascii_lowercase();
             if let Some(v) = lower.strip_prefix("uris:") {
                 uris.extend(v.split_whitespace().map(|s| s.to_string()));
-            } else if lower.starts_with("trusted:") && lower.contains("yes") {
-                insecure.push("Trusted: yes");
-            } else if lower.starts_with("allow-insecure:") && lower.contains("yes") {
-                insecure.push("Allow-Insecure: yes");
             }
         }
+        let insecure = insecure_stanza_fields(stanza);
         if uris.is_empty() {
             continue;
         }
@@ -418,6 +506,21 @@ mod tests {
         let stanza = "Types: deb\nURIs: http://evil.net/debian\nSuites: bookworm\nTrusted: yes\n";
         let n = audit_deb822(&ctx, Path::new("/etc/apt/sources.list.d/x.sources"), stanza);
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn every_insecure_option_and_field_is_found_once() {
+        let list = "deb [arch=amd64 trusted=yes] http://deb.debian.org/debian bookworm main\n\
+                    # deb [trusted=yes] http://x/ y z\n\
+                    deb [signed-by=/etc/apt/keyrings/x.gpg] http://ok/ stable main\n\
+                    deb [allow-downgrade-to-insecure=yes] file:/srv/mirror ./\n";
+        assert_eq!(verification_off_in(list, false).len(), 2);
+        let deb822 = "Types: deb\nURIs: http://a/\nTrusted: yes\n\n\
+                      Types: deb\nURIs: http://b/\nAllow-Weak: YES\nTrusted: no\n";
+        assert_eq!(
+            verification_off_in(deb822, true),
+            vec!["Trusted: yes", "Allow-Weak: yes"]
+        );
     }
 
     #[test]

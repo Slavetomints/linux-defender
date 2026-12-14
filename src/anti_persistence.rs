@@ -9,6 +9,7 @@ use clap::Args;
 
 use crate::core::{DefenderContext, DefenderError, Result};
 
+pub mod apt_hooks;
 pub mod at_jobs;
 pub mod capabilities;
 pub mod cron;
@@ -19,11 +20,15 @@ pub mod immutable;
 pub mod initramfs;
 pub mod kernel_modules;
 pub mod ld_preload;
+pub mod ld_so_conf;
+pub mod login_hooks;
 pub mod logrotate;
 pub mod mail_intercept;
 pub mod pam;
+pub mod pam_modules;
 pub mod polkit;
 pub mod prompt_command;
+pub mod python_startup;
 pub mod rc_local;
 pub mod shell_aliases;
 pub mod ssh_config;
@@ -66,6 +71,15 @@ pub struct CliArgs {
     /// Check LD_PRELOAD / ld.so.preload for injected libraries
     #[arg(long)]
     pub ld_preload: bool,
+    /// Check ld.so.conf for library search paths an attacker can write to
+    #[arg(long)]
+    pub ld_so_conf: bool,
+    /// Check ssh rc, update-motd.d, environment.d, fish and X session login hooks
+    #[arg(long)]
+    pub login_hooks: bool,
+    /// Find unpackaged Python startup hooks (.pth, sitecustomize, usercustomize), virtualenvs included
+    #[arg(long)]
+    pub python_startup: bool,
     /// Check /etc/rc.local for malicious commands
     #[arg(long)]
     pub rc_local: bool,
@@ -81,6 +95,9 @@ pub struct CliArgs {
     /// Review PAM configuration for backdoor modules
     #[arg(long)]
     pub pam: bool,
+    /// Check PAM module files are packaged, referenced modules exist, none are diverted, and no tty audit
+    #[arg(long)]
+    pub pam_modules: bool,
     /// List loaded kernel modules and boot-load config
     #[arg(long)]
     pub kernel_modules: bool,
@@ -96,6 +113,10 @@ pub struct CliArgs {
     /// Check initramfs for injected scripts
     #[arg(long)]
     pub initramfs: bool,
+    /// Find unpackaged or modified apt hooks (Pre-Invoke, Post-Invoke, Dir::Bin, #include ...),
+    /// signing keys, and apt.conf options or inline keys that bypass signature checks
+    #[arg(long)]
+    pub apt_hooks: bool,
     /// Review pending at(1) jobs
     #[arg(long)]
     pub at_jobs: bool,
@@ -140,6 +161,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
     // chattr +i does not silently defeat those removals.
     let modules: &[Module] = &[
         ("immutable", args.immutable, immutable::run),
+        ("apt_hooks", args.apt_hooks, apt_hooks::run),
         ("at_jobs", args.at_jobs, at_jobs::run),
         ("capabilities", args.capabilities, capabilities::run),
         ("cron", args.cron, cron::run),
@@ -148,12 +170,16 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
         ("initramfs", args.initramfs, initramfs::run),
         ("kernel_modules", args.kernel_modules, kernel_modules::run),
         ("ld_preload", args.ld_preload, ld_preload::run),
+        ("ld_so_conf", args.ld_so_conf, ld_so_conf::run),
+        ("login_hooks", args.login_hooks, login_hooks::run),
         ("logrotate", args.logrotate, logrotate::run),
         ("mail_intercept", args.mail_intercept, mail_intercept::run),
         ("pam", args.pam, pam::run),
+        ("pam_modules", args.pam_modules, pam_modules::run),
         ("webshells", args.webshells, webshells::run),
         ("polkit", args.polkit, polkit::run),
         ("prompt_command", args.prompt_command, prompt_command::run),
+        ("python_startup", args.python_startup, python_startup::run),
         ("rc_local", args.rc_local, rc_local::run),
         ("shell_aliases", args.shell_aliases, shell_aliases::run),
         ("ssh_config", args.ssh_config, ssh_config::run),
@@ -203,6 +229,7 @@ pub fn run(ctx: &DefenderContext, args: &CliArgs) -> Result {
 /// Run a single named anti-persistence module by id. Used by the TUI scan tab.
 pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
     match name {
+        "apt_hooks" => apt_hooks::run(ctx),
         "at_jobs" => at_jobs::run(ctx),
         "capabilities" => capabilities::run(ctx),
         "cron" => cron::run(ctx),
@@ -212,12 +239,16 @@ pub fn run_module(name: &str, ctx: &DefenderContext) -> Result {
         "initramfs" => initramfs::run(ctx),
         "kernel_modules" => kernel_modules::run(ctx),
         "ld_preload" => ld_preload::run(ctx),
+        "ld_so_conf" => ld_so_conf::run(ctx),
+        "login_hooks" => login_hooks::run(ctx),
         "logrotate" => logrotate::run(ctx),
         "mail_intercept" => mail_intercept::run(ctx),
         "pam" => pam::run(ctx),
+        "pam_modules" => pam_modules::run(ctx),
         "webshells" => webshells::run(ctx),
         "polkit" => polkit::run(ctx),
         "prompt_command" => prompt_command::run(ctx),
+        "python_startup" => python_startup::run(ctx),
         "rc_local" => rc_local::run(ctx),
         "shell_aliases" => shell_aliases::run(ctx),
         "ssh_config" => ssh_config::run(ctx),
